@@ -51,6 +51,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImagePainter
 import coil.compose.rememberAsyncImagePainter
+import coil.request.CachePolicy
 import coil.request.ImageRequest
 import com.agentdeck.app.ui.theme.DeckPalette
 import com.agentdeck.app.ui.theme.LocalPalette
@@ -343,6 +344,12 @@ fun rememberDeckImageRequest(
             .data(url)
             .size(width, width * 12)
             .crossfade(false)
+            // 同一张图不论按多大尺寸解码，磁盘里只留一份（缓存的是原始字节，
+            // 解码按 size 走）。内联 1.1× 和全屏 1.3× 因此共用同一条缓存。
+            .diskCacheKey(url)
+            .memoryCachePolicy(CachePolicy.ENABLED)
+            .diskCachePolicy(CachePolicy.ENABLED)
+            .networkCachePolicy(CachePolicy.ENABLED)
             .build()
     }
 }

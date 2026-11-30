@@ -1,0 +1,53 @@
+package com.agentdeck.app.data
+
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+/**
+ * 图片缓存头的判定。
+ *
+ * 背景：服务端对图片的缓存说法很保守（产物 SVG 是 no-store，表情只有 5 分钟，
+ * 上传图 1 小时），App 端要保证「加载过一次就留在本地」。这个函数决定哪些响应
+ * 允许被改写成长期缓存，改错会有两种后果：
+ * - 漏掉图片 → 第二次打开还要走网络，断网裂图；
+ * - 放过头像 → 用户换了头像，画面里还是旧的那张。
+ */
+class ImageCachePolicyTest {
+
+    @Test
+    fun `sticker png is cached`() {
+        assertTrue(shouldCacheImageLocally("/api/persona/sticker/cat_happy.png", "image/png"))
+    }
+
+    @Test
+    fun `artifact svg is cached even though server says no-store`() {
+        // 服务端给的是 Cache-Control: no-store，靠这里改写成可缓存，否则永远不落盘
+        assertTrue(shouldCacheImageLocally("/api/artifact/abc123/svg", "image/svg+xml; charset=utf-8"))
+    }
+
+    @Test
+    fun `artifact png and uploaded image are cached`() {
+        assertTrue(shouldCacheImageLocally("/api/artifact/abc123/png", "image/png"))
+        assertTrue(shouldCacheImageLocally("/api/uploads/u_7788", "image/jpeg"))
+    }
+
+    @Test
+    fun `persona avatar keeps revalidating`() {
+        // 地址固定、内容会换：不能被钉成 30 天
+        assertFalse(shouldCacheImageLocally("/api/persona/avatar", "image/jpeg"))
+        assertFalse(shouldCacheImageLocally("/api/persona/icon", "image/png"))
+    }
+
+    @Test
+    fun `non image responses are left alone`() {
+        assertFalse(shouldCacheImageLocally("/api/sessions", "application/json; charset=utf-8"))
+        assertFalse(shouldCacheImageLocally("/api/artifact/abc123", "text/html; charset=utf-8"))
+        assertFalse(shouldCacheImageLocally("/static/app/AgentDeck-1.18.17.apk", null))
+    }
+
+    @Test
+    fun `content type match is case insensitive`() {
+        assertTrue(shouldCacheImageLocally("/api/persona/sticker/a.webp", "Image/WebP"))
+    }
+}

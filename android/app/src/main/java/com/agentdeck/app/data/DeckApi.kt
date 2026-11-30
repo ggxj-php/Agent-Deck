@@ -90,6 +90,32 @@ class DeckApi(context: android.content.Context) {
         }
     }
 
+    /**
+     * 图片响应统一改写成「可长期缓存」。
+     *
+     * Coil 和 OkHttp 都按服务端给的 Cache-Control 办事，而服务端对图片的说法很保守：
+     * `/api/artifact/{id}/svg` 直接是 `no-store`，表情/头像是 `max-age=300`，上传图
+     * `max-age=3600`。照这个办的结果就是「加载过的图第二次还得问服务器」，断网必裂。
+     *
+     * 只改图片（Content-Type 是 image）的响应，并且放过 `persona/avatar|icon`：这两个地址
+     * 是固定的、内容会换（用户换头像），保持原来的 5 分钟重新校验。其余图片地址（表情
+     * 文件名、upload id、artifact id）都由内容决定，缓存 30 天没有陈旧风险。
+     */
+    private val imageCacheControl = Interceptor { chain ->
+        val request = chain.request()
+        val response = chain.proceed(request)
+        val contentType = response.body?.contentType()?.toString()
+        if (shouldCacheImageLocally(request.url.encodedPath, contentType)) {
+            response.newBuilder()
+                .header("Cache-Control", "public, max-age=$IMAGE_MAX_AGE_SECONDS")
+                // no-store 常常和 Pragma 成对出现，留着它有的缓存实现照样会跳过写入
+                .removeHeader("Pragma")
+                .build()
+        } else {
+            response
+        }
+    }
+
     private val client: OkHttpClient = OkHttpClient.Builder()
         .cookieJar(cookieJar)
         // 服务端的静态资源（表情、头像、产物、安装包）都带 Cache-Control，
@@ -116,6 +142,8 @@ class DeckApi(context: android.content.Context) {
     val imageClient: OkHttpClient = client.newBuilder()
         .connectionPool(ConnectionPool(IMAGE_CONNECTIONS, 5, TimeUnit.MINUTES))
         .readTimeout(30, TimeUnit.SECONDS)
+        // 图片的缓存头在这里改写，聊天的 JSON 响应不经过这条链
+        .addNetworkInterceptor(imageCacheControl)
         .build()
 
     /** 给 Coil / 产物下载复用的主客户端（带 cookie；聊天那条长连接也在它上面）。 */
@@ -706,5 +734,24 @@ class DeckApi(context: android.content.Context) {
         /** 聊天/接口连接的池子上限；图片另开一个池，互不抢占。 */
         const val CHAT_CONNECTIONS = 8
         const val IMAGE_CONNECTIONS = 4
+
+        /** 图片在本地留 30 天：表情、上传图、产物图都是内容定址，不需要频繁回源。 */
+        const val IMAGE_MAX_AGE_SECONDS = 30L * 24 * 60 * 60
     }
+}
+
+/**
+ * 这个响应要不要被改写成「可长期缓存」。
+ *
+ * 图片才留：表情、上传图、产物图（含 `/api/artifact/{id}/svg`，服务端给它打的是
+ * no-store，不改写的话 Coil 一张都不会落盘）。头像和图标例外——地址固定、内容会换，
+ * 让它们继续按服务端给的 `max-age=300` 重新校验。
+ *
+ * 抽成独立函数是为了能单测：拦截器本体要真网络，这个判断不用。
+ */
+internal fun shouldCacheImageLocally(path: String, contentType: String?): Boolean {
+    if (contentType == null || !contentType.startsWith("image/", ignoreCase = true)) return false
+    if (path.startsWith("/api/persona/avatar")) return false
+    if (path.startsWith("/api/persona/icon")) return false
+    return true
 }

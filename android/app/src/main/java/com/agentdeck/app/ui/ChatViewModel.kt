@@ -253,6 +253,8 @@ class ChatViewModel(private val api: DeckApi) : ViewModel() {
         lastHistory = emptyList()
         api.clearHttpCache()
         viewModelScope.launch(Dispatchers.IO) {
+            // 图片是「加载过就一直留着」，这里不清就会把上一个人的图留在磁盘上
+            runCatching { DeckApp.instance.clearImageCaches() }
             runCatching { BootCache.clear(DeckApp.instance) }
         }
     }

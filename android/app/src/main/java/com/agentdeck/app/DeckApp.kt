@@ -52,6 +52,19 @@ class DeckApp : Application() {
         }
     }
 
+    /**
+     * 清掉图片的内存 + 磁盘缓存。
+     *
+     * 图片现在「加载过就永久留在本地」（见 [com.agentdeck.app.ui.components.rememberDeckImageRequest]），
+     * 所以退出登录 / 换服务器 / 换账号时必须主动清——否则上一个人的产物图、聊天截图
+     * 会一直躺在 cacheDir/image_cache 里。调用方应在 IO 线程执行（这里会删文件）。
+     */
+    fun clearImageCaches() {
+        val loader = Coil.imageLoader(this)
+        loader.memoryCache?.clear()
+        loader.diskCache?.clear()
+    }
+
     companion object {
         lateinit var instance: DeckApp
             private set
