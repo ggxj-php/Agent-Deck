@@ -1,0 +1,126 @@
+package com.agentdeck.app.ui
+
+import com.agentdeck.app.data.HistoryItem
+import com.agentdeck.app.data.historyPath
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+/**
+ * 历史分页：请求路径、稳定 id、往前贴页。
+ *
+ * 服务端协议见 `pagination-history-api`：首屏 `limit=30`，往前翻
+ * `before=<上一页 oldest_id>&with_context=0`。
+ */
+class HistoryPagingTest {
+
+    private val noStickers: (String, String) -> String = { _, _ -> "" }
+
+    // ---------------- 请求路径 ----------------
+
+    @Test
+    fun firstPageOnlyCarriesLimit() {
+        assertEquals(
+            "/api/sessions/abc/messages?limit=30",
+            historyPath("abc", limit = 30),
+        )
+    }
+
+    @Test
+    fun olderPageCarriesCursorAndSkipsContext() {
+        assertEquals(
+            "/api/sessions/abc/messages?limit=30&before=290602&with_context=0",
+            historyPath("abc", limit = 30, before = 290602L, withContext = false),
+        )
+    }
+
+    /** 不传分页参数 = 老请求，必须一个查询串都不带（老服务端靠这个保持全量行为）。 */
+    @Test
+    fun noPagingParamsMeansLegacyRequest() {
+        assertEquals("/api/sessions/abc/messages", historyPath("abc"))
+    }
+
+    // ---------------- 稳定 id ----------------
+
+    @Test
+    fun serverIdsAreUsedAsMessageIds() {
+        val items = listOf(
+            HistoryItem("user", "第一句", 290602),
+            HistoryItem("assistant", "第二句", 290603),
+        )
+        val messages = HistoryParser.toMessages(items, noStickers)
+        assertEquals(listOf(290602L, 290603L), messages.map { it.id })
+    }
+
+    /** 老服务端不返回 id：退回按顺序编号，和以前一模一样。 */
+    @Test
+    fun missingIdsFallBackToSequentialNumbers() {
+        val items = listOf(
+            HistoryItem("user", "第一句"),
+            HistoryItem("assistant", "第二句"),
+        )
+        val messages = HistoryParser.toMessages(items, noStickers)
+        assertEquals(listOf(1L, 2L), messages.map { it.id })
+    }
+
+    /** 两页各自编号会撞 key；有数据库 id 时同一个 id 在两页里必须一致。 */
+    @Test
+    fun sameMessageGetsSameIdAcrossPages() {
+        val page = listOf(HistoryItem("user", "同一条", 290610))
+        assertEquals(
+            HistoryParser.toMessages(page, noStickers).single().id,
+            HistoryParser.toMessages(page, noStickers).single().id,
+        )
+    }
+
+    // ---------------- 往前贴页 ----------------
+
+    @Test
+    fun olderPageIsPrependedInOrder() {
+        val existing = HistoryParser.toMessages(
+            listOf(HistoryItem("user", "新问题", 300), HistoryItem("assistant", "新回答", 301)),
+            noStickers,
+        )
+        val older = HistoryParser.toMessages(
+            listOf(HistoryItem("user", "老问题", 290), HistoryItem("assistant", "老回答", 291)),
+            noStickers,
+        )
+        val merged = HistoryParser.prependOlder(older, existing)
+        assertEquals(listOf(290L, 291L, 300L, 301L), merged.map { it.id })
+        assertEquals("老问题", (merged.first().blocks.first() as Block.Text).markdown)
+    }
+
+    @Test
+    fun duplicateIdsAreDropped() {
+        val existing = HistoryParser.toMessages(listOf(HistoryItem("user", "同一条", 300)), noStickers)
+        val older = HistoryParser.toMessages(listOf(HistoryItem("user", "同一条", 300)), noStickers)
+        val merged = HistoryParser.prependOlder(older, existing)
+        assertEquals(1, merged.size)
+    }
+
+    /**
+     * 一次回复在库里可能拆成多条 assistant（工具调用会拆条）。分页切点刚好落在拆分处时，
+     * 一页内各自都合不起来；贴页时要合回去，否则屏幕上裂成两个同样的气泡。
+     */
+    @Test
+    fun assistantSplitAtPageBoundaryIsMergedBack() {
+        val existing = HistoryParser.toMessages(
+            listOf(HistoryItem("assistant", "后半段", 301)),
+            noStickers,
+        )
+        val older = HistoryParser.toMessages(
+            listOf(HistoryItem("assistant", "前半段", 300)),
+            noStickers,
+        )
+        val merged = HistoryParser.prependOlder(older, existing)
+        assertEquals(1, merged.size)
+        val texts = merged.single().blocks.filterIsInstance<Block.Text>().map { it.markdown }
+        assertEquals(listOf("前半段", "后半段"), texts)
+    }
+
+    @Test
+    fun emptyOlderPageKeepsExistingList() {
+        val existing = HistoryParser.toMessages(listOf(HistoryItem("user", "只有这些", 300)), noStickers)
+        assertTrue(HistoryParser.prependOlder(emptyList(), existing) === existing)
+    }
+}

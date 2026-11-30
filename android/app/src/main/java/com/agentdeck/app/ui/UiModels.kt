@@ -87,6 +87,14 @@ data class ChatUiState(
     val sessions: List<SessionSummary> = emptyList(),
     val currentSessionId: String? = null,
     val messages: List<UiMessage> = emptyList(),
+    /** 前面还有更早的消息（服务端 `has_more`），顶部给「加载更早」。 */
+    val hasMoreHistory: Boolean = false,
+    /** 正在往前翻页；按钮/自动触发都要靠它防连点。 */
+    val loadingOlder: Boolean = false,
+    /** 翻页失败的提示，显示在顶部那一行，重试后清掉。 */
+    val olderError: String? = null,
+    /** 下一页的 `before` 游标（服务端 `oldest_id`，排他）。 */
+    val oldestHistoryId: Long = 0L,
     val context: ContextUsage = ContextUsage(),
     val busy: Boolean = false,
     val thinking: Boolean = true,

@@ -58,7 +58,13 @@ data class SessionSummary(
 )
 
 /** 历史里的一条消息（后端已把工具调用过滤掉，只剩正文）。 */
-data class HistoryItem(val role: String, val text: String)
+/**
+ * 一条历史消息。[id] 是服务端数据库 id，**只当分页游标用，不要展示**。
+ *
+ * 老服务端（不支持分页）不返回 id，此时是 0，[com.agentdeck.app.ui.HistoryParser]
+ * 会退回「按顺序编号」的老做法。
+ */
+data class HistoryItem(val role: String, val text: String, val id: Long = 0L)
 
 /** 「上下文 xx%」。 */
 data class ContextUsage(
@@ -69,11 +75,22 @@ data class ContextUsage(
     val messages: Int = 0,
 )
 
+/**
+ * 一次历史消息请求的结果。
+ *
+ * 分页协议见服务端 `pagination-history-api`：首屏 `limit=30` 拿最近一页，
+ * 往前翻用 `before=<上一页 oldest_id>`（排他游标）；`has_more` 决定顶部还要不要
+ * 继续给「加载更早」。
+ */
 data class HistoryPage(
     val sessionId: String,
     val title: String,
     val history: List<HistoryItem>,
     val context: ContextUsage,
+    /** 前面还有更早的消息。 */
+    val hasMore: Boolean = false,
+    /** 本页最旧一条的数据库 id，下一页作为 `before` 传回去；0 表示服务端没给。 */
+    val oldestId: Long = 0L,
 )
 
 /**

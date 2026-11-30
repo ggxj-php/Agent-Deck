@@ -328,6 +328,10 @@ class ChatViewModel(private val api: DeckApi) : ViewModel() {
                             currentSessionId = session.id,
                             messages = emptyList(),
                             context = ContextUsage(),
+                            hasMoreHistory = false,
+                            loadingOlder = false,
+                            olderError = null,
+                            oldestHistoryId = 0L,
                         )
                     }
                 }
@@ -340,7 +344,9 @@ class ChatViewModel(private val api: DeckApi) : ViewModel() {
         viewModelScope.launch {
             try {
                 _state.update { it.copy(currentSessionId = id) }
-                val page = api.history(id)
+                // 首屏只拉最近一页，更早的等用户往上翻。老服务端不认 limit，会回全量、
+                // has_more=false，行为跟以前完全一样。
+                val page = api.history(id, limit = HISTORY_PAGE)
                 val loaded = HistoryParser.toMessages(page.history) { mood, name ->
                     stickerUrl(name, mood)
                 }
@@ -350,12 +356,67 @@ class ChatViewModel(private val api: DeckApi) : ViewModel() {
                         messages = loaded,
                         context = page.context,
                         currentSessionId = id,
+                        hasMoreHistory = page.hasMore && page.oldestId > 0L,
+                        oldestHistoryId = page.oldestId,
+                        loadingOlder = false,
+                        olderError = null,
                     )
                 }
                 // 这个会话在服务器上可能还挂着一轮（重开 App、切回这个会话都会走到这儿）
                 runCatching { reattachIfRunning() }
             } catch (error: Exception) {
                 report(error)
+            }
+        }
+    }
+
+    /**
+     * 往前翻一页（顶部按钮 / 滚到顶自动触发都走这里）。
+     *
+     * 三重闸门：正在流式不动列表（会把正在生成的那条合坏）、已经在翻不重复发、
+     * `has_more=false` 或者没有游标就彻底停。
+     */
+    fun loadOlder() {
+        val current = _state.value
+        val sessionId = current.currentSessionId ?: return
+        if (current.busy || current.loadingOlder || !current.hasMoreHistory) return
+        val cursor = current.oldestHistoryId
+        if (cursor <= 0L) {
+            _state.update { it.copy(hasMoreHistory = false) }
+            return
+        }
+        _state.update { it.copy(loadingOlder = true, olderError = null) }
+        viewModelScope.launch {
+            try {
+                val page = api.history(
+                    id = sessionId,
+                    limit = HISTORY_PAGE,
+                    before = cursor,
+                    withContext = false,
+                )
+                val older = HistoryParser.toMessages(page.history) { mood, name ->
+                    stickerUrl(name, mood)
+                }
+                _state.update { state ->
+                    // 翻页期间切了会话：这一页不属于现在这条列表，丢掉
+                    if (state.currentSessionId != sessionId) return@update state
+                    val merged = HistoryParser.prependOlder(older, state.messages)
+                    state.copy(
+                        messages = merged,
+                        hasMoreHistory = page.hasMore && page.oldestId > 0L,
+                        oldestHistoryId = if (page.oldestId > 0L) page.oldestId else state.oldestHistoryId,
+                        loadingOlder = false,
+                        olderError = null,
+                    )
+                }
+            } catch (error: Exception) {
+                _state.update {
+                    if (it.currentSessionId != sessionId) return@update it
+                    it.copy(
+                        loadingOlder = false,
+                        olderError = if (error is DeckException) error.message else "加载更早的消息失败",
+                    )
+                }
             }
         }
     }
@@ -371,6 +432,11 @@ class ChatViewModel(private val api: DeckApi) : ViewModel() {
                             sessions = remaining,
                             currentSessionId = nextId,
                             messages = if (current.currentSessionId == id) emptyList() else current.messages,
+                            // 换到别的会话，游标必须一起归零，否则会把新会话的「上一页」贴在旧位置
+                            hasMoreHistory = false,
+                            loadingOlder = false,
+                            olderError = null,
+                            oldestHistoryId = 0L,
                         )
                     }
                     _state.value.currentSessionId?.let { openSession(it) }
@@ -934,6 +1000,9 @@ class ChatViewModel(private val api: DeckApi) : ViewModel() {
     }
 
     companion object {
+        /** 每页展示消息条数，和服务端文档 / 网页端一致。 */
+        private const val HISTORY_PAGE = 30
+
         val Factory: ViewModelProvider.Factory = viewModelFactory {
             initializer { ChatViewModel(DeckApp.instance.api) }
         }

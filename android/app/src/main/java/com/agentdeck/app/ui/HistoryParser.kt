@@ -24,6 +24,9 @@ object HistoryParser {
         var seed = 0L
         for (item in items) {
             seed += 1
+            // 有数据库 id 就用它：分页时两页各自从 1 编号会撞 key，
+            // 而且「翻旧页不重复」也只能靠稳定 id 判断。老服务端不给 id，退回顺序编号。
+            val messageId = if (item.id > 0L) item.id else seed
             when (item.role) {
                 "user" -> {
                     val imageIds = IMAGE_MARK.findAll(item.text).map { it.groupValues[1] }.toList()
@@ -40,7 +43,7 @@ object HistoryParser {
                     if (body.isEmpty() && imageIds.isEmpty() && files.isEmpty()) continue
                     out.add(
                         UiMessage(
-                            id = seed,
+                            id = messageId,
                             role = Role.USER,
                             blocks = listOf(Block.Text(body.ifEmpty { "（这条消息只有附件）" })),
                             images = imageIds.map { "/api/uploads/$it" },
@@ -95,12 +98,37 @@ object HistoryParser {
                     if (previous != null && previous.role == Role.ASSISTANT) {
                         out[out.lastIndex] = previous.copy(blocks = previous.blocks + blocks)
                     } else {
-                        out.add(UiMessage(id = seed, role = Role.ASSISTANT, blocks = blocks))
+                        out.add(UiMessage(id = messageId, role = Role.ASSISTANT, blocks = blocks))
                     }
                 }
             }
         }
         return out
+    }
+
+    /**
+     * 把「更早的一页」贴到当前列表前面，保持从旧到新。
+     *
+     * 两件小事：
+     * - 按 id 去重。服务端的排他游标本来就不会给重复项，但「翻页期间正好发了新消息、
+     *   又切回来重新加载」这种时序下宁可多挡一层，也不要在列表里留两份同样的气泡。
+     * - 分页切点落在一轮回复中间时把它合回去。一次回复在库里可能拆成好几条连续的
+     *   assistant（工具调用会拆条），[toMessages] 本来就是合并的；如果切点正好在拆分处，
+     *   一页内各自都合不起来，屏幕上就会裂成两个气泡。这里按同一规则补一次。
+     */
+    fun prependOlder(older: List<UiMessage>, existing: List<UiMessage>): List<UiMessage> {
+        if (older.isEmpty()) return existing
+        val seen = existing.mapTo(HashSet()) { it.id }
+        val fresh = older.filterNot { it.id in seen }
+        if (fresh.isEmpty()) return existing
+
+        val head = fresh.last()
+        val tail = existing.firstOrNull()
+        if (tail != null && head.role == Role.ASSISTANT && tail.role == Role.ASSISTANT) {
+            val merged = tail.copy(blocks = head.blocks + tail.blocks)
+            return fresh.dropLast(1) + merged + existing.drop(1)
+        }
+        return fresh + existing
     }
 
     private fun appendAssistantSegment(

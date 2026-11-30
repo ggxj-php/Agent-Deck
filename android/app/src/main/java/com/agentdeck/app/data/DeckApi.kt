@@ -23,6 +23,26 @@ class DeckException(val code: Int, message: String) : IOException(message)
 data class LiveState(val running: Boolean, val chunks: Int = 0)
 
 /**
+ * 历史消息请求路径。
+ *
+ * 分页参数只在真的要分页时才拼上去：`limit=0 && before=0` 就是老客户端的老请求，
+ * 服务端会回全量，保证老服务端、老行为都不变。
+ */
+internal fun historyPath(
+    id: String,
+    limit: Int = 0,
+    before: Long = 0L,
+    withContext: Boolean = true,
+): String {
+    val query = buildList {
+        if (limit > 0) add("limit=$limit")
+        if (before > 0L) add("before=$before")
+        if (!withContext) add("with_context=0")
+    }
+    return "/api/sessions/$id/messages" + if (query.isEmpty()) "" else "?" + query.joinToString("&")
+}
+
+/**
  * 与 Agent Deck 后端通信。
  *
  * - 登录态走 HttpOnly cookie，由 [PersistentCookieJar] 加密持久化；
@@ -212,20 +232,34 @@ class DeckApi(context: android.content.Context) {
     // 注意：后端没有 PATCH /api/sessions/{id}（只有 GET/POST/DELETE），
     // 所以这里不提供「重命名会话」——以前那个方法发出去只会拿到 405。
 
-    suspend fun history(id: String): HistoryPage {
-        val obj = JSONObject(call("GET", "/api/sessions/$id/messages", null))
+    /**
+     * 拉会话历史。
+     *
+     * 不传 [limit] 就是老行为（一次全量，`hasMore=false`），老服务端照样能用；
+     * 传了就是分页：首屏 `limit=30`，往前翻 `limit=30&before=<oldestId>`。
+     * 翻旧页时 [withContext] 传 false —— 上下文用量首屏已经拿过了，没必要再算一遍。
+     */
+    suspend fun history(
+        id: String,
+        limit: Int = 0,
+        before: Long = 0L,
+        withContext: Boolean = true,
+    ): HistoryPage {
+        val obj = JSONObject(call("GET", historyPath(id, limit, before, withContext), null))
         val session = obj.optJSONObject("session")
         val array = obj.optJSONArray("history") ?: JSONArray()
         val items = (0 until array.length()).mapNotNull { index ->
             val item = array.optJSONObject(index) ?: return@mapNotNull null
             val text = item.optString("text")
-            if (text.isEmpty()) null else HistoryItem(item.optString("role"), text)
+            if (text.isEmpty()) null else HistoryItem(item.optString("role"), text, item.optLong("id"))
         }
         return HistoryPage(
             sessionId = session?.optString("id").orEmpty().ifEmpty { id },
             title = session?.optString("title").orEmpty(),
             history = items,
             context = parseContext(obj.optJSONObject("context")),
+            hasMore = obj.optBoolean("has_more", false),
+            oldestId = obj.optLong("oldest_id", 0L),
         )
     }
 

@@ -47,6 +47,7 @@ import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.Menu
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DrawerValue
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
@@ -72,6 +73,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -279,6 +281,7 @@ fun ChatScreen(state: ChatUiState, viewModel: ChatViewModel) {
                 onAskPick = viewModel::pickAsk,
                 onContinue = viewModel::continueGeneration,
                 onResend = viewModel::resend,
+                onLoadOlder = viewModel::loadOlder,
             )
         }
     }
@@ -921,6 +924,7 @@ private fun MessageList(
     onAskPick: (Long, Int, String) -> Unit,
     onContinue: () -> Unit,
     onResend: (UiMessage) -> Unit,
+    onLoadOlder: () -> Unit,
 ) {
     val listState = rememberLazyListState()
     val scope = rememberCoroutineScope()
@@ -962,6 +966,16 @@ private fun MessageList(
             listState.scrollToItem(messages.lastIndex)
             listState.scrollBy(1_000_000f)
         }
+    }
+
+    // 滚到顶自动翻页。只在「用户自己滑上来」时触发：打开会话时列表也会先停在顶部，
+    // 那会儿 following 还是 true，不该顺手多拉一页；翻完页列表会锚在原来的第一条消息上
+    // （index 变成 30 左右），也就不会再连着触发。
+    LaunchedEffect(listState, state.currentSessionId) {
+        snapshotFlow { listState.firstVisibleItemIndex }
+            .collect { index ->
+                if (index == 0 && !following) onLoadOlder()
+            }
     }
 
     // 只有正在流式输出、且用户没有接管时才跟随；空闲时这个循环什么都不做。
@@ -1015,6 +1029,21 @@ private fun MessageList(
             item { Spacer(Modifier.height(8.dp)) }
         }
 
+        // 翻旧页的提示浮在顶部，不占列表。
+        // 放进 LazyColumn 当第一行会踩一个坑：列表滚动锚点会钉在那一行上，
+        // 旧消息插在它后面，用户正在读的内容就被整屏顶掉了。
+        if (state.loadingOlder || state.olderError != null) {
+            OlderLoadingTip(
+                loading = state.loadingOlder,
+                error = state.olderError,
+                palette = palette,
+                onRetry = onLoadOlder,
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .padding(top = 6.dp),
+            )
+        }
+
         // 和网页端右下角那个「↓」一样：翻上去了就冒出来，点一下回到最新
         AnimatedVisibility(
             visible = showJump,
@@ -1048,6 +1077,52 @@ private fun MessageList(
                         modifier = Modifier.size(20.dp),
                     )
                 }
+            }
+        }
+    }
+}
+
+/**
+ * 翻旧页的浮层提示：加载中转圈，失败给一句能点的重试。
+ *
+ * 它是浮在列表上的，不是列表的一行 —— 列表行会成为滚动锚点，旧消息插进来时
+ * 用户正在读的位置会被顶掉一屏。
+ */
+@Composable
+private fun OlderLoadingTip(
+    loading: Boolean,
+    error: String?,
+    palette: com.agentdeck.app.ui.theme.DeckPalette,
+    onRetry: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Surface(
+        color = palette.bubble,
+        shape = RoundedCornerShape(999.dp),
+        border = androidx.compose.foundation.BorderStroke(1.dp, palette.line),
+        shadowElevation = 4.dp,
+        modifier = modifier.then(
+            if (loading || error == null) Modifier else Modifier.clickable(onClick = onRetry),
+        ),
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            if (loading) {
+                CircularProgressIndicator(
+                    modifier = Modifier.size(12.dp),
+                    strokeWidth = 1.5.dp,
+                    color = palette.accent,
+                )
+                Spacer(Modifier.width(6.dp))
+                Text("正在加载更早的消息…", fontSize = 11.5.sp, color = palette.inkSoft)
+            } else {
+                Text(
+                    text = "${error.orEmpty()}，点此重试",
+                    fontSize = 11.5.sp,
+                    color = MaterialTheme.colorScheme.error,
+                )
             }
         }
     }
