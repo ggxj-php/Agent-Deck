@@ -548,7 +548,7 @@ private suspend fun openVideo(context: Context, item: VideoJob): Boolean {
         runCatching {
             if (!target.exists() || target.length() <= 0) {
                 val request = Request.Builder().url(url).header("Accept", "*/*").build()
-                DeckApp.instance.api.httpClient.newCall(request).execute().use { response ->
+                DeckApp.instance.api.imageClient.newCall(request).execute().use { response ->
                     if (!response.isSuccessful) error("服务返回 ${response.code}")
                     val body = response.body ?: error("服务端没有返回内容")
                     body.byteStream().use { input ->

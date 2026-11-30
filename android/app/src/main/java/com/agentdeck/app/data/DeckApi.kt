@@ -3,7 +3,10 @@ package com.agentdeck.app.data
 import com.agentdeck.app.BuildConfig
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import okhttp3.Cache
 import okhttp3.Call
+import okhttp3.ConnectionPool
+import okhttp3.Interceptor
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -13,6 +16,7 @@ import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import org.json.JSONArray
 import org.json.JSONException
 import org.json.JSONObject
+import java.io.File
 import java.io.IOException
 import java.util.concurrent.TimeUnit
 
@@ -64,17 +68,57 @@ class DeckApi(context: android.content.Context) {
 
     val cookieJar = PersistentCookieJar(SecureStore(appContext))
 
+    /** 静态资源磁盘缓存（表情、头像、产物图、安装包）。磁盘不够时 OkHttp 自己淘汰。 */
+    private val httpCache = runCatching {
+        Cache(File(appContext.cacheDir, "http"), HTTP_CACHE_BYTES)
+    }.getOrNull()
+
+    /**
+     * 只让静态资源进磁盘缓存。
+     *
+     * OkHttp 在响应没有 Cache-Control 时会按 Last-Modified 猜一个保鲜期，接口 JSON
+     * 一旦被猜中就会读到过期的会话/历史。这里给 JSON 明确打 no-store，
+     * 图片（服务端声明了 `public, max-age=300`）照常缓存。
+     */
+    private val noStoreJson = Interceptor { chain ->
+        val response = chain.proceed(chain.request())
+        val subtype = response.body?.contentType()?.subtype.orEmpty()
+        if (subtype.contains("json", ignoreCase = true)) {
+            response.newBuilder().header("Cache-Control", "no-store").build()
+        } else {
+            response
+        }
+    }
+
     private val client: OkHttpClient = OkHttpClient.Builder()
         .cookieJar(cookieJar)
+        // 服务端的静态资源（表情、头像、产物、安装包）都带 Cache-Control，
+        // 给它们一块磁盘缓存：第二次打开直接命中，不用再走移动网络。
+        .cache(httpCache)
+        // 单域名开太多连接反而互相排队，8 条足够并行拉启动那几个接口
+        .connectionPool(ConnectionPool(CHAT_CONNECTIONS, 5, TimeUnit.MINUTES))
         .connectTimeout(20, TimeUnit.SECONDS)
         .writeTimeout(30, TimeUnit.SECONDS)
         .readTimeout(90, TimeUnit.SECONDS)   // 流式回复的静默上限，和网页端一致
         .followRedirects(true)
         .followSslRedirects(true)
         .retryOnConnectionFailure(true)
+        // JSON 接口一律不落缓存：会话列表/历史/上下文变了就得立刻看见
+        .addNetworkInterceptor(noStoreJson)
         .build()
 
-    /** 给 Coil 复用：图片/产物也要带上登录 cookie。 */
+    /**
+     * 图片、产物、安装包单独一份连接池。
+     *
+     * 聊天是一条几十秒的长连接，图片是几十条短请求；挤在同一个池子里时，
+     * 表情一多就会把聊天那条连接挤出去，用户看到的就是「回复卡住」。
+     */
+    val imageClient: OkHttpClient = client.newBuilder()
+        .connectionPool(ConnectionPool(IMAGE_CONNECTIONS, 5, TimeUnit.MINUTES))
+        .readTimeout(30, TimeUnit.SECONDS)
+        .build()
+
+    /** 给 Coil / 产物下载复用的主客户端（带 cookie；聊天那条长连接也在它上面）。 */
     val httpClient: OkHttpClient get() = client
 
     private val jsonMedia = "application/json; charset=utf-8".toMediaType()
@@ -538,6 +582,16 @@ class DeckApi(context: android.content.Context) {
 
     // ---------------- 内部 ----------------
 
+    /**
+     * 退出登录 / 换服务器时清掉磁盘缓存。
+     *
+     * 缓存里的图片大多是公开的，但 `/api/uploads/...` 是带登录态才看得到的，
+     * 换个人登录就不该还能从缓存里翻出来。
+     */
+    fun clearHttpCache() {
+        runCatching { httpCache?.evictAll() }
+    }
+
     private suspend fun call(method: String, path: String, body: String?): String =
         withContext(Dispatchers.IO) {
             val builder = Request.Builder()
@@ -645,5 +699,12 @@ class DeckApi(context: android.content.Context) {
 
     private companion object {
         const val USER_AGENT = "AgentDeck-Android/1.0"
+
+        /** 静态资源磁盘缓存上限：整套表情（约 3.3MB）+ 若干产物图绰绰有余。 */
+        const val HTTP_CACHE_BYTES = 50L * 1024 * 1024
+
+        /** 聊天/接口连接的池子上限；图片另开一个池，互不抢占。 */
+        const val CHAT_CONNECTIONS = 8
+        const val IMAGE_CONNECTIONS = 4
     }
 }

@@ -421,7 +421,7 @@ private fun fetchToCache(context: Context, model: Any?, stamp: Long): Fetched? {
             } else {
                 val full = absoluteUrl(model) ?: return null
                 val request = Request.Builder().url(full).header("Accept", "image/*,*/*").build()
-                DeckApp.instance.api.httpClient.newCall(request).execute().use { response ->
+                DeckApp.instance.api.imageClient.newCall(request).execute().use { response ->
                     if (!response.isSuccessful) {
                         Log.w(TAG, "save image: HTTP ${response.code} -> $full")
                         return null

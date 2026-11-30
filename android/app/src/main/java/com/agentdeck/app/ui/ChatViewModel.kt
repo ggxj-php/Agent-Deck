@@ -7,21 +7,29 @@ import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
 import com.agentdeck.app.BuildConfig
 import com.agentdeck.app.DeckApp
+import com.agentdeck.app.data.Account
+import com.agentdeck.app.data.AccountInfo
+import com.agentdeck.app.data.BootCache
 import com.agentdeck.app.data.ChatEvent
 import com.agentdeck.app.data.ContextUsage
 import com.agentdeck.app.data.DeckApi
 import com.agentdeck.app.data.DeckException
+import com.agentdeck.app.data.HistoryItem
 import com.agentdeck.app.data.Persona
 import com.agentdeck.app.data.SessionSummary
 import com.agentdeck.app.data.UpdateChecker
 import com.agentdeck.app.data.UploadedFile
 import com.agentdeck.app.service.ChatForeground
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /**
  * 聊天页的全部状态与动作。
@@ -38,6 +46,9 @@ class ChatViewModel(private val api: DeckApi) : ViewModel() {
     private var stickerLib: Map<String, List<String>> = emptyMap()
     private var sendJob: Job? = null
 
+    /** 最近一次从服务端拉到的首屏原文：写缓存用它，不拿渲染后的内容块反推。 */
+    private var lastHistory: List<HistoryItem> = emptyList()
+
     /** 用户主动按了停止：流被掐断时不该再画一个「断在半路」的报错。 */
     private var stopping = false
 
@@ -46,6 +57,14 @@ class ChatViewModel(private val api: DeckApi) : ViewModel() {
     }
 
     // ---------------- 启动 ----------------
+
+    /** 一次启动要拿的四样东西（并行拉回来的）。 */
+    private class BootSnapshot(
+        val info: AccountInfo,
+        val persona: Persona?,
+        val stickers: Map<String, List<String>>,
+        val sessions: List<SessionSummary>,
+    )
 
     private fun boot() {
         viewModelScope.launch {
@@ -63,46 +82,178 @@ class ChatViewModel(private val api: DeckApi) : ViewModel() {
                 return@launch
             }
 
-            // 人设和表情包都是公开接口，先拿下来，登录页也能显示名字和欢迎语
-            val persona = runCatching { api.persona() }.getOrDefault(Persona())
-            stickerLib = runCatching { api.stickers() }.getOrDefault(emptyMap())
-            _state.update { it.copy(persona = persona, serverUrl = api.baseUrl, needsServer = false) }
+            // 1) 先把上次的界面铺出来：第二次打开不用盯着转圈（缓存只用于显示）
+            val cached = loadCache()
+            if (cached != null) restoreCache(cached)
 
-            try {
-                val info = api.me()
-                val sessions = runCatching { api.sessions() }.getOrDefault(emptyList())
-                api.syncWebViewCookie()
+            // 2) me / persona / stickers / sessions 一起发。串着发的话每多一个 RTT
+            //    就多等一截，而它们之间没有任何依赖。
+            val result = fetchBoot()
+            val data = result.getOrNull()
+            if (data == null) {
+                onBootFailed(result.exceptionOrNull(), cached != null)
+                return@launch
+            }
+
+            // 3) 网络的回来了就替换掉缓存；停在同一个会话上，不重复拉正文
+            val keep = _state.value.currentSessionId
+                ?.takeIf { id -> data.sessions.any { it.id == id } }
+            if (data.stickers.isNotEmpty()) stickerLib = data.stickers
+            api.syncWebViewCookie()
+            _state.update {
+                it.copy(
+                    booting = false,
+                    account = data.info.account,
+                    accountSessions = data.info.sessions,
+                    persona = data.persona ?: it.persona,
+                    sessions = data.sessions,
+                    currentSessionId = keep ?: data.sessions.firstOrNull()?.id,
+                    serverUrl = api.baseUrl,
+                    needsServer = false,
+                    loginError = null,
+                )
+            }
+            val target = keep ?: data.sessions.firstOrNull()?.id
+            if (target != null) {
+                // 缓存已经把正文摆出来了：这一趟是静默替换，失败就继续用缓存
+                openSession(target, silent = keep != null)
+            } else if (keep == null) {
+                // 一个会话都没有（新账号 / 全删了）：缓存里的正文不能留在屏幕上
+                lastHistory = emptyList()
                 _state.update {
                     it.copy(
-                        booting = false,
-                        account = info.account,
-                        accountSessions = info.sessions,
-                        sessions = sessions,
-                        currentSessionId = sessions.firstOrNull()?.id,
-                        serverUrl = api.baseUrl,
-                        needsServer = false,
-                    )
-                }
-                sessions.firstOrNull()?.let { openSession(it.id) }
-                checkForUpdate()
-            } catch (error: DeckException) {
-                _state.update {
-                    it.copy(
-                        booting = false,
-                        account = null,
-                        loginError = if (error.code == 401) null else error.message,
-                    )
-                }
-            } catch (error: Exception) {
-                // 断网、DNS 失败、证书不对……都归到这里，别让首屏卡在转圈
-                _state.update {
-                    it.copy(
-                        booting = false,
-                        account = null,
-                        loginError = "连不上服务器：${error.message ?: error.javaClass.simpleName}",
+                        messages = emptyList(),
+                        context = ContextUsage(),
+                        hasMoreHistory = false,
+                        loadingOlder = false,
+                        olderError = null,
+                        oldestHistoryId = 0L,
                     )
                 }
             }
+            checkForUpdate()
+        }
+    }
+
+    /**
+     * 四个启动请求并行发。
+     *
+     * persona / stickers 是公开接口、sessions 只是列表、me 才带登录校验，彼此没有先后关系；
+     * 只有 `me` 的异常要往上抛（401 要回登录页），其余失败都按「少一块就少一块」处理。
+     */
+    private suspend fun fetchBoot(): Result<BootSnapshot> = runCatching {
+        coroutineScope {
+            val me = async { api.me() }
+            val persona = async { runCatching { api.persona() }.getOrNull() }
+            val stickers = async { runCatching { api.stickers() }.getOrDefault(emptyMap()) }
+            val sessions = async { runCatching { api.sessions() }.getOrDefault(emptyList()) }
+            BootSnapshot(
+                info = me.await(),
+                persona = persona.await(),
+                stickers = stickers.await(),
+                sessions = sessions.await(),
+            )
+        }
+    }
+
+    /**
+     * 启动请求失败。
+     *
+     * 三种走法：登录态失效 → 清缓存回登录页；有缓存 → 留着缓存，状态栏说一句；
+     * 什么都没有 → 老老实实把错误摆在登录页上。
+     */
+    private suspend fun onBootFailed(error: Throwable?, hasCache: Boolean) {
+        if (error is DeckException && error.code == 401) {
+            clearCache()
+            _state.update {
+                it.copy(
+                    booting = false,
+                    account = null,
+                    sessions = emptyList(),
+                    currentSessionId = null,
+                    messages = emptyList(),
+                    loginError = null,
+                )
+            }
+            return
+        }
+        if (hasCache && _state.value.account != null) {
+            _state.update { it.copy(booting = false, toast = "连不上服务器，先显示上次的内容") }
+            return
+        }
+        val message = when (error) {
+            is DeckException -> error.message ?: "启动失败"
+            else -> "连不上服务器：${error?.message ?: error?.javaClass?.simpleName ?: "网络异常"}"
+        }
+        _state.update { it.copy(booting = false, account = null, loginError = message) }
+    }
+
+    /**
+     * 把缓存摆上界面。
+     *
+     * 正文是服务端原文（`[sticker:...]` 之类的标记还在里面），所以照常过一遍
+     * [HistoryParser]；表情清单要先就位，否则历史里的表情包会挑不到图。
+     */
+    private fun restoreCache(cached: BootCache.Snapshot) {
+        if (cached.stickers.isNotEmpty()) stickerLib = cached.stickers
+        lastHistory = cached.history
+        val messages = HistoryParser.toMessages(cached.history) { mood, name ->
+            stickerUrl(name, mood)
+        }
+        syncNextId(messages)
+        val sessionId = cached.sessionId.ifEmpty { cached.sessions.firstOrNull()?.id.orEmpty() }
+        _state.update {
+            it.copy(
+                booting = false,
+                account = Account(id = cached.accountId, name = cached.accountName),
+                persona = cached.persona,
+                sessions = cached.sessions,
+                currentSessionId = sessionId.ifEmpty { null },
+                messages = messages,
+                context = cached.context,
+                hasMoreHistory = cached.hasMore && cached.oldestId > 0L,
+                loadingOlder = false,
+                olderError = null,
+                oldestHistoryId = cached.oldestId,
+                serverUrl = api.baseUrl,
+                needsServer = false,
+            )
+        }
+    }
+
+    private suspend fun loadCache(): BootCache.Snapshot? = withContext(Dispatchers.IO) {
+        BootCache.load(DeckApp.instance, api.baseUrl)
+    }
+
+    /** 把当前界面写回缓存。正文用最近一次拉到的服务端原文，不拿渲染后的块反推。 */
+    private fun saveCache() {
+        val state = _state.value
+        val sessionId = state.currentSessionId ?: return
+        val snapshot = BootCache.Snapshot(
+            baseUrl = api.baseUrl,
+            accountId = state.account?.id ?: 0L,
+            accountName = state.account?.name.orEmpty(),
+            persona = state.persona,
+            sessions = state.sessions,
+            stickers = stickerLib,
+            sessionId = sessionId,
+            history = lastHistory,
+            context = state.context,
+            hasMore = state.hasMoreHistory,
+            oldestId = state.oldestHistoryId,
+        )
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching { BootCache.save(DeckApp.instance, snapshot) }
+        }
+    }
+
+    /** 退出登录 / 换服务器 / 换账号：界面缓存和图片缓存一起清，别把上一个人的内容留下。 */
+    private fun clearCache() {
+        stickerLib = emptyMap()
+        lastHistory = emptyList()
+        api.clearHttpCache()
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching { BootCache.clear(DeckApp.instance) }
         }
     }
 
@@ -118,6 +269,8 @@ class ChatViewModel(private val api: DeckApi) : ViewModel() {
         }
         viewModelScope.launch {
             runCatching { api.logout() }
+            // 换了服务器，上一个站的人设/会话/图片一张都不能留
+            clearCache()
             api.syncWebViewCookie()
             _state.value = ChatUiState(
                 booting = true,
@@ -216,30 +369,35 @@ class ChatViewModel(private val api: DeckApi) : ViewModel() {
         }
     }
 
-    /** 登录或注册成功后的共同收尾：拉人设、会话、表情包，并把 cookie 同步给 WebView。 */
+    /** 登录或注册成功后的共同收尾：并行拉人设、会话、表情包，并把 cookie 同步给 WebView。 */
     private suspend fun afterAuth() {
-        val info = api.me()
-        val persona = runCatching { api.persona() }.getOrDefault(Persona())
-        val sessions = runCatching { api.sessions() }.getOrDefault(emptyList())
-        stickerLib = runCatching { api.stickers() }.getOrDefault(emptyMap())
+        // 换了账号：上一个账号的界面缓存、图片缓存都不能留
+        clearCache()
+        val data = fetchBoot().getOrThrow()
+        if (data.stickers.isNotEmpty()) stickerLib = data.stickers
         api.syncWebViewCookie()
         _state.update {
             it.copy(
                 loggingIn = false,
-                account = info.account,
-                accountSessions = info.sessions,
-                persona = persona,
-                sessions = sessions,
+                account = data.info.account,
+                accountSessions = data.info.sessions,
+                persona = data.persona ?: it.persona,
+                sessions = data.sessions,
                 currentSessionId = null,
                 messages = emptyList(),
                 context = ContextUsage(),
+                hasMoreHistory = false,
+                loadingOlder = false,
+                olderError = null,
+                oldestHistoryId = 0L,
                 captcha = null,
                 authMode = AuthMode.LOGIN,
                 serverUrl = api.baseUrl,
                 needsServer = false,
+                loginError = null,
             )
         }
-        sessions.firstOrNull()?.let { openSession(it.id) }
+        data.sessions.firstOrNull()?.let { openSession(it.id) }
         checkForUpdate()
     }
 
@@ -247,6 +405,7 @@ class ChatViewModel(private val api: DeckApi) : ViewModel() {
         viewModelScope.launch {
             api.logout()
             api.syncWebViewCookie()
+            clearCache()
             _state.update {
                 ChatUiState(
                     booting = false,
@@ -339,11 +498,17 @@ class ChatViewModel(private val api: DeckApi) : ViewModel() {
         }
     }
 
-    fun openSession(id: String) {
+    /**
+     * 打开 / 切到一个会话，只拉最近一页。
+     *
+     * [silent] 为 true 表示「缓存已经画在屏幕上了，这只是静默换一份新的」：
+     * 不清空正文、失败也不弹错误，免得热启动先闪一下空白再跳回来。
+     */
+    fun openSession(id: String, silent: Boolean = false) {
         if (_state.value.busy) return
         viewModelScope.launch {
             try {
-                _state.update { it.copy(currentSessionId = id) }
+                if (!silent) _state.update { it.copy(currentSessionId = id) }
                 // 首屏只拉最近一页，更早的等用户往上翻。老服务端不认 limit，会回全量、
                 // has_more=false，行为跟以前完全一样。
                 val page = api.history(id, limit = HISTORY_PAGE)
@@ -351,6 +516,7 @@ class ChatViewModel(private val api: DeckApi) : ViewModel() {
                     stickerUrl(name, mood)
                 }
                 syncNextId(loaded)
+                lastHistory = page.history
                 _state.update {
                     it.copy(
                         messages = loaded,
@@ -362,10 +528,16 @@ class ChatViewModel(private val api: DeckApi) : ViewModel() {
                         olderError = null,
                     )
                 }
+                saveCache()
                 // 这个会话在服务器上可能还挂着一轮（重开 App、切回这个会话都会走到这儿）
                 runCatching { reattachIfRunning() }
             } catch (error: Exception) {
-                report(error)
+                // 静默刷新失败：缓存还在屏幕上，别因为一次刷新把会话清空
+                if (silent && _state.value.messages.isNotEmpty()) {
+                    _state.update { it.copy(toast = "刷新消息失败，先显示上次的内容") }
+                } else {
+                    report(error)
+                }
             }
         }
     }

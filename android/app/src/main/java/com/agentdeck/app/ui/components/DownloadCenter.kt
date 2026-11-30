@@ -118,7 +118,7 @@ object DownloadCenter {
             // 会把整个进程带崩，所以构建请求也一起包进来
             val call = try {
                 val request = Request.Builder().url(url).header("Accept", "*/*").build()
-                DeckApp.instance.api.httpClient.newCall(request)
+                DeckApp.instance.api.imageClient.newCall(request)
             } catch (error: Exception) {
                 fail(id, error.message ?: "下载地址无效")
                 return@launch
