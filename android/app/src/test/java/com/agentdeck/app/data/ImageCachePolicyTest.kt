@@ -47,6 +47,21 @@ class ImageCachePolicyTest {
     }
 
     @Test
+    fun `304 responses without a body are still recognized by path`() {
+        // 304 没有 body，拿不到 Content-Type；漏掉它，磁盘条目的保鲜期永远停在 5 分钟，
+        // 每次回前台都要重新校验一遍，用户看到的就是「图片全在转圈」
+        assertTrue(shouldCacheImageLocally("/api/persona/sticker/cat_happy.png", null))
+        assertTrue(shouldCacheImageLocally("/api/artifact/abc123/svg", null))
+        assertTrue(shouldCacheImageLocally("/api/uploads/u_7788", null))
+    }
+
+    @Test
+    fun `avatar 304 is still left alone`() {
+        assertFalse(shouldCacheImageLocally("/api/persona/avatar", null))
+        assertFalse(shouldCacheImageLocally("/api/persona/icon", null))
+    }
+
+    @Test
     fun `content type match is case insensitive`() {
         assertTrue(shouldCacheImageLocally("/api/persona/sticker/a.webp", "Image/WebP"))
     }

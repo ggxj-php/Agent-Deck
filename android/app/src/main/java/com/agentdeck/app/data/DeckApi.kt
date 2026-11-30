@@ -142,6 +142,13 @@ class DeckApi(context: android.content.Context) {
     val imageClient: OkHttpClient = client.newBuilder()
         .connectionPool(ConnectionPool(IMAGE_CONNECTIONS, 5, TimeUnit.MINUTES))
         .readTimeout(30, TimeUnit.SECONDS)
+        // 图片只走 Coil 自己的磁盘缓存，不再套一层 OkHttp Cache。
+        //
+        // 两层缓存各有一套保质期：Coil 从自己的快照里读 Cache-Control 判断要不要回源，
+        // 而 OkHttp 命中自己的缓存时网络拦截器根本不会被调用——改写缓存头那步就被跳过，
+        // Coil 的条目永远停在服务端的 5 分钟，于是一进前台所有图片都去"条件请求"一遍，
+        // 全屏都是加载占位。留一层，判断才只有一个出处。
+        .cache(null)
         // 图片的缓存头在这里改写，聊天的 JSON 响应不经过这条链
         .addNetworkInterceptor(imageCacheControl)
         .build()
@@ -750,8 +757,17 @@ class DeckApi(context: android.content.Context) {
  * 抽成独立函数是为了能单测：拦截器本体要真网络，这个判断不用。
  */
 internal fun shouldCacheImageLocally(path: String, contentType: String?): Boolean {
-    if (contentType == null || !contentType.startsWith("image/", ignoreCase = true)) return false
     if (path.startsWith("/api/persona/avatar")) return false
     if (path.startsWith("/api/persona/icon")) return false
-    return true
+    if (contentType != null && contentType.startsWith("image/", ignoreCase = true)) return true
+    // 304 没有 body，也就没有 Content-Type：这种响应必须靠路径认出来一起改写。
+    // 漏掉它的话，磁盘条目的保鲜期永远停在服务端给的 5 分钟，之后每次进前台都要
+    // 重新校验一遍——用户看到的就是"图片全在转圈"。
+    if (path.startsWith("/api/persona/sticker/")) return true
+    if (path.startsWith("/api/uploads/")) return true
+    // 产物只有 /svg、/png 两个是图，/api/artifact/{id} 本身是给 iframe 的 HTML（no-store）
+    return ARTIFACT_IMAGE_PATH.matches(path)
 }
+
+/** 产物图的路径：`/api/artifact/{id}/svg` 与 `/api/artifact/{id}/png`。 */
+private val ARTIFACT_IMAGE_PATH = Regex("^/api/artifact/[^/]+/(svg|png)$")
