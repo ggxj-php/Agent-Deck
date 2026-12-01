@@ -327,10 +327,8 @@ private fun AssistantMessage(
             .padding(vertical = 14.dp),
         verticalAlignment = Alignment.Top,
     ) {
-        AsyncImage(
-            model = avatarUrl,
-            contentDescription = null,
-            contentScale = ContentScale.Crop,
+        DeckAvatar(
+            url = avatarUrl,
             modifier = Modifier
                 .size(32.dp)
                 .shadow(4.dp, CircleShape)

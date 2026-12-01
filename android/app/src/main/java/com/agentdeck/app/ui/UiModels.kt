@@ -78,6 +78,11 @@ data class ChatUiState(
     val booting: Boolean = true,
     val account: Account? = null,
     val persona: Persona = Persona(),
+    /**
+     * 头像缓存版本。地址固定、内容会换，靠这个数字进查询串换 Coil 的缓存 key；
+     * 只有「用户主动刷新人设」时才 +1，平时不动，这样才能吃到本地缓存。
+     */
+    val avatarVersion: Int = 0,
     /** 当前生效的后端地址（用户填的优先，没填就用构建时注入的）。 */
     val serverUrl: String = "",
     /** 还没配服务器（占位地址）——登录页要把地址输入框摆出来。 */

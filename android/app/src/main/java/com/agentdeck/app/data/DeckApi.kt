@@ -750,19 +750,24 @@ class DeckApi(context: android.content.Context) {
 /**
  * 这个响应要不要被改写成「可长期缓存」。
  *
- * 图片才留：表情、上传图、产物图（含 `/api/artifact/{id}/svg`，服务端给它打的是
- * no-store，不改写的话 Coil 一张都不会落盘）。头像和图标例外——地址固定、内容会换，
- * 让它们继续按服务端给的 `max-age=300` 重新校验。
+ * 图片才留：头像、图标、表情、上传图、产物图（含 `/api/artifact/{id}/svg`，服务端给它打的是
+ * no-store，不改写的话 Coil 一张都不会落盘）。服务端对这些图给的保质期都很短
+ * （头像/表情 5 分钟、上传图 1 小时），不改写就是「每次打开都重新校验一遍」。
  *
  * 抽成独立函数是为了能单测：拦截器本体要真网络，这个判断不用。
  */
 internal fun shouldCacheImageLocally(path: String, contentType: String?): Boolean {
-    if (path.startsWith("/api/persona/avatar")) return false
-    if (path.startsWith("/api/persona/icon")) return false
     if (contentType != null && contentType.startsWith("image/", ignoreCase = true)) return true
     // 304 没有 body，也就没有 Content-Type：这种响应必须靠路径认出来一起改写。
-    // 漏掉它的话，磁盘条目的保鲜期永远停在服务端给的 5 分钟，之后每次进前台都要
+    // 漏掉它的话，磁盘条目的保鲜期永远停在服务端给的那几分钟，之后每次进前台都要
     // 重新校验一遍——用户看到的就是"图片全在转圈"。
+    //
+    // 头像/图标也在这里：服务端给的是 max-age=300，地址又是固定的
+    // （/api/persona/avatar?pid=x），不改写的话每次打开都要先问一遍服务器，
+    // 首屏那几个圆图就一直是空的。换头像靠 Persona.avatarUrl(version) 拼参数换
+    // 缓存 key，内容变了自然就重新取。
+    if (path.startsWith("/api/persona/avatar")) return true
+    if (path.startsWith("/api/persona/icon")) return true
     if (path.startsWith("/api/persona/sticker/")) return true
     if (path.startsWith("/api/uploads/")) return true
     // 产物只有 /svg、/png 两个是图，/api/artifact/{id} 本身是给 iframe 的 HTML（no-store）

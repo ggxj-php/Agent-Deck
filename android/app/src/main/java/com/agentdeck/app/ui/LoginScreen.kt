@@ -55,6 +55,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
 import com.agentdeck.app.BuildConfig
+import com.agentdeck.app.ui.components.DeckAvatar
 import com.agentdeck.app.ui.theme.DeckPalette
 import com.agentdeck.app.ui.theme.LocalPalette
 
@@ -108,10 +109,8 @@ fun LoginScreen(
                     .verticalScroll(rememberScrollState())
                     .padding(horizontal = 22.dp, vertical = 24.dp),
             ) {
-                AsyncImage(
-                    model = state.persona.avatarUrl(state.serverUrl),
-                    contentDescription = null,
-                    contentScale = ContentScale.Crop,
+                DeckAvatar(
+                    url = state.persona.avatarUrl(state.serverUrl, state.avatarVersion),
                     modifier = Modifier
                         .size(72.dp)
                         .shadow(8.dp, CircleShape)

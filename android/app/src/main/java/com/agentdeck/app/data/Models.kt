@@ -13,9 +13,20 @@ data class Persona(
     val statusThinking: String = "",
     val theme: String = "#5b6b8c",
 ) {
-    /** 头像/图标是相对路径，拼成完整 URL 交给 Coil。 */
-    fun avatarUrl(baseUrl: String): String =
-        if (avatar.startsWith("http")) avatar else baseUrl + avatar
+    /**
+     * 头像/图标是相对路径，拼成完整 URL 交给 Coil。
+     *
+     * [version] 是「换了头像」时才会变的计数：地址本身固定（`/api/persona/avatar?pid=x`），
+     * 内容却会换，所以没法靠 URL 天然失效。版本号一进查询串，缓存 key 跟着换，
+     * Coil 就会重新取一次；服务端只认 pid，多出来的参数会被忽略。
+     */
+    fun avatarUrl(baseUrl: String, version: Int = 0): String {
+        // 空地址就是「没有头像」，别拼成服务器根路径（那会拿到一段 HTML，解码必失败）
+        if (avatar.isEmpty()) return ""
+        val url = if (avatar.startsWith("http")) avatar else baseUrl + avatar
+        if (version <= 0) return url
+        return if (url.contains('?')) "$url&v=$version" else "$url?v=$version"
+    }
 }
 
 /** 登录用户。字段与后端 `auth.public_user()` 一一对应。 */

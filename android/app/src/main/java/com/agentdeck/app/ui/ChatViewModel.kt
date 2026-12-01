@@ -424,8 +424,19 @@ class ChatViewModel(private val api: DeckApi) : ViewModel() {
     /** 重新拉一次 `/api/auth/me`：用户中心打开时刷一下会话数和注册时间。 */
     fun refreshAccount() {
         viewModelScope.launch {
+            // 顺手把人设也拉一次：换过头像、改过欢迎语，在用户中心刷新最能立刻看到
+            val persona = runCatching { api.persona() }.getOrNull()
             runCatching { api.me() }.onSuccess { info ->
-                _state.update { it.copy(account = info.account, accountSessions = info.sessions) }
+                _state.update {
+                    it.copy(
+                        account = info.account,
+                        accountSessions = info.sessions,
+                        persona = persona ?: it.persona,
+                        // 头像地址是固定的（?pid=x），只能靠版本号换一份缓存 key，
+                        // 不然 Coil 会一直拿本地那张旧的
+                        avatarVersion = if (persona != null) it.avatarVersion + 1 else it.avatarVersion,
+                    )
+                }
             }
         }
     }

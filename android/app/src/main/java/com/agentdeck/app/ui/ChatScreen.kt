@@ -91,6 +91,7 @@ import com.agentdeck.app.data.SessionSummary
 import com.agentdeck.app.ui.components.Composer
 import com.agentdeck.app.ui.components.DownloadCenterScreen
 import com.agentdeck.app.ui.components.MessageItem
+import com.agentdeck.app.ui.components.DeckAvatar
 import com.agentdeck.app.ui.components.ImagePreview
 import com.agentdeck.app.ui.theme.LocalPalette
 import kotlinx.coroutines.delay
@@ -511,10 +512,8 @@ private fun AccountSheet(
                 .padding(bottom = 16.dp),
         ) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                AsyncImage(
-                    model = state.persona.avatarUrl(state.serverUrl),
-                    contentDescription = null,
-                    contentScale = ContentScale.Crop,
+                DeckAvatar(
+                    url = state.persona.avatarUrl(state.serverUrl, state.avatarVersion),
                     modifier = Modifier
                         .size(54.dp)
                         .shadow(6.dp, CircleShape)
@@ -772,10 +771,8 @@ private fun ChatHeader(
             }
             Spacer(Modifier.width(10.dp))
 
-            AsyncImage(
-                model = state.persona.avatarUrl(state.serverUrl),
-                contentDescription = null,
-                contentScale = ContentScale.Crop,
+            DeckAvatar(
+                url = state.persona.avatarUrl(state.serverUrl, state.avatarVersion),
                 modifier = Modifier
                     .size(38.dp)
                     .shadow(6.dp, CircleShape)
@@ -1019,7 +1016,7 @@ private fun MessageList(
                     message = message,
                     baseUrl = state.serverUrl,
                     palette = palette,
-                    avatarUrl = state.persona.avatarUrl(state.serverUrl),
+                    avatarUrl = state.persona.avatarUrl(state.serverUrl, state.avatarVersion),
                     onPreview = onPreview,
                     onAskPick = onAskPick,
                     onContinue = onContinue,
@@ -1137,10 +1134,8 @@ private fun EmptyHero(state: ChatUiState, palette: com.agentdeck.app.ui.theme.De
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.Center,
     ) {
-        AsyncImage(
-            model = state.persona.avatarUrl(state.serverUrl),
-            contentDescription = null,
-            contentScale = ContentScale.Crop,
+        DeckAvatar(
+            url = state.persona.avatarUrl(state.serverUrl, state.avatarVersion),
             modifier = Modifier
                 .size(84.dp)
                 .shadow(10.dp, CircleShape)
@@ -1206,10 +1201,8 @@ private fun DrawerContent(
                 .clickable(onClick = onOpenAccount)
                 .padding(vertical = 2.dp),
         ) {
-            AsyncImage(
-                model = state.persona.avatarUrl(state.serverUrl),
-                contentDescription = null,
-                contentScale = ContentScale.Crop,
+            DeckAvatar(
+                url = state.persona.avatarUrl(state.serverUrl, state.avatarVersion),
                 modifier = Modifier
                     .size(44.dp)
                     .clip(CircleShape),

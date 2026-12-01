@@ -11,7 +11,7 @@ import org.junit.Test
  * 上传图 1 小时），App 端要保证「加载过一次就留在本地」。这个函数决定哪些响应
  * 允许被改写成长期缓存，改错会有两种后果：
  * - 漏掉图片 → 第二次打开还要走网络，断网裂图；
- * - 放过头像 → 用户换了头像，画面里还是旧的那张。
+ * - 头像地址固定、内容会换，靠 Persona.avatarUrl(version) 换 key 来失效。
  */
 class ImageCachePolicyTest {
 
@@ -33,10 +33,10 @@ class ImageCachePolicyTest {
     }
 
     @Test
-    fun `persona avatar keeps revalidating`() {
-        // 地址固定、内容会换：不能被钉成 30 天
-        assertFalse(shouldCacheImageLocally("/api/persona/avatar", "image/jpeg"))
-        assertFalse(shouldCacheImageLocally("/api/persona/icon", "image/png"))
+    fun `persona avatar and icon are cached`() {
+        // 首屏那几个圆图必须在本地：服务端只给 5 分钟，不改写就是每次打开都重新问一遍
+        assertTrue(shouldCacheImageLocally("/api/persona/avatar", "image/jpeg"))
+        assertTrue(shouldCacheImageLocally("/api/persona/icon", "image/png"))
     }
 
     @Test
@@ -56,9 +56,10 @@ class ImageCachePolicyTest {
     }
 
     @Test
-    fun `avatar 304 is still left alone`() {
-        assertFalse(shouldCacheImageLocally("/api/persona/avatar", null))
-        assertFalse(shouldCacheImageLocally("/api/persona/icon", null))
+    fun `avatar 304 is recognized by path`() {
+        // 头像重新校验命中 304 时同样没有 Content-Type，漏了它就等于永远 5 分钟保质期
+        assertTrue(shouldCacheImageLocally("/api/persona/avatar", null))
+        assertTrue(shouldCacheImageLocally("/api/persona/icon", null))
     }
 
     @Test

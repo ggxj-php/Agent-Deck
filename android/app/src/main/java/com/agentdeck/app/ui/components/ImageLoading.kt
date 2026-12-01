@@ -353,3 +353,41 @@ fun rememberDeckImageRequest(
             .build()
     }
 }
+
+/** 头像统一解码边长：最大那处 84dp，3 倍屏约 252px。 */
+private const val AVATAR_PX = 256
+
+/**
+ * 头像 / 图标。同一个地址在界面里出现好几处（顶栏 54dp、抽屉 44dp、欢迎页 84dp、
+ * 消息旁 32dp），服务端那张图是 130KB 起步的原图，弱网能拖几十秒。要是各处按自己的
+ * 尺寸各要一次，首屏会同时发好几个一模一样的请求互相抢带宽——用户看到的就是
+ * 「头像一直在转」。
+ *
+ * 注意这里没用 [AsyncImage]：它会把请求的 size 换成 composable 自己的尺寸、并把
+ * memoryCacheKey 重置成 null，等于把这里的统一设置全废掉（实测一次启动仍发 4 个
+ * 同样的请求）。用 painter 才能把尺寸和 key 都钉死：一次下载、一次解码、几处共用。
+ *
+ * @param modifier 尺寸、圆角、边框由调用方给（各处不一样）
+ */
+@Composable
+fun DeckAvatar(
+    url: String,
+    modifier: Modifier = Modifier,
+) {
+    val context = LocalContext.current
+    val request = remember(url) {
+        ImageRequest.Builder(context)
+            .data(url)
+            .size(AVATAR_PX, AVATAR_PX)
+            // key 里带 url（含换头像时的版本号），换头像照样会重新取
+            .memoryCacheKey("avatar|$url")
+            .crossfade(false)
+            .build()
+    }
+    Image(
+        painter = rememberAsyncImagePainter(request),
+        contentDescription = null,
+        contentScale = ContentScale.Crop,
+        modifier = modifier,
+    )
+}
