@@ -278,6 +278,31 @@ class DeckApi(context: android.content.Context) {
         )
     }
 
+    /**
+     * 头像换没换：只看响应头里的 ETag，不下载图。
+     *
+     * 服务端不支持 HEAD（405），所以用 `Range: bytes=0-0` 取 1 个字节，代价可以忽略。
+     * 头像地址固定、内容会换，缓存又要留 30 天，只能靠这个标记决定要不要换缓存 key；
+     * 否则只能「每次打开用户中心都重下一遍 137KB」，弱网下就是一片空白。
+     *
+     * @return ETag（没有就退回 Last-Modified）；请求失败返回 null
+     */
+    suspend fun avatarTag(url: String): String? = withContext(Dispatchers.IO) {
+        runCatching {
+            val request = Request.Builder()
+                .url(url)
+                .header("Range", "bytes=0-0")
+                .build()
+            imageClient.newCall(request).execute().use { response ->
+                if (response.isSuccessful) {
+                    response.header("ETag") ?: response.header("Last-Modified")
+                } else {
+                    null
+                }
+            }
+        }.getOrNull()
+    }
+
     suspend fun sessions(): List<SessionSummary> {
         val obj = JSONObject(call("GET", "/api/sessions", null))
         val array = obj.optJSONArray("sessions") ?: JSONArray()

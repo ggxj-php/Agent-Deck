@@ -17,6 +17,8 @@ object AppSettings {
 
     private const val FILE = "deck_settings"
     private const val KEY_BASE_URL = "base_url"
+    private const val KEY_AVATAR_VERSION = "avatar_version"
+    private const val KEY_AVATAR_TAG = "avatar_tag"
 
     /**
      * 这些字样出现在地址里就当成「还没配」，登录页会把输入框摆出来。
@@ -63,7 +65,44 @@ object AppSettings {
     }
 
     fun clear(context: Context) {
-        prefs(context).edit().remove(KEY_BASE_URL).apply()
+        prefs(context).edit().remove(KEY_BASE_URL).remove(KEY_AVATAR_VERSION).apply()
+    }
+
+    /**
+     * 头像缓存版本。
+     *
+     * 头像地址是固定的（`/api/persona/avatar?pid=x`），内容却会换（用户换头像），
+     * 而缓存要留 30 天，只能靠这个数字进查询串换 Coil 的缓存 key。
+     *
+     * 必须持久化：只存在内存里的话，重启后回到 0，又会命中换头像之前那份缓存，
+     * 于是「刷新时看到新头像、重启又变回旧的」。
+     */
+    fun avatarVersion(context: Context): Int = prefs(context).getInt(KEY_AVATAR_VERSION, 0)
+
+    /** +1 并落盘，返回新版本。 */
+    fun bumpAvatarVersion(context: Context): Int {
+        val next = avatarVersion(context) + 1
+        prefs(context).edit().putInt(KEY_AVATAR_VERSION, next).apply()
+        return next
+    }
+
+    /** 退出登录 / 换账号 / 换服务器：版本归零，别让下一个人沿用上一份缓存 key。 */
+    fun resetAvatarVersion(context: Context) {
+        prefs(context).edit().putInt(KEY_AVATAR_VERSION, 0).remove(KEY_AVATAR_TAG).apply()
+    }
+
+    /**
+     * 上一次记下的头像标记（服务端 ETag）。
+     *
+     * 和 [avatarVersion] 配对：标记变了才 +1，没变就一直吃缓存。这样「换了头像能立刻看到」
+     * 和「没换就别重新下载」可以同时成立。
+     */
+    fun avatarTag(context: Context): String? = prefs(context).getString(KEY_AVATAR_TAG, null)
+
+    fun setAvatarTag(context: Context, tag: String?) {
+        prefs(context).edit().apply {
+            if (tag.isNullOrEmpty()) remove(KEY_AVATAR_TAG) else putString(KEY_AVATAR_TAG, tag)
+        }.apply()
     }
 
     /** 把用户随手输的地址补成完整 URL。 */

@@ -9,6 +9,7 @@ import com.agentdeck.app.BuildConfig
 import com.agentdeck.app.DeckApp
 import com.agentdeck.app.data.Account
 import com.agentdeck.app.data.AccountInfo
+import com.agentdeck.app.data.AppSettings
 import com.agentdeck.app.data.BootCache
 import com.agentdeck.app.data.ChatEvent
 import com.agentdeck.app.data.ContextUsage
@@ -39,7 +40,11 @@ import kotlinx.coroutines.withContext
  */
 class ChatViewModel(private val api: DeckApi) : ViewModel() {
 
-    private val _state = MutableStateFlow(ChatUiState())
+    private val _state = MutableStateFlow(
+        // 头像版本要跟着进程一起读回来，否则重启后 URL 退回不带 v 的形式，
+        // 又会命中换头像之前那份缓存
+        ChatUiState(avatarVersion = AppSettings.avatarVersion(DeckApp.instance)),
+    )
     val state: StateFlow<ChatUiState> = _state.asStateFlow()
 
     private var nextId = 1L
@@ -250,6 +255,7 @@ class ChatViewModel(private val api: DeckApi) : ViewModel() {
     /** 退出登录 / 换服务器 / 换账号：界面缓存和图片缓存一起清，别把上一个人的内容留下。 */
     private fun clearCache() {
         stickerLib = emptyMap()
+        AppSettings.resetAvatarVersion(DeckApp.instance)
         lastHistory = emptyList()
         api.clearHttpCache()
         viewModelScope.launch(Dispatchers.IO) {
@@ -400,6 +406,8 @@ class ChatViewModel(private val api: DeckApi) : ViewModel() {
             )
         }
         data.sessions.firstOrNull()?.let { openSession(it.id) }
+        // 后台对一下头像的 ETag：换了就静默换掉，没换不打扰
+        runCatching { syncAvatarTag() }
         checkForUpdate()
     }
 
@@ -424,7 +432,7 @@ class ChatViewModel(private val api: DeckApi) : ViewModel() {
     /** 重新拉一次 `/api/auth/me`：用户中心打开时刷一下会话数和注册时间。 */
     fun refreshAccount() {
         viewModelScope.launch {
-            // 顺手把人设也拉一次：换过头像、改过欢迎语，在用户中心刷新最能立刻看到
+            // 顺手把人设也拉一次：改过欢迎语、换过头像，在用户中心刷新最能立刻看到
             val persona = runCatching { api.persona() }.getOrNull()
             runCatching { api.me() }.onSuccess { info ->
                 _state.update {
@@ -432,13 +440,39 @@ class ChatViewModel(private val api: DeckApi) : ViewModel() {
                         account = info.account,
                         accountSessions = info.sessions,
                         persona = persona ?: it.persona,
-                        // 头像地址是固定的（?pid=x），只能靠版本号换一份缓存 key，
-                        // 不然 Coil 会一直拿本地那张旧的
-                        avatarVersion = if (persona != null) it.avatarVersion + 1 else it.avatarVersion,
                     )
                 }
             }
+            // 头像真的换了才换缓存 key；没换就别为了一张圆图再下一次
+            syncAvatarTag()
         }
+    }
+
+    /**
+     * 头像有没有被换掉。
+     *
+     * 头像地址是固定的（`/api/persona/avatar?pid=x`），缓存又要留 30 天，唯一靠得住
+     * 的失效信号是服务端给出的 ETag。这里只取 1 个字节比对，变了才 bump 版本号——
+     * 版本号进了 URL，Coil 的缓存 key 跟着换，各处头像重新取一次；没变则一切照旧。
+     *
+     * 失败（断网、服务端不支持 Range）就什么都不做，继续用缓存，下次再试。
+     */
+    private suspend fun syncAvatarTag() {
+        val state = _state.value
+        // 不带版本号的原始地址：带版本的话拿到的永远是「当前这份」的标记，比不出变化
+        val url = state.persona.avatarUrl(state.serverUrl)
+        if (url.isEmpty()) return
+        val tag = api.avatarTag(url) ?: return
+        val saved = AppSettings.avatarTag(DeckApp.instance)
+        if (saved.isNullOrEmpty()) {
+            // 第一次记下来：磁盘里那张就是当前的，不用重取
+            AppSettings.setAvatarTag(DeckApp.instance, tag)
+            return
+        }
+        if (saved == tag) return
+        AppSettings.setAvatarTag(DeckApp.instance, tag)
+        val version = AppSettings.bumpAvatarVersion(DeckApp.instance)
+        _state.update { it.copy(avatarVersion = version) }
     }
 
     // ---------------- 版本检查 ----------------
