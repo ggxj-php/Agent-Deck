@@ -616,10 +616,19 @@ class ChatViewModel(private val api: DeckApi) : ViewModel() {
                 val older = HistoryParser.toMessages(page.history) { mood, name ->
                     stickerUrl(name, mood)
                 }
+                val base = _state.value
+                if (base.currentSessionId != sessionId) return@launch
+                val merged = HistoryParser.prependOlder(older, base.messages)
+                // 一条都没贴上来 = 游标失效（服务端每次保存会话都是整条删掉重插，
+                // 消息 id 全部重排）或者服务端没按 before 截断，再翻还是同一批。
+                // 直接整段拉全量兜底，别让用户对着「闪一下就没动静」发呆。
+                if (merged.size == base.messages.size) {
+                    reloadAllHistory(sessionId)
+                    return@launch
+                }
                 _state.update { state ->
                     // 翻页期间切了会话：这一页不属于现在这条列表，丢掉
                     if (state.currentSessionId != sessionId) return@update state
-                    val merged = HistoryParser.prependOlder(older, state.messages)
                     state.copy(
                         messages = merged,
                         hasMoreHistory = page.hasMore && page.oldestId > 0L,
@@ -636,6 +645,53 @@ class ChatViewModel(private val api: DeckApi) : ViewModel() {
                         olderError = if (error is DeckException) error.message else "加载更早的消息失败",
                     )
                 }
+            }
+        }
+    }
+
+    /**
+     * 兜底：一次把这条会话的历史全拉回来。
+     *
+     * 分页是把老接口扩出来的，而服务端保存会话是「删掉全部消息、再整条重插」，
+     * 消息 id 每轮都会整体重排。用户在这个会话里说过一句话，App 手里的 `before`
+     * 游标就指向一条已经不存在（或者已经换成别的消息）的记录，翻页请求拿回来的
+     * 还是同一批消息，按 id 去重后一条不剩——表现就是顶部转一下、然后什么都不发生。
+     *
+     * 不带 limit/before 就是老的全量行为，一定拿得到完整历史，代价是慢一点。
+     * 只在「用户主动往上翻、且分页确实一条都没进展」时才走，首屏不受影响。
+     */
+    private suspend fun reloadAllHistory(sessionId: String) {
+        try {
+            val page = api.history(sessionId)
+            val full = HistoryParser.toMessages(page.history) { mood, name ->
+                stickerUrl(name, mood)
+            }
+            syncNextId(full)
+            lastHistory = page.history
+            _state.update { state ->
+                if (state.currentSessionId != sessionId) return@update state
+                // 新列表是旧列表的超集：前面多出来的那段就是这次补回来的旧消息，
+                // 让界面按这个偏移把滚动位置锚住，别把人甩到底部
+                val anchor = (full.size - state.messages.size).coerceAtLeast(0)
+                state.copy(
+                    messages = full,
+                    context = page.context,
+                    hasMoreHistory = false,
+                    oldestHistoryId = 0L,
+                    loadingOlder = false,
+                    olderError = null,
+                    historyResetToken = state.historyResetToken + 1,
+                    historyResetAnchor = anchor.coerceIn(0, (full.size - 1).coerceAtLeast(0)),
+                )
+            }
+            saveCache()
+        } catch (error: Exception) {
+            _state.update {
+                if (it.currentSessionId != sessionId) return@update it
+                it.copy(
+                    loadingOlder = false,
+                    olderError = if (error is DeckException) error.message else "更早的消息取不回来，稍后再试",
+                )
             }
         }
     }

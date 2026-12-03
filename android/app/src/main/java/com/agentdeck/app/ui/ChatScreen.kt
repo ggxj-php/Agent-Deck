@@ -965,6 +965,15 @@ private fun MessageList(
         }
     }
 
+    // 分页游标失效、整段换成了全量历史：列表被整体替换，key 全变了，滚动位置会飘。
+    // 按 ViewModel 算好的偏移把用户原来在读的地方锚回去。
+    LaunchedEffect(state.historyResetToken) {
+        if (state.historyResetToken == 0) return@LaunchedEffect
+        val target = state.historyResetAnchor
+            .coerceIn(0, (latestMessages.size - 1).coerceAtLeast(0))
+        if (latestMessages.isNotEmpty()) listState.scrollToItem(target)
+    }
+
     // 滚到顶自动翻页。只在「用户自己滑上来」时触发：打开会话时列表也会先停在顶部，
     // 那会儿 following 还是 true，不该顺手多拉一页；翻完页列表会锚在原来的第一条消息上
     // （index 变成 30 左右），也就不会再连着触发。

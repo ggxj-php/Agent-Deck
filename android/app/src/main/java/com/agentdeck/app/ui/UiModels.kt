@@ -100,6 +100,13 @@ data class ChatUiState(
     val olderError: String? = null,
     /** 下一页的 `before` 游标（服务端 `oldest_id`，排他）。 */
     val oldestHistoryId: Long = 0L,
+    /**
+     * 游标失效、整段换成全量历史后自增。聊天列表盯着它把滚动位置锚回来，
+     * 否则整表替换会把用户正在读的地方甩到别处。
+     */
+    val historyResetToken: Int = 0,
+    /** 换成全量后，原先列表第一条在新列表里的下标（多出来的就是前面补的那段）。 */
+    val historyResetAnchor: Int = 0,
     val context: ContextUsage = ContextUsage(),
     val busy: Boolean = false,
     val thinking: Boolean = true,
