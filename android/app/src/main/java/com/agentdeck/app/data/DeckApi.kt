@@ -47,6 +47,26 @@ internal fun historyPath(
 }
 
 /**
+ * 解析一个心情下的表情文件名清单。
+ *
+ * 服务端有过渡期：早期返回 `["happy1.webp", ...]`，现在返回
+ * `[{"name":"happy1.webp","size":68002}, ...]`（多带体积，方便客户端估算缓存）。
+ * 这里只取文件名——把整个对象 `toString()` 拼进 URL，会变成
+ * `/api/persona/sticker/%7B%22name%22...%7D`，服务端必然 404，表情就全空。
+ */
+internal fun stickerNames(array: JSONArray): List<String> =
+    (0 until array.length()).mapNotNull { index ->
+        val raw = array.optJSONObject(index)?.optString("name") ?: array.optString(index)
+        // 兜底：元素是「字符串里套 JSON」的写法也能取到名字
+        val name = if (raw.startsWith("{")) {
+            runCatching { JSONObject(raw).optString("name") }.getOrDefault("")
+        } else {
+            raw
+        }
+        name.trim().takeIf { it.isNotEmpty() && it != "null" }
+    }
+
+/**
  * 与 Agent Deck 后端通信。
  *
  * - 登录态走 HttpOnly cookie，由 [PersistentCookieJar] 加密持久化；
@@ -378,9 +398,7 @@ class DeckApi(context: android.content.Context) {
         val out = LinkedHashMap<String, List<String>>()
         for (mood in obj.keys()) {
             val array = obj.optJSONArray(mood) ?: continue
-            val names = (0 until array.length()).mapNotNull { index ->
-                array.optString(index).takeIf { it.isNotBlank() }
-            }
+            val names = stickerNames(array)
             if (names.isNotEmpty()) out[mood] = names
         }
         return out
