@@ -1,4 +1,5 @@
 package com.agentdeck.app.ui
+import android.os.SystemClock
 import androidx.compose.ui.input.pointer.pointerInput
 
 import androidx.compose.ui.platform.LocalContext
@@ -942,9 +943,13 @@ private fun MessageList(
         }
     }
 
-    // 自动跟随：生成期间默认贴着底部；用户一碰屏幕就立刻停，不抢。
+    // 自动跟随：生成期间默认贴着底部；用户拖动就停，不抢。
     // 以前用 pinned() 当前置条件，内容一长就被判成「没贴底」从而再也不滚，所以改成开关模型。
     var following by remember { mutableStateOf(true) }
+    // 最近一次手指落屏的时间。自动跟随要躲开这个时刻：
+    // scrollToItem 和点击同一帧发生的话，Compose 会把这次 tap 当成为滚动让路直接取消，
+    // 表现出来就是「点了没反应」——切后台回来正在补历史、列表自己还在滚的时候最常见。
+    var touchAt by remember { mutableStateOf(0L) }
     val dragging by listState.interactionSource.collectIsDraggedAsState()
     LaunchedEffect(dragging) {
         if (dragging) following = false
@@ -989,6 +994,8 @@ private fun MessageList(
         while (isActive) {
             delay(80)
             if (!streaming || !following) continue
+            // 手指刚碰过屏幕：这一会儿不滚，把点击让给子元素
+            if (SystemClock.uptimeMillis() - touchAt < 700L) continue
             val messages = latestMessages
             if (messages.isEmpty()) continue
             if (!listState.isScrollInProgress) {
@@ -1005,11 +1012,13 @@ private fun MessageList(
             modifier = Modifier
                 .fillMaxSize()
                 .pointerInput(Unit) {
-                    // 任何一次触摸/滑动都算用户接管，立刻停止自动跟随
+                    // 只记触屏时刻，交给上面的自动跟随去避让。
+                    // 以前这里是「任何一次触摸就 following = false」，结果点一下工具卡片，
+                    // 后面整轮回复都不再自动贴底了；真正的接管交给拖动判定。
                     awaitPointerEventScope {
                         while (true) {
                             awaitPointerEvent(androidx.compose.ui.input.pointer.PointerEventPass.Initial)
-                            if (following) following = false
+                            touchAt = SystemClock.uptimeMillis()
                         }
                     }
                 },

@@ -218,6 +218,13 @@ sealed interface ChatEvent {
     data class Compressed(val dropped: Int, val beforeTokens: Int, val afterTokens: Int) : ChatEvent
 
     /**
+     * 最终回答锚点：服务端在最终正文之后、`done` 之前发一条。
+     * 收到它说明「此刻最后一个正文块就是最终回答」，收尾时把它留在执行过程组外。
+     * 旧后端不发这个事件，App 会退回「最后一段正文」的兜底判断。
+     */
+    data object Answer : ChatEvent
+
+    /**
      * 系统提示条（不是助手说的话）：限速排队、工具熔断、后台关了某组工具……
      * 网页端对应 `noticeBubble()`，以前 App 把它当 Unknown 丢掉，用户什么都看不到。
      */

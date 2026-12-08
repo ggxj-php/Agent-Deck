@@ -782,6 +782,8 @@ class ChatViewModel(private val api: DeckApi) : ViewModel() {
             } catch (error: Exception) {
                 if (wasStopped()) {
                     handle(ChatEvent.Notice("已停止"))
+                    // 用户主动掐断，同样算中断：执行过程保持展开
+                    updateLastAssistant { it.copy(outcome = TurnOutcome.INTERRUPTED) }
                 } else {
                     val reason: String = when (error) {
                         is DeckException -> error.message ?: "请求失败"
@@ -865,7 +867,17 @@ class ChatViewModel(private val api: DeckApi) : ViewModel() {
         // 这一轮结束了：先把攒着的正文落盘，再放掉排队的表情包
         flushContent()
         flushStickers(force = true)
-        updateLastAssistant { it.copy(streaming = false, waiting = false) }
+        // 收尾时把还挂着的思考 / 工具标成结束：断流、报错、后台接回的回合，
+        // 否则它们会一直停在「思考中…」「运行中…」，折叠起来看着像还在跑。
+        updateLastAssistant { msg ->
+            msg.copy(
+                blocks = settleBlocks(msg.blocks),
+                streaming = false,
+                waiting = false,
+                // 没被 error / cut 改过的就是正常跑完
+                outcome = if (msg.outcome == TurnOutcome.RUNNING) TurnOutcome.DONE else msg.outcome,
+            )
+        }
         _state.update { it.copy(busy = false) }
         // 收掉前台服务；人在别的应用里的话补一条「回复完成了」
         ChatForeground.finished(DeckApp.instance, lastAssistantText().orEmpty())
@@ -1103,8 +1115,17 @@ class ChatViewModel(private val api: DeckApi) : ViewModel() {
                 }
             }
 
+            // 最终回答锚点：此刻最后一个正文块就是答案，收尾时把它留在执行过程组外
+            is ChatEvent.Answer -> updateLastAssistant { msg ->
+                val index = msg.blocks.indexOfLast {
+                    it is Block.Text && it.markdown.isNotBlank()
+                }
+                msg.copy(answerIndex = index)
+            }
+
             is ChatEvent.Cut -> updateLastAssistant { msg ->
                 msg.copy(
+                    outcome = TurnOutcome.INTERRUPTED,
                     blocks = msg.blocks + Block.Notice(
                         text = "回复被中断：${event.reason.ifEmpty { "网络中断" }}",
                         // 截断/断流都能靠「继续」接着讲，和网页端 noticeBubble(..., true) 一致
@@ -1134,6 +1155,8 @@ class ChatViewModel(private val api: DeckApi) : ViewModel() {
 
             is ChatEvent.Error -> updateLastAssistant { msg ->
                 msg.copy(
+                    // 出错的回合，执行过程保持展开，方便看卡在哪一步
+                    outcome = TurnOutcome.FAILED,
                     blocks = msg.blocks + Block.Notice(
                         text = "喵呜…出错了：${event.message}",
                         isError = true,
@@ -1220,6 +1243,8 @@ class ChatViewModel(private val api: DeckApi) : ViewModel() {
             } catch (error: Exception) {
                 if (wasStopped()) {
                     handle(ChatEvent.Notice("已停止"))
+                    // 用户主动掐断，同样算中断：执行过程保持展开
+                    updateLastAssistant { it.copy(outcome = TurnOutcome.INTERRUPTED) }
                 } else {
                     val reason = if (error is DeckException) {
                         error.message ?: "没接上"
@@ -1249,6 +1274,18 @@ class ChatViewModel(private val api: DeckApi) : ViewModel() {
 
     private fun settleThinking(blocks: List<Block>): List<Block> =
         blocks.map { if (it is Block.Thinking && !it.done) it.copy(done = true) else it }
+
+    /**
+     * 回合收尾：思考当「已深度思考」，工具当「结束」。
+     * 工具的 result 可能为空（断线没等到回执），界面上会显示「已中断」。
+     */
+    private fun settleBlocks(blocks: List<Block>): List<Block> = blocks.map {
+        when {
+            it is Block.Thinking && !it.done -> it.copy(done = true)
+            it is Block.Tool && !it.done -> it.copy(done = true)
+            else -> it
+        }
+    }
 
     private fun updateLastAssistant(transform: (UiMessage) -> UiMessage) {
         _state.update { current ->

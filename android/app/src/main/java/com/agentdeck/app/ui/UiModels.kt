@@ -55,6 +55,20 @@ sealed interface Block {
 
 enum class Role { USER, ASSISTANT }
 
+/** 一个回合最后是怎么结束的：决定「执行过程」收尾时要不要保持展开。 */
+enum class TurnOutcome {
+    RUNNING,
+
+    /** 正常跑完（收到过 done / 流自然结束）。 */
+    DONE,
+
+    /** 报错：执行过程保持展开，方便看卡在哪。 */
+    FAILED,
+
+    /** 断流 / 用户按了停止：同样保持展开。 */
+    INTERRUPTED,
+}
+
 /** 登录页的两个页签。 */
 enum class AuthMode { LOGIN, REGISTER }
 
@@ -72,6 +86,14 @@ data class UiMessage(
     val waiting: Boolean = false,
     val waitingLabel: String = "正在思考…",
     val waitingSince: Long = 0L,
+    /**
+     * 收到服务端 `answer` 事件时，最后一个正文块在 [blocks] 里的下标（-1 = 还没收到）。
+     * 「执行过程」靠它精确切出最终回答，而不是猜「最后一段正文」——模型最后一段
+     * 完全可能还是进度说明。
+     */
+    val answerIndex: Int = -1,
+    /** 回合结局，收尾时用来决定执行过程折叠还是保持展开。 */
+    val outcome: TurnOutcome = TurnOutcome.RUNNING,
 )
 
 data class ChatUiState(

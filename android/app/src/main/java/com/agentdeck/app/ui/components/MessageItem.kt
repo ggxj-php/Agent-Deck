@@ -50,10 +50,12 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
@@ -68,6 +70,7 @@ import coil.compose.AsyncImage
 import coil.request.ImageRequest
 import com.agentdeck.app.ui.Block
 import com.agentdeck.app.ui.Role
+import com.agentdeck.app.ui.TurnOutcome
 import com.agentdeck.app.ui.UiMessage
 import com.agentdeck.app.ui.HistoryParser
 import com.agentdeck.app.ui.StickerPart
@@ -305,6 +308,201 @@ private fun UserFileChip(name: String, size: Long) {
     }
 }
 
+/** 消息里的一块，外加它在原始 blocks 里的下标（Ask 回传选项、正文合并都要靠它）。 */
+internal data class TurnBlock(val index: Int, val block: Block)
+
+/**
+ * 一条助手消息拆成两堆：[process] 是「执行过程」总组里的东西，
+ * [outside] 是最终回答、最终产物、错误提示、选择卡这些必须留着的。
+ */
+internal data class TurnLayout(
+    val process: List<TurnBlock>,
+    val outside: List<TurnBlock>,
+    val toolCount: Int,
+    val artifactCount: Int,
+) {
+    /**
+     * 组里只有文字 / 表情、没有思考、工具、产物时，不建组——
+     * 普通聊天回复不该变成「执行过程 已完成」下面再套一段文字。
+     */
+    val hasProcess: Boolean
+        get() = process.any {
+            it.block is Block.Thinking || it.block is Block.Tool || it.block is Block.Artifact
+        }
+}
+
+/**
+ * 把一轮回复拆成「执行过程总组 + 组外内容」。
+ *
+ * 关键在最终回答怎么认：服务端在最终正文之后发一条 `answer`，[answerIndex] 就是
+ * 那一刻最后一个正文块的位置。没有这个锚点（旧后端）就退回「最后一段非空正文」，
+ * 但只在回合已经结束、也就是正文不会再变长的时候才敢这么猜。
+ *
+ * 报错 / 中断的回合干脆不切：全部留在组里，组保持展开，用户能顺着看到卡在哪一步。
+ */
+internal fun buildTurnLayout(
+    blocks: List<Block>,
+    answerIndex: Int,
+    streaming: Boolean,
+    outcome: TurnOutcome,
+): TurnLayout {
+    val failed = outcome == TurnOutcome.FAILED || outcome == TurnOutcome.INTERRUPTED
+    val finalIndex = when {
+        failed -> -1
+        answerIndex in blocks.indices && blocks[answerIndex] is Block.Text -> answerIndex
+        // 旧后端不发 answer：收尾时按「最后一段正文」兜底（运行中不能这么猜，
+        // 否则每一段流式正文都会被当成最终答案扔出组外）
+        !streaming -> blocks.indexOfLast { it is Block.Text && it.markdown.isNotBlank() }
+        else -> -1
+    }
+
+    val process = ArrayList<TurnBlock>(blocks.size)
+    val outside = ArrayList<TurnBlock>(blocks.size)
+    blocks.forEachIndexed { index, block ->
+        // 系统提示 / 错误 / 选择卡永远在组外，折叠起来用户就看不到失败原因了
+        val forcedOutside = block is Block.Notice || block is Block.Ask
+        val afterAnswer = finalIndex >= 0 && index > finalIndex
+        if (forcedOutside || index == finalIndex || afterAnswer) {
+            outside += TurnBlock(index, block)
+        } else {
+            process += TurnBlock(index, block)
+        }
+    }
+
+    val tools = process.count { it.block is Block.Tool }
+    val artifacts = process.count { it.block is Block.Artifact }
+    val hasTrace = process.any {
+        it.block is Block.Thinking || it.block is Block.Tool || it.block is Block.Artifact
+    }
+    if (!hasTrace) {
+        // 纯聊天：不建组，原顺序铺开
+        return TurnLayout(
+            process = emptyList(),
+            outside = blocks.mapIndexed { index, block -> TurnBlock(index, block) },
+            toolCount = 0,
+            artifactCount = 0,
+        )
+    }
+    return TurnLayout(process, outside, tools, artifacts)
+}
+
+/**
+ * 「执行过程」折叠组：运行中展开给人看正在干什么，回合结束自动收起。
+ *
+ * 状态用 [rememberSaveable] 存：切后台被系统回收、Activity 重建回来，
+ * 展开过的组不会莫名其妙弹回默认值——这正是一堆「点了没反应」的来源。
+ */
+@Composable
+private fun ProcessGroup(
+    items: List<TurnBlock>,
+    running: Boolean,
+    outcome: TurnOutcome,
+    toolCount: Int,
+    artifactCount: Int,
+    palette: DeckPalette,
+    baseUrl: String,
+    onPreview: (String) -> Unit,
+) {
+    var expanded by rememberSaveable { mutableStateOf(true) }
+
+    // 收尾规则：正常跑完收成一行；报错 / 中断保持展开，方便看卡在哪。
+    // 运行中不动它——用户自己收起了就别因为新事件再弹开，新回合才重置。
+    LaunchedEffect(running, outcome) {
+        when {
+            running -> Unit
+            outcome == TurnOutcome.FAILED || outcome == TurnOutcome.INTERRUPTED -> expanded = true
+            else -> expanded = false
+        }
+    }
+    val summary = when {
+        running -> if (toolCount > 0) "执行中 · $toolCount 个工具调用" else "执行中…"
+        outcome == TurnOutcome.FAILED -> "处理失败"
+        outcome == TurnOutcome.INTERRUPTED -> "已中断"
+        else -> buildString {
+            append("已完成")
+            if (toolCount > 0) append(" · $toolCount 个工具调用")
+            if (artifactCount > 0) append(" · $artifactCount 个产物")
+        }
+    }
+    val arrow by animateFloatAsState(
+        targetValue = if (expanded) 180f else 0f,
+        label = "traceArrow",
+    )
+
+    Surface(
+        color = palette.softFill,
+        shape = RoundedCornerShape(10.dp),
+        border = BorderStroke(1.dp, palette.line),
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 4.dp),
+    ) {
+        Column {
+            // 摘要行整个都是点击区：不靠 Surface 的 onClick，
+            // 免得内容一重组、点击水波纹和手势就被打断。
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable { expanded = !expanded }
+                    .padding(horizontal = 10.dp, vertical = 9.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Icon(
+                    Icons.Rounded.Psychology,
+                    contentDescription = null,
+                    modifier = Modifier.size(14.dp),
+                    tint = palette.inkSoft,
+                )
+                Spacer(Modifier.width(5.dp))
+                Text(
+                    text = "执行过程",
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = palette.inkSoft,
+                    modifier = Modifier.weight(1f),
+                )
+                Text(text = summary, fontSize = 11.5.sp, color = palette.inkSoft)
+                Spacer(Modifier.width(3.dp))
+                Icon(
+                    imageVector = Icons.Rounded.ExpandMore,
+                    contentDescription = null,
+                    modifier = Modifier
+                        .size(16.dp)
+                        .rotate(arrow),
+                    tint = palette.inkSoft,
+                )
+            }
+            if (expanded) {
+                Column(modifier = Modifier.padding(start = 6.dp, end = 6.dp, bottom = 6.dp)) {
+                    items.forEach { item ->
+                        when (val block = item.block) {
+                            // 单卡默认收起：一轮几十个工具时，全摊开会把屏幕淹了
+                            is Block.Thinking -> ThinkingCard(block, palette)
+                            is Block.Tool -> ToolCard(block, palette)
+                            is Block.Artifact -> ArtifactBlock(block, baseUrl, palette, onPreview)
+                            is Block.Text -> MarkdownWithStickers(
+                                markdown = block.markdown,
+                                palette = palette,
+                                baseUrl = baseUrl,
+                                onPreview = onPreview,
+                                // 流式期间不套选择容器：内容一直在变，选区清不掉会把点击吃掉
+                                selectable = !running,
+                            )
+
+                            is Block.Sticker -> if (block.url.isNotBlank()) {
+                                StickerImage(block.url, onPreview)
+                            }
+
+                            // Notice / Ask 永远被拆到组外，走不到这里
+                            is Block.Notice, is Block.Ask -> Unit
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 @Composable
 private fun AssistantMessage(
     message: UiMessage,
@@ -344,13 +542,38 @@ private fun AssistantMessage(
                 .border(1.dp, palette.line, bubbleShape)
                 .padding(horizontal = 13.dp, vertical = 10.dp),
         ) {
-            message.blocks.forEachIndexed { index, block ->
-                when (block) {
+            // 一轮只有一个「执行过程」总组：思考、工具、中间图卡、中间正文、表情全在里头；
+            // 最终回答 / 最终产物 / 错误 / 选择卡在外面。分组只在相关字段变化时重算。
+            val layout = remember(
+                message.blocks,
+                message.answerIndex,
+                message.streaming,
+                message.outcome,
+            ) {
+                buildTurnLayout(
+                    blocks = message.blocks,
+                    answerIndex = message.answerIndex,
+                    streaming = message.streaming,
+                    outcome = message.outcome,
+                )
+            }
+            if (layout.hasProcess) {
+                ProcessGroup(
+                    items = layout.process,
+                    running = message.streaming,
+                    outcome = message.outcome,
+                    toolCount = layout.toolCount,
+                    artifactCount = layout.artifactCount,
+                    palette = palette,
+                    baseUrl = baseUrl,
+                    onPreview = onPreview,
+                )
+            }
+            layout.outside.forEach { item ->
+                when (val block = item.block) {
                     is Block.Text -> {
                         // 选择容器下沉到 MarkdownText 内部：下载卡片 / 图片不参与选中，
                         // 否则「选中过文字」时点卡片按钮只清选区，按钮像坏了一样。
-                        // 流式期间整段都不套选择容器：内容一直在变，选区会变成清不掉的
-                        // 幽灵，把后面每一次点击都吃掉。
                         MarkdownWithStickers(
                             markdown = block.markdown,
                             palette = palette,
@@ -359,10 +582,6 @@ private fun AssistantMessage(
                             selectable = !message.streaming,
                         )
                     }
-
-                    is Block.Thinking -> ThinkingCard(block, palette)
-
-                    is Block.Tool -> ToolCard(block, palette)
 
                     is Block.Sticker -> {
                         if (block.url.isNotBlank()) {
@@ -385,8 +604,11 @@ private fun AssistantMessage(
                     is Block.Ask -> AskCard(
                         block = block,
                         palette = palette,
-                        onPick = { option -> onAskPick(message.id, index, option) },
+                        // 回传用的是原始 blocks 下标，分组之后也不能变
+                        onPick = { option -> onAskPick(message.id, item.index, option) },
                     )
+
+                    is Block.Thinking, is Block.Tool -> Unit
                 }
             }
             if (message.waiting) {
@@ -486,15 +708,20 @@ private fun MarkdownWithStickers(
 
 @Composable
 private fun ThinkingCard(block: Block.Thinking, palette: DeckPalette) {
-    var expanded by remember { mutableStateOf(false) }
+    // 总组本身是展开的，单卡就默认收起：一轮几十条思考时全摊开根本没法看。
+    // 用 rememberSaveable：切后台被回收、Activity 重建回来，状态不会弹回默认值。
+    var expanded by rememberSaveable { mutableStateOf(false) }
     Surface(
-        onClick = { expanded = !expanded },
         color = palette.softFill,
         shape = RoundedCornerShape(10.dp),
-        border = androidx.compose.foundation.BorderStroke(1.dp, palette.line),
+        border = BorderStroke(1.dp, palette.line),
         modifier = Modifier
             .fillMaxWidth()
-            .padding(vertical = 4.dp),
+            .padding(vertical = 4.dp)
+            .clip(RoundedCornerShape(10.dp))
+            // 点击挂在外层而不是 Surface(onClick)：内容一重组就把手势打断的情况，
+            // 在「切后台回来正在补历史」的时候最容易出现，用户感知就是「点了没反应」。
+            .clickable { expanded = !expanded },
     ) {
         Column(modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -535,15 +762,17 @@ private fun ThinkingCard(block: Block.Thinking, palette: DeckPalette) {
 
 @Composable
 private fun ToolCard(tool: Block.Tool, palette: DeckPalette) {
-    var expanded by remember { mutableStateOf(false) }
+    // 同上：单卡默认收起，点开再看参数和结果
+    var expanded by rememberSaveable { mutableStateOf(false) }
     Surface(
-        onClick = { expanded = !expanded },
         color = Color.White,
         shape = RoundedCornerShape(10.dp),
-        border = androidx.compose.foundation.BorderStroke(1.dp, palette.line),
+        border = BorderStroke(1.dp, palette.line),
         modifier = Modifier
             .fillMaxWidth()
-            .padding(vertical = 4.dp),
+            .padding(vertical = 4.dp)
+            .clip(RoundedCornerShape(10.dp))
+            .clickable { expanded = !expanded },
     ) {
         Column(modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -562,9 +791,14 @@ private fun ToolCard(tool: Block.Tool, palette: DeckPalette) {
                     modifier = Modifier.weight(1f),
                 )
                 Text(
-                    text = if (tool.done) "完成" else "运行中…",
+                    // 结束但没拿到回执（断流、报错、被中断），别写成「完成」骗人
+                    text = when {
+                        !tool.done -> "运行中…"
+                        tool.result == null -> "已中断"
+                        else -> "完成"
+                    },
                     fontSize = 11.5.sp,
-                    color = if (tool.done) palette.pinkDeep else palette.inkSoft,
+                    color = if (tool.done && tool.result != null) palette.pinkDeep else palette.inkSoft,
                 )
                 Spacer(Modifier.width(3.dp))
                 Icon(

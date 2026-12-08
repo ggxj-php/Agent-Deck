@@ -761,6 +761,8 @@ class DeckApi(context: android.content.Context) {
             )
 
             "await_user" -> parseAwaitUser(obj)
+            // 最终回答锚点：服务端在最终正文之后发，收尾时按它切组
+            "answer" -> ChatEvent.Answer
             "cut" -> ChatEvent.Cut(obj.optString("reason"))
             "compressed" -> ChatEvent.Compressed(
                 dropped = obj.optInt("dropped"),
