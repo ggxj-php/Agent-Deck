@@ -90,4 +90,16 @@ class BootCacheTest {
         val decoded = BootCache.decode(BootCache.encode(withBlank), snapshot.baseUrl)!!
         assertEquals(listOf(2L), decoded.history.map { it.id })
     }
+
+    /** 老版本把服务端返回的对象整个存成了字符串，这些脏值不能一直躺在缓存里。 */
+    @Test
+    fun `poisoned sticker entries from older versions are cleaned on load`() {
+        val raw = """
+            {"v":1,"base_url":"https://deck.example",
+             "stickers":{"happy":["{\"name\":\"a.webp\",\"size\":123}","b.webp"]},
+             "session":{"id":"s1"}}
+        """.trimIndent()
+        val decoded = BootCache.decode(raw, "https://deck.example")!!
+        assertEquals(listOf("a.webp", "b.webp"), decoded.stickers["happy"])
+    }
 }

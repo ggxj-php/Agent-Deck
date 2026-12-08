@@ -137,9 +137,9 @@ object BootCache {
         root.optJSONObject("stickers")?.let { obj ->
             for (mood in obj.keys()) {
                 val array = obj.optJSONArray(mood) ?: continue
-                val names = (0 until array.length()).mapNotNull { index ->
-                    array.optString(index).takeIf { it.isNotBlank() }
-                }
+                // 走和服务端清单同一套解析：老版本把 `{"name":..,"size":..}` 整个存了进来，
+                // 这些脏值会一直躺在缓存里，升级后拼出来的表情 URL 照样 404。
+                val names = stickerNames(array)
                 if (names.isNotEmpty()) stickers[mood] = names
             }
         }
