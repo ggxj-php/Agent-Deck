@@ -1079,7 +1079,9 @@ class ChatViewModel(private val api: DeckApi) : ViewModel() {
 
             is ChatEvent.ToolEnd -> updateLastAssistant { msg ->
                 val blocks = msg.blocks.toMutableList()
-                val index = blocks.indexOfLast { it is Block.Tool && it.name == event.name && !it.done }
+                // 同名工具一轮里可能调好几次：按出现顺序配对（先开始的先收尾），
+                // 用「最后一张未完成」会让后一张把前一张顶掉，前一张永远停在「运行中…」
+                val index = blocks.pendingToolIndex(event.name)
                 if (index >= 0) {
                     val tool = blocks[index] as Block.Tool
                     blocks[index] = tool.copy(result = event.result, done = true)
@@ -1111,7 +1113,14 @@ class ChatViewModel(private val api: DeckApi) : ViewModel() {
             is ChatEvent.Artifact -> {
                 flushStickers(force = true)
                 updateLastAssistant { msg ->
-                    msg.copy(blocks = settleThinking(msg.blocks) + Block.Artifact(event.id, event.title))
+                    msg.copy(
+                        blocks = settleThinking(msg.blocks) + Block.Artifact(
+                            id = event.id,
+                            title = event.title,
+                            // 最终交付物要留在执行过程组外，别跟着过程草图一起被折起来
+                            deliverable = event.deliverable,
+                        )
+                    )
                 }
             }
 

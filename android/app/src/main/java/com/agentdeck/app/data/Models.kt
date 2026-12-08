@@ -206,7 +206,15 @@ sealed interface ChatEvent {
     data class ToolStart(val name: String, val arguments: String) : ChatEvent
     data class ToolEnd(val name: String, val result: String) : ChatEvent
     data class Sticker(val mood: String, val name: String) : ChatEvent
-    data class Artifact(val id: String, val title: String) : ChatEvent
+    /**
+     * 助手画出来的图。[deliverable] 为 true 表示这是最终交付物（工具调用时传了
+     * `deliverable=true`），要留在执行过程组外直接显示；false 是过程草图，收进总组。
+     */
+    data class Artifact(
+        val id: String,
+        val title: String,
+        val deliverable: Boolean = false,
+    ) : ChatEvent
 
     /** 服务端让用户拍板：弹选择卡（网页端 ask_user 的 SSE 事件）。 */
     data class AwaitUser(

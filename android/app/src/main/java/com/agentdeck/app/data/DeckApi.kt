@@ -758,6 +758,9 @@ class DeckApi(context: android.content.Context) {
             "artifact" -> ChatEvent.Artifact(
                 id = obj.optString("id"),
                 title = obj.optString("title"),
+                // 工具传了 deliverable=true 的产物是「最终交付物」：网页端靠它把成品留在
+                // 聊天里、过程草图收进执行过程组，App 以前不看这个字段，成品也被折进去了
+                deliverable = obj.optBoolean("deliverable"),
             )
 
             "await_user" -> parseAwaitUser(obj)

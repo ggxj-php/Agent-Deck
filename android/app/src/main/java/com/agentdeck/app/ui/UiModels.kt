@@ -38,8 +38,18 @@ sealed interface Block {
         val canContinue: Boolean = false,
     ) : Block
 
-    /** 助手画出来的图/卡片，点开用浏览器看。 */
-    data class Artifact(val id: String, val title: String) : Block
+    /**
+     * 助手画出来的图/卡片，点开用浏览器看。
+     *
+     * [deliverable] 由服务端的 `artifact` 事件给出（工具调用时传了 `deliverable=true`）：
+     * 这类是「最终交付物」，必须留在执行过程组外直接显示；没标记的是过程草图，
+     * 收进已折叠的总组里，不占版面。
+     */
+    data class Artifact(
+        val id: String,
+        val title: String,
+        val deliverable: Boolean = false,
+    ) : Block
 
     /**
      * ask_user 选择卡：模型要用户拍板时弹出来。
@@ -54,6 +64,13 @@ sealed interface Block {
 }
 
 enum class Role { USER, ASSISTANT }
+
+/**
+ * 找到同名里还没有回执的那张工具卡：按出现顺序配对（先开始的先收尾）。
+ * 用「最后一张未完成」会让后一张把前一张顶掉，前一张永远停在「运行中…」。
+ */
+internal fun List<Block>.pendingToolIndex(name: String): Int =
+    indexOfFirst { it is Block.Tool && it.name == name && !it.done }
 
 /** 一个回合最后是怎么结束的：决定「执行过程」收尾时要不要保持展开。 */
 enum class TurnOutcome {

@@ -126,4 +126,46 @@ class TurnLayoutTest {
         assertTrue(layout.outside.single().block is Block.Ask)
         assertEquals(1, layout.outside.single().index)
     }
+
+    @Test
+    fun `deliverable artifact stays outside and is not counted`() {
+        // 工具传了 deliverable=true：成品图不能跟着过程草图被折进总组，
+        // 否则用户看到的就是「答完了但图没了」
+        val blocks = listOf(
+            Block.Thinking("想"),
+            Block.Tool("draw_diagram", args = "{}", result = "{}", done = true),
+            Block.Artifact("a1", "成品图", deliverable = true),
+            Block.Artifact("a2", "过程草图"),
+            Block.Text("答案"),
+        )
+        val layout = buildTurnLayout(blocks, answerIndex = 4, streaming = false, outcome = TurnOutcome.DONE)
+
+        val outsideArtifacts = layout.outside.filter { it.block is Block.Artifact }
+        assertEquals(listOf(2), outsideArtifacts.map { it.index })
+        // 只有草图算「产物」，成品是交付物不算过程统计
+        assertEquals(1, layout.artifactCount)
+        assertEquals(1, layout.toolCount)
+    }
+
+    @Test
+    fun `only a deliverable artifact does not create a group`() {
+        val blocks = listOf(
+            Block.Artifact("a1", "成品图", deliverable = true),
+            Block.Text("答案"),
+        )
+        val layout = buildTurnLayout(blocks, answerIndex = 1, streaming = false, outcome = TurnOutcome.DONE)
+
+        assertFalse(layout.hasProcess)
+        assertEquals(2, layout.outside.size)
+    }
+
+    @Test
+    fun `same-name tools pair in appearance order`() {
+        val pending = listOf(Block.Tool("search", "{}"), Block.Tool("search", "{}"))
+        assertEquals(0, pending.pendingToolIndex("search"))
+
+        val halfDone = listOf(Block.Tool("search", "{}", done = true), Block.Tool("search", "{}"))
+        assertEquals(1, halfDone.pendingToolIndex("search"))
+        assertEquals(-1, halfDone.pendingToolIndex("other"))
+    }
 }

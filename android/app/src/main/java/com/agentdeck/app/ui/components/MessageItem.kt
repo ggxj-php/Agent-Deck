@@ -361,8 +361,11 @@ internal fun buildTurnLayout(
     blocks.forEachIndexed { index, block ->
         // 系统提示 / 错误 / 选择卡永远在组外，折叠起来用户就看不到失败原因了
         val forcedOutside = block is Block.Notice || block is Block.Ask
+        // 最终交付物（工具调了 deliverable=true）也必须在组外：成品图被折进
+        // 「执行过程」里，用户看到的就是「答完了但图没了」。
+        val isDeliverable = block is Block.Artifact && block.deliverable
         val afterAnswer = finalIndex >= 0 && index > finalIndex
-        if (forcedOutside || index == finalIndex || afterAnswer) {
+        if (forcedOutside || isDeliverable || index == finalIndex || afterAnswer) {
             outside += TurnBlock(index, block)
         } else {
             process += TurnBlock(index, block)
@@ -415,7 +418,13 @@ private fun ProcessGroup(
         }
     }
     val summary = when {
-        running -> if (toolCount > 0) "执行中 · $toolCount 个工具调用" else "执行中…"
+        // 运行中就要能看到「跑了几个工具、出了几张图」，和网页端 meta 一致
+        running -> buildString {
+            append("执行中")
+            if (toolCount > 0) append(" · $toolCount 个工具调用")
+            if (artifactCount > 0) append(" · $artifactCount 个产物")
+            if (toolCount == 0 && artifactCount == 0) append("…")
+        }
         outcome == TurnOutcome.FAILED -> "处理失败"
         outcome == TurnOutcome.INTERRUPTED -> "已中断"
         else -> buildString {
@@ -477,8 +486,8 @@ private fun ProcessGroup(
                     items.forEach { item ->
                         when (val block = item.block) {
                             // 单卡默认收起：一轮几十个工具时，全摊开会把屏幕淹了
-                            is Block.Thinking -> ThinkingCard(block, palette)
-                            is Block.Tool -> ToolCard(block, palette)
+                            is Block.Thinking -> ThinkingCard(block, palette, running = running)
+                            is Block.Tool -> ToolCard(block, palette, running = running)
                             is Block.Artifact -> ArtifactBlock(block, baseUrl, palette, onPreview)
                             is Block.Text -> MarkdownWithStickers(
                                 markdown = block.markdown,
@@ -707,10 +716,19 @@ private fun MarkdownWithStickers(
 }
 
 @Composable
-private fun ThinkingCard(block: Block.Thinking, palette: DeckPalette) {
+private fun ThinkingCard(block: Block.Thinking, palette: DeckPalette, running: Boolean = true) {
     // 总组本身是展开的，单卡就默认收起：一轮几十条思考时全摊开根本没法看。
     // 用 rememberSaveable：切后台被回收、Activity 重建回来，状态不会弹回默认值。
     var expanded by rememberSaveable { mutableStateOf(false) }
+    // 回合收尾时把所有单卡收起来（和网页端 collapseProcess 里 details.open=false 一致）；
+    // settled 保证只收这一次，收尾后用户自己点开的卡不会被再次折叠
+    var settled by rememberSaveable { mutableStateOf(false) }
+    LaunchedEffect(running) {
+        if (!running && !settled) {
+            expanded = false
+            settled = true
+        }
+    }
     Surface(
         color = palette.softFill,
         shape = RoundedCornerShape(10.dp),
@@ -761,9 +779,16 @@ private fun ThinkingCard(block: Block.Thinking, palette: DeckPalette) {
 }
 
 @Composable
-private fun ToolCard(tool: Block.Tool, palette: DeckPalette) {
+private fun ToolCard(tool: Block.Tool, palette: DeckPalette, running: Boolean = true) {
     // 同上：单卡默认收起，点开再看参数和结果
     var expanded by rememberSaveable { mutableStateOf(false) }
+    var settled by rememberSaveable { mutableStateOf(false) }
+    LaunchedEffect(running) {
+        if (!running && !settled) {
+            expanded = false
+            settled = true
+        }
+    }
     Surface(
         color = Color.White,
         shape = RoundedCornerShape(10.dp),
