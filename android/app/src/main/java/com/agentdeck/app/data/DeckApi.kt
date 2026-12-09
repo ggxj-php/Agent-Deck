@@ -797,13 +797,10 @@ class DeckApi(context: android.content.Context) {
                 mood = obj.optString("mood"),
                 name = obj.optString("name"),
             )
-            "artifact" -> ChatEvent.Artifact(
-                id = obj.optString("id"),
-                title = obj.optString("title"),
-                // 工具传了 deliverable=true 的产物是「最终交付物」：网页端靠它把成品留在
-                // 聊天里、过程草图收进执行过程组，App 以前不看这个字段，成品也被折进去了
-                deliverable = obj.optBoolean("deliverable"),
-            )
+            "artifact" -> parseArtifact(obj)
+            // 旧成品让位通知：服务端保证它先于新 artifact 事件到达。
+            // 只撤旧卡，不在这里画新卡（新卡由紧跟的 artifact 事件负责）。
+            "artifact_superseded" -> parseArtifactSuperseded(obj)
 
             "await_user" -> parseAwaitUser(obj)
             // 显式任务清单：每次都是完整列表，客户端原地替换同一张卡

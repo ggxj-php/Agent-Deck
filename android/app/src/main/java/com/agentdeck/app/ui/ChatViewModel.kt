@@ -409,6 +409,8 @@ class ChatViewModel(private val api: DeckApi) : ViewModel() {
                 sessions = data.sessions,
                 currentSessionId = null,
                 messages = emptyList(),
+                // 换了账号：上一个人的交付槽位不能留，否则同题号会把新图撤掉
+                finalArtifacts = emptyMap(),
                 context = ContextUsage(),
                 hasMoreHistory = false,
                 loadingOlder = false,
@@ -549,6 +551,8 @@ class ChatViewModel(private val api: DeckApi) : ViewModel() {
                             sessions = listOf(session) + it.sessions,
                             currentSessionId = session.id,
                             messages = emptyList(),
+                            // 新会话里还没有任何成品，槽位表清空
+                            finalArtifacts = emptyMap(),
                             context = ContextUsage(),
                             hasMoreHistory = false,
                             loadingOlder = false,
@@ -569,6 +573,9 @@ class ChatViewModel(private val api: DeckApi) : ViewModel() {
      */
     fun openSession(id: String, silent: Boolean = false) {
         if (_state.value.busy) return
+        // 槽位是会话内的概念：切到另一个会话就是另一批题，上一个会话的 key 不能带过来，
+        // 否则同一题的 Q4 会把新会话里的成品误撤掉
+        val switching = _state.value.currentSessionId != id
         viewModelScope.launch {
             try {
                 if (!silent) _state.update { it.copy(currentSessionId = id) }
@@ -585,6 +592,8 @@ class ChatViewModel(private val api: DeckApi) : ViewModel() {
                         messages = loaded,
                         context = page.context,
                         currentSessionId = id,
+                        // 换会话就重置槽位表；同一个会话的静默刷新保留，key 还指向有效卡片
+                        finalArtifacts = if (switching) emptyMap() else it.finalArtifacts,
                         hasMoreHistory = page.hasMore && page.oldestId > 0L,
                         oldestHistoryId = page.oldestId,
                         loadingOlder = false,
@@ -1172,14 +1181,16 @@ class ChatViewModel(private val api: DeckApi) : ViewModel() {
 
             is ChatEvent.Artifact -> {
                 flushStickers(force = true)
-                updateLastAssistant { msg ->
-                    msg.copy(
-                        blocks = settleThinking(msg.blocks) + Block.Artifact(
-                            id = event.id,
-                            title = event.title,
-                            // 最终交付物要留在执行过程组外，别跟着过程草图一起被折起来
-                            deliverable = event.deliverable,
-                        )
+                applyArtifact(event)
+            }
+
+            // 旧最终版让位：先撤旧卡，新卡紧跟其后的 artifact 事件补上。
+            // 不弹提示、不报错——用户只会看到「同一道题的图换成了新的一版」。
+            is ChatEvent.ArtifactSuperseded -> {
+                _state.update { current ->
+                    current.copy(
+                        messages = removeArtifactCard(current.messages, event.id),
+                        finalArtifacts = dropSupersededSlot(current.finalArtifacts, event.key, event.id),
                     )
                 }
             }
@@ -1580,6 +1591,49 @@ class ChatViewModel(private val api: DeckApi) : ViewModel() {
             val now = resolveTodoExpanded(msg.todoExpanded, msg.streaming, msg.outcome)
             list[index] = msg.copy(todoExpanded = !now)
             current.copy(messages = list)
+        }
+    }
+
+    /**
+     * 收到一张产物卡：先挂到当前回合末尾，再撤掉同槽位（`deliverable_key`）的旧成品。
+     *
+     * 顺序不能反：撤旧卡时如果那条消息只剩这一张图，会被整条丢掉，先撤再挂就可能挂到
+     * 上一轮去（模型隔一轮重画时就会这样）。先挂后撤，撤掉的那条一定不含刚挂上的新卡。
+     */
+    private fun applyArtifact(event: ChatEvent.Artifact) {
+        val key = normalizeSlotKey(event.key)
+        // 只有「最终交付 + 有槽位」才参与跨图替换；老服务端没 key，多张图照旧并排保留
+        val stale = if (event.deliverable) {
+            slotToReplace(_state.value.finalArtifacts, key, event.id)
+        } else {
+            null
+        }
+        _state.update { current ->
+            val list = current.messages.toMutableList()
+            val index = list.indexOfLast { it.role == Role.ASSISTANT }
+            if (index < 0) return@update current
+            val msg = list[index]
+            // 断线重连会重放一段事件，同一张图可能来第二遍：已经挂过就不再挂一张
+            val duplicated = msg.blocks.any { it is Block.Artifact && it.id == event.id }
+            if (!duplicated) {
+                list[index] = msg.copy(
+                    blocks = settleThinking(msg.blocks) + Block.Artifact(
+                        id = event.id,
+                        title = event.title,
+                        // 最终交付物要留在执行过程组外，别跟着过程草图一起被折起来
+                        deliverable = event.deliverable,
+                        key = key.orEmpty(),
+                    ),
+                )
+            }
+            current.copy(
+                messages = if (stale != null) removeArtifactCard(list, stale) else list,
+                finalArtifacts = if (event.deliverable && key != null) {
+                    current.finalArtifacts + (key to event.id)
+                } else {
+                    current.finalArtifacts
+                },
+            )
         }
     }
 

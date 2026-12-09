@@ -45,11 +45,16 @@ sealed interface Block {
      * [deliverable] 由服务端的 `artifact` 事件给出（工具调用时传了 `deliverable=true`）：
      * 这类是「最终交付物」，必须留在执行过程组外直接显示；没标记的是过程草图，
      * 收进已折叠的总组里，不占版面。
+     *
+     * [key] 是交付槽位（`deliverable_key`）。历史正文的标记里没有这一层——后端在旧版被
+     * 顶掉时会把正文标记的第三段摘掉，历史刷新后天然只剩一个「最终交付」。所以它只对
+     * 实时流有意义：同一个 key 的新版到达时，靠它认出该撤哪张旧卡。
      */
     data class Artifact(
         val id: String,
         val title: String,
         val deliverable: Boolean = false,
+        val key: String = "",
     ) : Block
 
     /**
@@ -180,6 +185,13 @@ data class ChatUiState(
     val sessions: List<SessionSummary> = emptyList(),
     val currentSessionId: String? = null,
     val messages: List<UiMessage> = emptyList(),
+    /**
+     * 交付槽位当前指向哪张图：`deliverable_key -> artifact id`（APP-workdoc-v4）。
+     *
+     * 只对实时流有效，且只在本会话内有效：切会话 / 新建会话要清空。历史刷新不清——历史里的
+     * 标记本来就不带 key，后端已经把被顶掉的旧版降级成了普通产物，不需要客户端再去重。
+     */
+    val finalArtifacts: Map<String, String> = emptyMap(),
     /** 前面还有更早的消息（服务端 `has_more`），顶部给「加载更早」。 */
     val hasMoreHistory: Boolean = false,
     /** 正在往前翻页；按钮/自动触发都要靠它防连点。 */

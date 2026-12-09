@@ -231,11 +231,29 @@ sealed interface ChatEvent {
     /**
      * 助手画出来的图。[deliverable] 为 true 表示这是最终交付物（工具调用时传了
      * `deliverable=true`），要留在执行过程组外直接显示；false 是过程草图，收进总组。
+     *
+     * [key] 是交付槽位（`deliverable_key`，一般是题号 Q1/Q2…）。同一道题重画时复用同一个
+     * key，新版会把旧版从界面上顶掉（APP-workdoc-v4）。旧服务端没有这个字段 → 空串，
+     * 走原来的逻辑（多张图并排保留）。
      */
     data class Artifact(
         val id: String,
         val title: String,
         val deliverable: Boolean = false,
+        val key: String = "",
+    ) : ChatEvent
+
+    /**
+     * 同一槽位出现了新最终版，服务端在**新 artifact 事件之前**发这条通知旧卡让位。
+     *
+     * [replacedBy] 是新图 id，目前只用于日志/排查，界面上不去找它——新卡紧跟其后由
+     * [Artifact] 事件补上，这里只负责把 [id] 那张撤掉。
+     */
+    data class ArtifactSuperseded(
+        val id: String,
+        val title: String,
+        val key: String = "",
+        val replacedBy: String = "",
     ) : ChatEvent
 
     /** 服务端让用户拍板：弹选择卡（网页端 ask_user 的 SSE 事件）。 */
