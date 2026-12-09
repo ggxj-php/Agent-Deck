@@ -123,4 +123,46 @@ class HistoryPagingTest {
         val existing = HistoryParser.toMessages(listOf(HistoryItem("user", "只有这些", 300)), noStickers)
         assertTrue(HistoryParser.prependOlder(emptyList(), existing) === existing)
     }
+
+    // ---------------- 翻页有没有进展 ----------------
+
+    /**
+     * 切点合并不涨条数，但确实补上了新内容。
+     *
+     * 以前用「合并后 size 没变」判断没进展，这一页会被误判成游标失效：
+     * 接着走全量兜底、把 hasMoreHistory 关掉，分页从此再也点不动。
+     */
+    @Test
+    fun mergeAtBoundaryStillCountsAsProgress() {
+        val existing = HistoryParser.toMessages(
+            listOf(HistoryItem("assistant", "后半段", 301)),
+            noStickers,
+        )
+        val older = HistoryParser.toMessages(
+            listOf(HistoryItem("assistant", "前半段", 300)),
+            noStickers,
+        )
+        val merged = HistoryParser.prependOlder(older, existing)
+        assertEquals(existing.size, merged.size)            // 条数一模一样
+        assertEquals(1, HistoryParser.freshCount(older, existing))  // 但确实有 1 条新的
+    }
+
+    @Test
+    fun fullyDuplicatedPageHasNoProgress() {
+        val existing = HistoryParser.toMessages(
+            listOf(HistoryItem("user", "同一条", 300), HistoryItem("assistant", "同一条回答", 301)),
+            noStickers,
+        )
+        val older = HistoryParser.toMessages(
+            listOf(HistoryItem("user", "同一条", 300), HistoryItem("assistant", "同一条回答", 301)),
+            noStickers,
+        )
+        assertEquals(0, HistoryParser.freshCount(older, existing))
+    }
+
+    @Test
+    fun emptyPageHasNoProgress() {
+        val existing = HistoryParser.toMessages(listOf(HistoryItem("user", "只有这些", 300)), noStickers)
+        assertEquals(0, HistoryParser.freshCount(emptyList(), existing))
+    }
 }

@@ -621,7 +621,11 @@ class ChatViewModel(private val api: DeckApi) : ViewModel() {
         if (current.busy || current.loadingOlder || !current.hasMoreHistory) return
         val cursor = current.oldestHistoryId
         if (cursor <= 0L) {
-            _state.update { it.copy(hasMoreHistory = false) }
+            // 没有游标：可能是老服务端（历史不带 id），也可能首屏 oldest_id 就是 0。
+            // 以前这里直接把 hasMoreHistory 关掉，用户从此再也翻不动；改成走一次全量兜底，
+            // 能拿到多少铺多少（全量之后本来也不需要再分页）。
+            _state.update { it.copy(loadingOlder = true, olderError = null) }
+            viewModelScope.launch { reloadAllHistory(sessionId) }
             return
         }
         _state.update { it.copy(loadingOlder = true, olderError = null) }
@@ -639,10 +643,14 @@ class ChatViewModel(private val api: DeckApi) : ViewModel() {
                 val base = _state.value
                 if (base.currentSessionId != sessionId) return@launch
                 val merged = HistoryParser.prependOlder(older, base.messages)
-                // 一条都没贴上来 = 游标失效（服务端每次保存会话都是整条删掉重插，
+                // 一条新消息都没贴上来 = 游标失效（服务端每次保存会话都是整条删掉重插，
                 // 消息 id 全部重排）或者服务端没按 before 截断，再翻还是同一批。
                 // 直接整段拉全量兜底，别让用户对着「闪一下就没动静」发呆。
-                if (merged.size == base.messages.size) {
+                //
+                // 注意不能用 merged.size 比：分页切点正好落在两页交界的一轮回复中间时，
+                // prependOlder 会把它们合并成一个气泡（1 条新消息 + 合并 = 条数不变），
+                // 那是有进展的，按条数比会误判成「没进展」，接着走全量把分页彻底关掉。
+                if (HistoryParser.freshCount(older, base.messages) == 0) {
                     reloadAllHistory(sessionId)
                     return@launch
                 }

@@ -46,6 +46,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
+import androidx.compose.material.icons.rounded.KeyboardArrowUp
 import androidx.compose.material.icons.rounded.Menu
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
@@ -945,6 +946,13 @@ private fun MessageList(
         }
     }
 
+    // 列表是否停在最顶上（第一条消息就是首条）。翻页入口只在此时露出来。
+    val atTop by remember {
+        derivedStateOf {
+            listState.firstVisibleItemIndex == 0 && listState.firstVisibleItemScrollOffset == 0
+        }
+    }
+
     // 自动跟随：生成期间默认贴着底部；用户拖动就停，不抢。
     // 以前用 pinned() 当前置条件，内容一长就被判成「没贴底」从而再也不滚，所以改成开关模型。
     var following by remember { mutableStateOf(true) }
@@ -963,9 +971,12 @@ private fun MessageList(
         if (state.busy) following = true
     }
 
-    // 打开会话 / 历史刚加载完：直接贴到最新一条，不用用户自己滑。
+    // 打开会话 / 新消息到达：直接贴到最新一条，不用用户自己滑。
     // 一次到位（scrollOffset 超大会被夹到最大滚动量），别先落到消息开头再跳到底。
-    LaunchedEffect(state.messages.size) {
+    //
+    // key 用「最后一条的 id」而不是「消息条数」：往上翻旧页是往头部插，
+    // 条数变了但最后一条没变，这时候绝不能把人拽到底部去。
+    LaunchedEffect(state.currentSessionId, latestMessages.lastOrNull()?.id) {
         val messages = latestMessages
         if (following && messages.isNotEmpty()) {
             listState.scrollToItem(messages.lastIndex, scrollOffset = 1_000_000)
@@ -984,11 +995,26 @@ private fun MessageList(
     // 滚到顶自动翻页。只在「用户自己滑上来」时触发：打开会话时列表也会先停在顶部，
     // 那会儿 following 还是 true，不该顺手多拉一页；翻完页列表会锚在原来的第一条消息上
     // （index 变成 30 左右），也就不会再连着触发。
+    //
+    // 这里必须把「是否正在拖动」一起观察：只盯 firstVisibleItemIndex 的话，一旦某次到顶
+    // 恰好被 busy / loadingOlder 挡掉（比如任务还在跑），索引就停在 0 不再变化，
+    // 用户再怎么往上滑都不会再触发——看起来就是「翻页彻底失效」，只有退出去重进才恢复。
+    // 盯着 (index, dragging) 这个二元组，每次松手在顶部都会重新给一次机会。
     LaunchedEffect(listState, state.currentSessionId) {
-        snapshotFlow { listState.firstVisibleItemIndex }
-            .collect { index ->
-                if (index == 0 && !following) onLoadOlder()
+        snapshotFlow { listState.firstVisibleItemIndex to listState.isScrollInProgress }
+            .collect { (index, scrolling) ->
+                if (index == 0 && !scrolling && !following) onLoadOlder()
             }
+    }
+
+    // 长任务跑完那一刻，用户可能正停在顶部等着翻页（刚才被 busy 挡了）。
+    // 任务一结束补一次，不用他再滑一下。
+    val latestState by rememberUpdatedState(state)
+    LaunchedEffect(state.busy) {
+        if (state.busy) return@LaunchedEffect
+        if (latestState.hasMoreHistory && !following && listState.firstVisibleItemIndex == 0) {
+            onLoadOlder()
+        }
     }
 
     // 只有正在流式输出、且用户没有接管时才跟随；空闲时这个循环什么都不做。
@@ -1058,15 +1084,19 @@ private fun MessageList(
             item { Spacer(Modifier.height(8.dp)) }
         }
 
-        // 翻旧页的提示浮在顶部，不占列表。
+        // 翻旧页的入口浮在顶部，不占列表。
         // 放进 LazyColumn 当第一行会踩一个坑：列表滚动锚点会钉在那一行上，
         // 旧消息插在它后面，用户正在读的内容就被整屏顶掉了。
-        if (state.loadingOlder || state.olderError != null) {
-            OlderLoadingTip(
+        //
+        // 只在列表真停在顶部时才露出来：常驻会把正文盖住，用户读中间那段时很碍事。
+        // 到了顶部就有明确入口（和网页端那颗按钮等价），自动加载被 busy 挡掉也不至于没路走。
+        if (atTop && (state.loadingOlder || state.olderError != null || state.hasMoreHistory)) {
+            OlderTip(
                 loading = state.loadingOlder,
                 error = state.olderError,
+                busy = state.busy,
                 palette = palette,
-                onRetry = onLoadOlder,
+                onClick = onLoadOlder,
                 modifier = Modifier
                     .align(Alignment.TopCenter)
                     .padding(top = 6.dp),
@@ -1112,46 +1142,69 @@ private fun MessageList(
 }
 
 /**
- * 翻旧页的浮层提示：加载中转圈，失败给一句能点的重试。
+ * 翻旧页的入口：还有更早的消息时是一颗「加载更早」按钮，加载中转圈，失败可点重试。
  *
  * 它是浮在列表上的，不是列表的一行 —— 列表行会成为滚动锚点，旧消息插进来时
  * 用户正在读的位置会被顶掉一屏。
  */
 @Composable
-private fun OlderLoadingTip(
+private fun OlderTip(
     loading: Boolean,
     error: String?,
+    busy: Boolean,
     palette: com.agentdeck.app.ui.theme.DeckPalette,
-    onRetry: () -> Unit,
+    onClick: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    // 正在回复时不让翻：流式追加和往上翻同时改列表，容易把正在生成的那条合坏。
+    // 这里明确显示成灰色不可点，比「点了一下什么也没发生」清楚。
+    val enabled = !loading && !busy
     Surface(
         color = palette.bubble,
         shape = RoundedCornerShape(999.dp),
         border = androidx.compose.foundation.BorderStroke(1.dp, palette.line),
         shadowElevation = 4.dp,
         modifier = modifier.then(
-            if (loading || error == null) Modifier else Modifier.clickable(onClick = onRetry),
+            if (enabled) Modifier.clickable(onClick = onClick) else Modifier,
         ),
     ) {
         Row(
             modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            if (loading) {
-                CircularProgressIndicator(
-                    modifier = Modifier.size(12.dp),
-                    strokeWidth = 1.5.dp,
-                    color = palette.accent,
-                )
-                Spacer(Modifier.width(6.dp))
-                Text("正在加载更早的消息…", fontSize = 11.5.sp, color = palette.inkSoft)
-            } else {
-                Text(
-                    text = "${error.orEmpty()}，点此重试",
+            when {
+                loading -> {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(12.dp),
+                        strokeWidth = 1.5.dp,
+                        color = palette.accent,
+                    )
+                    Spacer(Modifier.width(6.dp))
+                    Text("正在加载更早的消息…", fontSize = 11.5.sp, color = palette.inkSoft)
+                }
+
+                error != null -> Text(
+                    text = "${error}，点此重试",
                     fontSize = 11.5.sp,
                     color = MaterialTheme.colorScheme.error,
                 )
+
+                busy -> Text(
+                    text = "回复结束后可加载更早",
+                    fontSize = 11.5.sp,
+                    color = palette.inkSoft.copy(alpha = 0.55f),
+                )
+
+                else -> {
+                    Icon(
+                        Icons.Rounded.KeyboardArrowUp,
+                        contentDescription = null,
+                        tint = palette.inkSoft,
+                        modifier = Modifier.size(14.dp),
+                    )
+                    Spacer(Modifier.width(4.dp))
+                    Text("加载更早", fontSize = 11.5.sp, color = palette.inkSoft)
+                }
             }
         }
     }

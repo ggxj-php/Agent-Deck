@@ -116,6 +116,19 @@ object HistoryParser {
      *   assistant（工具调用会拆条），[toMessages] 本来就是合并的；如果切点正好在拆分处，
      *   一页内各自都合不起来，屏幕上就会裂成两个气泡。这里按同一规则补一次。
      */
+    /**
+     * 这一页里真正没见过的消息有几条。
+     *
+     * 判断「翻页有没有进展」不能看合并后的条数：切点正好落在两页交界的一轮回复中间时，
+     * [prependOlder] 会把它们并成一个气泡，条数一条都不涨，但内容确实补上了。
+     * 按条数比会误判成「游标失效」，接着走全量兜底、把分页彻底关掉。
+     */
+    fun freshCount(older: List<UiMessage>, existing: List<UiMessage>): Int {
+        if (older.isEmpty()) return 0
+        val seen = existing.mapTo(HashSet()) { it.id }
+        return older.count { it.id !in seen }
+    }
+
     fun prependOlder(older: List<UiMessage>, existing: List<UiMessage>): List<UiMessage> {
         if (older.isEmpty()) return existing
         val seen = existing.mapTo(HashSet()) { it.id }
