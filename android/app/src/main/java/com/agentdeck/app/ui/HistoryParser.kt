@@ -12,12 +12,26 @@ import com.agentdeck.app.data.UploadedFile
  */
 object HistoryParser {
 
-    private val ARTIFACT = Regex("""\[\[artifact:([0-9a-fA-F]{8,32})\|([^\]\n]*)\]\]""")
+    /**
+     * 产物标记：`[[artifact:16位hex|标题]]`，最终交付物多一段 `|deliverable`。
+     *
+     * 第三段是标记的一部分，不是 JSON 字段（见 APP-workdoc-v3 §4.1）。以前这里只认两段，
+     * `deliverable` 会被当成标题的一部分吞掉：历史刷新后成品图既丢了「最终交付」身份，
+     * 又因为 `deliverable=false` 被折进「执行过程」，用户看到的就是「答完了但图没了」。
+     * 标题用非贪婪，给第三段留出位置。
+     */
+    private val ARTIFACT = Regex("""\[\[artifact:([0-9a-fA-F]{8,32})\|([^\]\n]*?)(?:\|([^\]\n]*))?\]\]""")
     private val STICKER = Regex("""\[sticker:([A-Za-z_]+)(?::([^\]\s]+))?]""")
     private val IMAGE_MARK = Regex("""\[图片 #([0-9a-fA-F]{6,32})[^\]]*]""")
 
     // [附件 #id uploads/xxx.pdf（报告.pdf，812KB）：用户上传的文件…]
     private val FILE_MARK = Regex("""\[附件 #([0-9a-fA-F]+) uploads/[^\s（]+（([^，]+)，(\d+)KB）：[^\]]*]""")
+
+    /** 系统自动附加的图片消息前缀：这种消息只给模型看，用户不该看到（v3 §5）。 */
+    private const val INTERNAL_IMAGE_PREFIX = "[系统自动附加图片]"
+
+    /** 续传 checkpoint 的分隔标记：标记之后是给模型的进度，历史里只留前面的「继续」。 */
+    private const val CHECKPOINT_MARK = "【上一轮中断检查点】"
 
     fun toMessages(items: List<HistoryItem>, stickerUrl: (String, String) -> String): List<UiMessage> {
         val out = ArrayList<UiMessage>()
@@ -29,15 +43,21 @@ object HistoryParser {
             val messageId = if (item.id > 0L) item.id else seed
             when (item.role) {
                 "user" -> {
-                    val imageIds = IMAGE_MARK.findAll(item.text).map { it.groupValues[1] }.toList()
-                    val files = FILE_MARK.findAll(item.text).map { match ->
+                    // 服务端 display() 已经滤掉内部消息，这里再兜一层：
+                    // 老数据、或者服务端哪次漏了，界面上就会冒出紫色「内部图片」气泡。
+                    if (item.text.startsWith(INTERNAL_IMAGE_PREFIX)) continue
+                    // 兼容旧数据：续传那轮把 checkpoint 工具日志拼进了用户正文，只给用户看「继续」。
+                    // 规则同网页端 _cleanHistoryUserText（标记之后的全是给模型的进度，不是人写的）。
+                    val visible = item.text.substringBefore(CHECKPOINT_MARK).trim()
+                    val imageIds = IMAGE_MARK.findAll(visible).map { it.groupValues[1] }.toList()
+                    val files = FILE_MARK.findAll(visible).map { match ->
                         UploadedFile(
                             id = match.groupValues[1],
                             name = match.groupValues[2],
                             size = match.groupValues[3].toLongOrNull()?.times(1024) ?: 0L,
                         )
                     }.toList()
-                    var body = IMAGE_MARK.replace(item.text, "")
+                    var body = IMAGE_MARK.replace(visible, "")
                     body = FILE_MARK.replace(body, "")
                     body = body.replace(Regex("""\n{3,}"""), "\n\n").trim()
                     if (body.isEmpty() && imageIds.isEmpty() && files.isEmpty()) continue
@@ -79,7 +99,14 @@ object HistoryParser {
                             safeCodeRanges,
                             cursor,
                         )
-                        blocks.add(Block.Artifact(match.groupValues[1], match.groupValues[2]))
+                        blocks.add(
+                            Block.Artifact(
+                                id = match.groupValues[1],
+                                title = match.groupValues[2],
+                                // 和网页端同一个判断：第三段忽略大小写等于 deliverable 才算最终交付
+                                deliverable = match.groupValues[3].trim().equals("deliverable", ignoreCase = true),
+                            )
+                        )
                         cursor = match.range.last + 1
                     }
                     appendAssistantSegment(

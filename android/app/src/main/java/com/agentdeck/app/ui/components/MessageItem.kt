@@ -85,6 +85,8 @@ import com.agentdeck.app.ui.HistoryParser
 import com.agentdeck.app.ui.StickerPart
 import com.agentdeck.app.ui.splitStickerMarksKeepingInline
 import com.agentdeck.app.ui.theme.DeckPalette
+import com.agentdeck.app.ui.theme.TodoActiveColor
+import com.agentdeck.app.ui.theme.TodoDoneColor
 
 fun resolveUrl(baseUrl: String, raw: String): String =
     // data: 是本地图片（刚发出去还没上传的那张），不能拼服务器地址，否则整条 URL 作废
@@ -466,7 +468,9 @@ private fun TodoCard(
                     modifier = Modifier.weight(1f),
                 )
                 Text(
-                    text = "$done/$total",
+                    // 写全「已完成 d/t」（v3 §3.2）：只写 2/5 会被读成「两个蓝点是完成」，
+                    // 网页端 todo-chip 也是这个文案
+                    text = "已完成 $done/$total",
                     fontSize = 10.5.sp,
                     color = accent,
                     modifier = Modifier
@@ -546,30 +550,38 @@ private fun TodoRow(item: TodoItem, palette: DeckPalette) {
     }
 }
 
-/** ○ 待办 / ● 进行中 / ✓ 完成。 */
+/**
+ * ○ 待办 / ◐ 进行中 / ✓ 完成。
+ *
+ * 三个状态必须一眼分得开（v3 §3.3）：完成是绿色对勾、进行中是橙色、待办是灰色空心圆。
+ * 以前三者都用主题色，同屏看着像「三个都一样」，用户分不清哪步在做、哪步做完了。
+ */
 @Composable
 private fun TodoBullet(status: TodoStatus, palette: DeckPalette) {
     Box(modifier = Modifier.size(14.dp), contentAlignment = Alignment.Center) {
         when (status) {
-            TodoStatus.COMPLETED -> {
+            TodoStatus.COMPLETED -> Icon(
+                Icons.Rounded.Check,
+                contentDescription = null,
+                modifier = Modifier.size(14.dp),
+                tint = TodoDoneColor,
+            )
+
+            TodoStatus.IN_PROGRESS -> {
+                // 橙点 + 一圈淡橙外环：和「实心完成点」区分开，看久了也不容易认错
                 Box(
                     modifier = Modifier
-                        .size(14.dp)
-                        .border(1.2.dp, palette.line, CircleShape)
-                )
-                Icon(
-                    Icons.Rounded.Check,
-                    contentDescription = null,
-                    modifier = Modifier.size(10.dp),
-                    tint = palette.inkSoft,
-                )
+                        .size(13.dp)
+                        .background(TodoActiveColor.copy(alpha = 0.18f), CircleShape),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(7.dp)
+                            .background(TodoActiveColor, CircleShape)
+                    )
+                }
             }
-
-            TodoStatus.IN_PROGRESS -> Box(
-                modifier = Modifier
-                    .size(8.dp)
-                    .background(palette.accent, CircleShape)
-            )
 
             TodoStatus.PENDING -> Box(
                 modifier = Modifier
@@ -1138,6 +1150,32 @@ private fun NoticeRow(
     }
 }
 
+/** 「最终交付」标记：正文里的成品图和过程草图长得一样，不标一下就分不出哪个是要交的。 */
+@Composable
+private fun DeliverableBadge() {
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        modifier = Modifier
+            .padding(bottom = 5.dp)
+            .background(TodoDoneColor.copy(alpha = 0.12f), RoundedCornerShape(999.dp))
+            .padding(horizontal = 7.dp, vertical = 2.dp),
+    ) {
+        Icon(
+            Icons.Rounded.Check,
+            contentDescription = null,
+            modifier = Modifier.size(11.dp),
+            tint = TodoDoneColor,
+        )
+        Spacer(Modifier.width(3.dp))
+        Text(
+            text = "最终交付",
+            fontSize = 10.5.sp,
+            fontWeight = FontWeight.Medium,
+            color = TodoDoneColor,
+        )
+    }
+}
+
 @Composable
 private fun ArtifactBlock(
     block: Block.Artifact,
@@ -1168,6 +1206,9 @@ private fun ArtifactBlock(
     // 内联最多占到七成屏高，再长就顶部对齐裁掉，点开看完整
     val maxInline = with(LocalConfiguration.current) { (screenHeightDp * 0.72f).dp }
     Column(modifier = Modifier.padding(vertical = 4.dp)) {
+        // 成品要和过程里的草图、废稿区分开（v3 §4.2）。标识放在标题上面，
+        // 图本身不挡——用户第一眼看到的还是内容。
+        if (block.deliverable) DeliverableBadge()
         if (block.title.isNotBlank()) {
             Text(
                 text = block.title,
@@ -1223,6 +1264,7 @@ private fun ArtifactCard(block: Block.Artifact, baseUrl: String, palette: DeckPa
             )
             Spacer(Modifier.width(7.dp))
             Column {
+                if (block.deliverable) DeliverableBadge()
                 Text(
                     text = block.title.ifBlank { "查看生成的图" },
                     fontSize = 12.5.sp,

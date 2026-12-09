@@ -4,6 +4,17 @@ import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.graphics.Color
 
 /**
+ * 状态语义色，**不跟主题走**。
+ *
+ * 主题 accent 是用户自选的（默认蓝灰，也能改成粉），拿它同时表示「进行中」和「完成」，
+ * 两者就分不出来了。v3 §3.3 要求必须一眼分开：进行中橙色、完成绿色对勾。
+ * 取值直接抄网页端 `style.css` 的 `.todo-item.in_progress .todo-mark` 与
+ * `.todo-item.completed .todo-mark`，两端看起来才是同一套东西。
+ */
+val TodoActiveColor = Color(0xFFD9902F)
+val TodoDoneColor = Color(0xFF3FA66B)
+
+/**
  * 和网页端 `applyTheme()` 完全一致的一套派生色。
  *
  * 后端只给一个 `theme`（#rrggbb），网页把往白/黑方向混出来的档位灌进 CSS 变量；
