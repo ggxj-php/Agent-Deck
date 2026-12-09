@@ -4,6 +4,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.TextButton
 
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.input.pointer.pointerInput
 
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.ui.draw.alpha
@@ -138,8 +139,12 @@ private fun UserMessage(
             Column(
                 modifier = Modifier
                     .widthIn(max = 310.dp)
-                    .clip(RoundedCornerShape(topStart = 16.dp, topEnd = 5.dp, bottomEnd = 16.dp, bottomStart = 16.dp))
-                    .background(Brush.linearGradient(listOf(palette.accent, palette.userBubbleEnd)))
+                    // 同助手气泡：这里也别 clip（会生成图层，消息一长下半截就点不动了），
+                    // 直接按形状画渐变背景
+                    .background(
+                        Brush.linearGradient(listOf(palette.accent, palette.userBubbleEnd)),
+                        RoundedCornerShape(topStart = 16.dp, topEnd = 5.dp, bottomEnd = 16.dp, bottomStart = 16.dp),
+                    )
                     .padding(horizontal = 13.dp, vertical = 10.dp),
             ) {
                 message.images.forEach { raw ->
@@ -438,13 +443,14 @@ private fun ProcessGroup(
         label = "traceArrow",
     )
 
-    Surface(
-        color = palette.softFill,
-        shape = RoundedCornerShape(10.dp),
-        border = BorderStroke(1.dp, palette.line),
+    // 不用 Material3 Surface：它内部会 clip(shape) 生成图层，而这个组在长任务里能有上万像素高，
+    // 一超过阈值，组里靠后的卡片就点不动了（同气泡那处注释）。这里直接按形状画背景和边框。
+    Box(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(vertical = 4.dp),
+            .padding(vertical = 4.dp)
+            .background(palette.softFill, RoundedCornerShape(10.dp))
+            .border(1.dp, palette.line, RoundedCornerShape(10.dp)),
     ) {
         Column {
             // 摘要行整个都是点击区：不靠 Surface 的 onClick，
@@ -482,7 +488,10 @@ private fun ProcessGroup(
                 )
             }
             if (expanded) {
-                Column(modifier = Modifier.padding(start = 6.dp, end = 6.dp, bottom = 6.dp)) {
+                Column(
+                    modifier = Modifier
+                        .padding(start = 6.dp, end = 6.dp, bottom = 6.dp)
+                ) {
                     items.forEach { item ->
                         when (val block = item.block) {
                             // 单卡默认收起：一轮几十个工具时，全摊开会把屏幕淹了
@@ -546,8 +555,12 @@ private fun AssistantMessage(
         Column(
             modifier = Modifier
                 .widthIn(max = 320.dp)
-                .clip(bubbleShape)
-                .background(palette.bubble)
+                // 注意：这里不能用 Modifier.clip() 收圆角。
+                // clip 会生成 graphicsLayer，一轮长任务能把气泡撑到近万像素高，
+                // 一旦超过某个高度，下半截（也就是靠后的工具/思考卡片）就再也收不到触摸——
+                // 表现正是「前面的能点开，后面的怎么点都没反应」，而网页端没有这个问题。
+                // background(color, shape) / border(..., shape) 是直接按形状画，不生成图层。
+                .background(palette.bubble, bubbleShape)
                 .border(1.dp, palette.line, bubbleShape)
                 .padding(horizontal = 13.dp, vertical = 10.dp),
         ) {

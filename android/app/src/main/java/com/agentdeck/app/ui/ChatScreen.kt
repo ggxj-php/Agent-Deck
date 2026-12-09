@@ -961,12 +961,12 @@ private fun MessageList(
         if (state.busy) following = true
     }
 
-    // 打开会话 / 历史刚加载完：直接贴到最新一条，不用用户自己滑
+    // 打开会话 / 历史刚加载完：直接贴到最新一条，不用用户自己滑。
+    // 一次到位（scrollOffset 超大会被夹到最大滚动量），别先落到消息开头再跳到底。
     LaunchedEffect(state.messages.size) {
         val messages = latestMessages
         if (following && messages.isNotEmpty()) {
-            listState.scrollToItem(messages.lastIndex)
-            listState.scrollBy(1_000_000f)
+            listState.scrollToItem(messages.lastIndex, scrollOffset = 1_000_000)
         }
     }
 
@@ -998,9 +998,20 @@ private fun MessageList(
             if (SystemClock.uptimeMillis() - touchAt < 700L) continue
             val messages = latestMessages
             if (messages.isEmpty()) continue
-            if (!listState.isScrollInProgress) {
-                listState.scrollToItem(messages.lastIndex)
-                listState.scrollBy(1_000_000f)
+            if (listState.isScrollInProgress) continue
+            // 贴底只做一步：以前是 scrollToItem(lastIndex) + scrollBy(1e6)，
+            // 等于每 80ms 先跳到「最后一条消息的开头」再跳到底。长消息时这一跳会
+            // 把内容在顶部和底部之间来回抖（一帧里看不出来，但输入事件正好落在这两段
+            // 之间时，手指下的卡片就被抖走了，点击被判成越界取消——「点了没反应」）。
+            val info = listState.layoutInfo
+            val last = info.visibleItemsInfo.lastOrNull() ?: continue
+            if (last.index != info.totalItemsCount - 1) {
+                // 最后一条还没露出来：一次跳到底（scrollOffset 会被夹到最大滚动量）
+                listState.scrollToItem(info.totalItemsCount - 1, scrollOffset = 1_000_000)
+            } else {
+                // 已经贴着了：只补「还差多少像素」，不动别的
+                val overflow = last.offset + last.size - info.viewportEndOffset
+                if (overflow > 0) listState.scrollBy(overflow.toFloat())
             }
         }
     }
