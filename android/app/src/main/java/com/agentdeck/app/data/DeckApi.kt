@@ -445,6 +445,13 @@ class DeckApi(context: android.content.Context) {
         thinking: Boolean = true,
         files: List<String> = emptyList(),
         onEvent: (ChatEvent) -> Unit,
+        /**
+         * 每读到一行就回调一次（心跳注释行也算），参数是已收到的事件条数。
+         *
+         * 切回前台时靠它判断这条连接是不是已经半死：进程在后台被系统冻结时，
+         * socket 那头早断了这边也收不到异常，只有「多久没来过字节」是可信信号。
+         */
+        onTick: (received: Int) -> Unit = {},
     ) = withContext(Dispatchers.IO) {
         val payload = JSONObject()
             .put("session_id", sessionId)
@@ -476,13 +483,16 @@ class DeckApi(context: android.content.Context) {
             call.execute().use { response ->
                 if (!response.isSuccessful) throw errorFrom(response)
                 val source = response.body?.source() ?: throw DeckException(500, "服务端没有返回内容")
+                var received = 0
                 while (true) {
                     val line = source.readUtf8Line() ?: break
-                    if (!line.startsWith("data:")) continue
-                    val data = line.substring(5).trim()
-                    if (data == "[DONE]") break
-                    val event = parseEvent(data) ?: continue
-                    onEvent(event)
+                    val isData = line.startsWith("data:")
+                    val data = if (isData) line.substring(5).trim() else ""
+                    if (isData && data == "[DONE]") break
+                    if (isData) received++
+                    // 先报活再分发：心跳行（": keep-alive"）也算连接还活着
+                    onTick(received)
+                    if (isData) parseEvent(data)?.let(onEvent)
                 }
             }
         } finally {
@@ -527,6 +537,7 @@ class DeckApi(context: android.content.Context) {
         sessionId: String,
         since: Int,
         onEvent: (ChatEvent) -> Unit,
+        onTick: (received: Int) -> Unit = {},
     ) = withContext(Dispatchers.IO) {
         val request = Request.Builder()
             .url("$baseUrl/api/chat/live/stream?session_id=$sessionId&since=$since")
@@ -541,12 +552,15 @@ class DeckApi(context: android.content.Context) {
             call.execute().use { response ->
                 if (!response.isSuccessful) throw errorFrom(response)
                 val source = response.body?.source() ?: throw DeckException(500, "服务端没有返回内容")
+                var received = 0
                 while (true) {
                     val line = source.readUtf8Line() ?: break
-                    if (!line.startsWith("data:")) continue
-                    val data = line.substring(5).trim()
-                    if (data == "[DONE]") break
-                    parseEvent(data)?.let(onEvent)
+                    val isData = line.startsWith("data:")
+                    val data = if (isData) line.substring(5).trim() else ""
+                    if (isData && data == "[DONE]") break
+                    if (isData) received++
+                    onTick(received)
+                    if (isData) parseEvent(data)?.let(onEvent)
                 }
             }
         } finally {

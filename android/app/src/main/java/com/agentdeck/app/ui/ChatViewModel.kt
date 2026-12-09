@@ -22,10 +22,12 @@ import com.agentdeck.app.data.TodoItem
 import com.agentdeck.app.data.UpdateChecker
 import com.agentdeck.app.data.UploadedFile
 import com.agentdeck.app.service.ChatForeground
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -51,6 +53,19 @@ class ChatViewModel(private val api: DeckApi) : ViewModel() {
     private var nextId = 1L
     private var stickerLib: Map<String, List<String>> = emptyMap()
     private var sendJob: Job? = null
+
+    /**
+     * 这条流最近一次收到字节的时间。
+     *
+     * 进程在后台被系统冻结时，socket 那头就算断了，这边的读也不会立刻抛异常；
+     * 等切回前台再抛，用户看到的就是一句莫名其妙的「超时」，而服务器上任务还在跑。
+     * 服务端空闲时 10 秒一次心跳，所以这个时间超过半分钟就说明连接已经死了。
+     */
+    @Volatile
+    private var lastReadAt = 0L
+
+    /** 正在把画面接回服务器上那一轮：两边同时接管会画出两条气泡。 */
+    private var attaching = false
 
     /** 最近一次从服务端拉到的首屏原文：写缓存用它，不拿渲染后的内容块反推。 */
     private var lastHistory: List<HistoryItem> = emptyList()
@@ -581,7 +596,8 @@ class ChatViewModel(private val api: DeckApi) : ViewModel() {
                 // 返回空，什么都不做。
                 applyHistoryTodo(id, api.sessionTodo(id))
                 // 这个会话在服务器上可能还挂着一轮（重开 App、切回这个会话都会走到这儿）
-                runCatching { reattachIfRunning() }
+                // 刚拉过历史，服务器若已跑完就没必要再拉一遍（reloadIfCutOff = false）
+                runCatching { reattachIfRunning(reloadIfCutOff = false) }
             } catch (error: Exception) {
                 // 静默刷新失败：缓存还在屏幕上，别因为一次刷新把会话清空
                 if (silent && _state.value.messages.isNotEmpty()) {
@@ -783,6 +799,8 @@ class ChatViewModel(private val api: DeckApi) : ViewModel() {
                     toast = null,
                 )
             }
+            lastReadAt = System.currentTimeMillis()
+            var recovered = false
             try {
                 api.streamChat(
                     sessionId = sessionId,
@@ -790,21 +808,40 @@ class ChatViewModel(private val api: DeckApi) : ViewModel() {
                     images = images,
                     thinking = useThinking,
                     files = files.map { it.id },
-                ) { event -> handle(event) }
+                    onEvent = { event -> handle(event) },
+                    onTick = { lastReadAt = System.currentTimeMillis() },
+                )
+            } catch (cancel: CancellationException) {
+                throw cancel
             } catch (error: Exception) {
                 if (wasStopped()) {
                     handle(ChatEvent.Notice("已停止"))
                     // 用户主动掐断，同样算中断：执行过程保持展开
                     updateLastAssistant { it.copy(outcome = TurnOutcome.INTERRUPTED) }
                 } else {
-                    val reason: String = when (error) {
-                        is DeckException -> error.message ?: "请求失败"
-                        else -> "这条回复断在半路了：${error.message ?: "网络波动"}"
+                    val takeOver = if (isRecoverableDrop(error)) {
+                        takeOverStream(sessionId)
+                    } else {
+                        TakeOverResult.UNKNOWN
                     }
-                    handle(ChatEvent.Error(reason))
+                    if (takeOver == TakeOverResult.ATTACHED) {
+                        // 只是连接断了：服务器上这一轮还在跑（或者刚跑完、缓冲还在），
+                        // 把画面接回去就行。这里绝不能画「超时」，用户会以为任务挂了。
+                        recovered = true
+                    } else {
+                        val reason: String = when {
+                            // 服务器明确说没有这一轮：请求根本没送到，别让用户以为模型挂了
+                            takeOver == TakeOverResult.NEVER_ARRIVED ->
+                                "这条消息没发出去（服务器没收到这一轮），再发一次试试"
+                            error is DeckException -> error.message ?: "请求失败"
+                            else -> "这条回复断在半路了：${error.message ?: "网络波动"}"
+                        }
+                        handle(ChatEvent.Error(reason))
+                    }
                 }
             } finally {
-                finishTurn(sessionId)
+                // 已经交给接管的协程收尾了，这里再 finish 一次会把刚接上的流标成结束
+                if (!recovered) finishTurn(sessionId)
             }
         }
     }
@@ -1195,20 +1232,27 @@ class ChatViewModel(private val api: DeckApi) : ViewModel() {
     }
 
     /**
-     * 从后台切回前台：探一次活。
+     * 从后台切回前台：先看本地这条流还活着没，再探一次活。
      *
-     * 手机切走几分钟，nginx / 服务重启 / 换网都会让原来的连接失效；
-     * 回来先 ping 一下，失败就明确告诉用户，而不是等他发消息才看到报错
-     * （网页端 `resume()` 做的是同一件事）。
+     * 手机切走几分钟，进程会被系统冻结、网络会换、NAT 会把空闲连接悄悄回收——
+     * socket 那头早断了，这边的阻塞读却要等切回前台才抛异常。等它自己抛，用户看到的
+     * 就是一句「超时」，而服务器上任务其实还在跑。所以这里按「多久没收到字节」主动判断：
+     * 一旦半死就掐掉本地连接，让它的 catch 走统一接管流程，接回服务器上那一轮。
      */
     fun onAppResume() {
         ChatForeground.inForeground = true
         if (_state.value.account == null) return
-        // 本地这一轮还在跑：流是活的，不用接
-        if (_state.value.busy) return
+
+        val sessionId = _state.value.currentSessionId
+        if (_state.value.busy) {
+            if (sessionId != null && streamLooksDead(System.currentTimeMillis(), lastReadAt)) {
+                api.cancelChat()
+            }
+            return
+        }
         viewModelScope.launch {
             // 切回来先看看服务器上是不是还挂着一轮（App 被杀掉、或者流断在别处时）
-            runCatching { reattachIfRunning() }
+            runCatching { reattachIfRunning(reloadIfCutOff = true) }
             val ok = api.ping()
             if (!ok) {
                 _state.update { it.copy(toast = "连不上服务器，检查一下网络或服务器地址") }
@@ -1226,22 +1270,149 @@ class ChatViewModel(private val api: DeckApi) : ViewModel() {
      *
      * 生成早就跟连接解耦了，App 被杀掉重开、或者中途断网，这一轮其实还在写；
      * 从 0 重放一遍事件最省事——本地什么都没有时它就是完整的一轮，
-     * 有半截气泡的话先撤掉再重放，也不会重复。
+     * 有半截气泡的话先撤掉重放，也不会重复。
+     *
+     * [reloadIfCutOff]：服务器已经不在跑、但本地还留着半截/报错气泡时，重拉历史补全。
+     * 刚拉过历史的 [openSession] 传 false，免得白跑一次。
      */
-    private suspend fun reattachIfRunning() {
-        val sessionId = _state.value.currentSessionId ?: return
-        val live = runCatching { api.liveState(sessionId) }.getOrNull() ?: return
-        if (!live.running) return
-        attachLive(sessionId)
+    private suspend fun reattachIfRunning(reloadIfCutOff: Boolean = true): Boolean {
+        val sessionId = _state.value.currentSessionId ?: return false
+        val live = runCatching { api.liveState(sessionId) }.getOrNull() ?: return false
+        val last = _state.value.messages.lastOrNull()
+        // 还在跑要接；跑完了但缓冲还在、而本地连这一轮的回复都没有（历史里只剩那句提问，
+        // 说明落库发生在我们拉历史之后），也得靠重放补上，否则屏幕上就停在自己的问题上
+        if (live.running || (live.chunks > 0 && last?.role == Role.USER)) {
+            attachLive(sessionId)
+            return true
+        }
+        if (!reloadIfCutOff) return false
+        // 断线期间这一轮已经跑完了：本地还停在「断在半路了」的红字上，重拉历史补上结果
+        return if (last != null && last.role == Role.ASSISTANT && isCutOff(last)) {
+            reloadHistory(sessionId) == ReloadResult.REPLACED
+        } else {
+            false
+        }
     }
 
+    /**
+     * 连接断了之后，试着把画面接回服务器上那一轮。
+     *
+     * 服务端把生成从 HTTP 连接上摘下来了（`deck/web/live.py` 里跑在后台线程，连接只是
+     * 订阅者），所以断线只是少一个订阅者，任务照跑。这里先问 `/api/chat/live`：
+     * 还在跑、或者刚跑完缓冲还在，就从 0 重放整轮；缓冲也过期了，就重拉历史用落库的
+     * 结果补上。只有「连在不在跑都问不到」才交给原来的报错逻辑。
+     */
+    private suspend fun takeOverStream(sessionId: String): TakeOverResult {
+        // 网络刚切回来、或者连接还在半死状态时，第一次问很可能直接失败——
+        // 这时报「超时」最冤：服务器上任务还在跑。所以退两步再问，别急着判死。
+        repeat(TAKEOVER_ATTEMPTS) { attempt ->
+            val live = runCatching { api.liveState(sessionId) }.getOrNull()
+            if (live != null) {
+                return when (planRecovery(true, live.running, live.chunks)) {
+                    StreamRecovery.REPLAY -> {
+                        attachLive(sessionId)
+                        TakeOverResult.ATTACHED
+                    }
+                    StreamRecovery.RELOAD_HISTORY -> when (reloadHistory(sessionId)) {
+                        ReloadResult.REPLACED -> TakeOverResult.ATTACHED
+                        // 服务器上没有这一轮：请求根本没送到（比如刚发出去就断网）
+                        ReloadResult.NO_MATCH -> TakeOverResult.NEVER_ARRIVED
+                        ReloadResult.FAILED -> TakeOverResult.UNKNOWN
+                    }
+                    StreamRecovery.GIVE_UP -> TakeOverResult.UNKNOWN
+                }
+            }
+            if (attempt < TAKEOVER_ATTEMPTS - 1) {
+                // 先让界面说清楚在干什么：用户看到的是「正在接回」，而不是一条红字
+                setWaiting("连接断了，正在接回…")
+                delay(TAKEOVER_DELAY_MS * (attempt + 1))
+            }
+        }
+        return TakeOverResult.UNKNOWN
+    }
+
+    /**
+     * 把画面接回服务器上正在跑（或刚跑完、还在缓冲期）的那一轮。
+     *
+     * 一律从 0 重放：缓冲区里存的是整轮事件，本地那张气泡先撤掉再重建，
+     * 既不重复也不用维护「收到第几条」的游标——切后台、被冻结、换网之后，
+     * 那个游标本来就不可信。
+     */
     private fun attachLive(sessionId: String) {
+        if (attaching) return
+        attaching = true
+        resetAttachBubble()
+        ChatForeground.start(DeckApp.instance, sessionId)
+        stopping = false
+        ChatForeground.userStopped = false
+        sendJob = viewModelScope.launch {
+            var attempt = 0
+            try {
+                while (true) {
+                    try {
+                        lastReadAt = System.currentTimeMillis()
+                        api.streamLive(
+                            sessionId = sessionId,
+                            since = 0,
+                            onEvent = { event -> handle(event) },
+                            onTick = { lastReadAt = System.currentTimeMillis() },
+                        )
+                        return@launch
+                    } catch (cancel: CancellationException) {
+                        throw cancel
+                    } catch (error: Exception) {
+                        if (wasStopped()) {
+                            handle(ChatEvent.Notice("已停止"))
+                            // 用户主动掐断，同样算中断：执行过程保持展开
+                            updateLastAssistant { it.copy(outcome = TurnOutcome.INTERRUPTED) }
+                            return@launch
+                        }
+                        attempt++
+                        if (!isRecoverableDrop(error) || attempt > MAX_REATTACH) {
+                            val reason = if (error is DeckException) {
+                                error.message ?: "没接上"
+                            } else {
+                                "接回后台的回复失败：${error.message ?: "网络波动"}"
+                            }
+                            handle(ChatEvent.Error(reason))
+                            return@launch
+                        }
+                        // 网络抖一下：等等再重放一次，别急着把这一轮画成失败
+                        delay(REATTACH_DELAY_MS * attempt)
+                        // 等这一会儿里用户可能按了停止：别再重连了
+                        if (wasStopped()) {
+                            handle(ChatEvent.Notice("已停止"))
+                            updateLastAssistant { it.copy(outcome = TurnOutcome.INTERRUPTED) }
+                            return@launch
+                        }
+                        val live = runCatching { api.liveState(sessionId) }.getOrNull()
+                        if (live != null && !live.running && live.chunks == 0) {
+                            reloadHistory(sessionId)
+                            return@launch
+                        }
+                        resetAttachBubble()
+                    }
+                }
+            } finally {
+                attaching = false
+                finishTurn(sessionId)
+            }
+        }
+    }
+
+    /**
+     * 重放前把本地那张半截气泡清干净，重建一张「正在接回…」。
+     *
+     * 重放会把这一轮从头画一遍，旧气泡留着就会一格一格重复。
+     * 只撤「没说完」的那种：App 在回合中途被杀、历史里还没有这一轮时，
+     * 最后一条是上一轮的完整回复，撤掉就把上一轮弄丢了。
+     */
+    private fun resetAttachBubble() {
         val now = System.currentTimeMillis()
         val placeholderId = nextId++
         _state.update { current ->
             val list = current.messages.toMutableList()
             val last = list.lastOrNull()
-            // 上一个流断在半路留下的半截气泡先撤掉，重放会把这一轮完整重建出来
             if (last != null && last.role == Role.ASSISTANT && isCutOff(last)) {
                 list.removeAt(list.size - 1)
             }
@@ -1258,30 +1429,50 @@ class ChatViewModel(private val api: DeckApi) : ViewModel() {
             )
             current.copy(messages = list, busy = true)
         }
-        ChatForeground.start(DeckApp.instance, sessionId)
-        stopping = false
-        ChatForeground.userStopped = false
-        sendJob = viewModelScope.launch {
-            try {
-                api.streamLive(sessionId, 0) { handle(it) }
-            } catch (error: Exception) {
-                if (wasStopped()) {
-                    handle(ChatEvent.Notice("已停止"))
-                    // 用户主动掐断，同样算中断：执行过程保持展开
-                    updateLastAssistant { it.copy(outcome = TurnOutcome.INTERRUPTED) }
-                } else {
-                    val reason = if (error is DeckException) {
-                        error.message ?: "没接上"
-                    } else {
-                        "接回后台的回复失败：${error.message ?: "网络波动"}"
-                    }
-                    handle(ChatEvent.Error(reason))
-                }
-            } finally {
-                finishTurn(sessionId)
-            }
-        }
     }
+
+    /**
+     * 用服务端落库的历史悄悄换掉本地这份。
+     *
+     * 只在「这一轮已经跑完但本地没收到」时用：本地那张半截气泡里缺了后半段，
+     * 历史里是完整结果，重拉最准。
+     *
+     * 换之前必须先确认历史里真有这一轮：拿本地最后一句提问去对历史里最后一句提问。
+     * 对不上说明消息压根没送到服务器（刚发出去就断网），这时替换会把用户刚打的那句话
+     * 和气泡一起弄丢——比报错还糟。
+     */
+    private suspend fun reloadHistory(sessionId: String): ReloadResult {
+        val page = runCatching { api.history(sessionId, limit = HISTORY_PAGE) }.getOrNull()
+            ?: return ReloadResult.FAILED
+        val loaded = HistoryParser.toMessages(page.history) { mood, name -> stickerUrl(name, mood) }
+        if (loaded.isEmpty()) return ReloadResult.FAILED
+        // 历史最后必须是助手回复，否则这一轮根本没落库
+        if (loaded.lastOrNull()?.role != Role.ASSISTANT) return ReloadResult.NO_MATCH
+        val localPrompt = _state.value.messages.lastOrNull { it.role == Role.USER }?.promptText()
+        val serverPrompt = loaded.lastOrNull { it.role == Role.USER }?.promptText()
+        if (localPrompt.isNullOrBlank() || localPrompt != serverPrompt) return ReloadResult.NO_MATCH
+        syncNextId(loaded)
+        lastHistory = page.history
+        _state.update {
+            it.copy(
+                messages = loaded,
+                context = page.context,
+                currentSessionId = sessionId,
+                hasMoreHistory = page.hasMore && page.oldestId > 0L,
+                oldestHistoryId = page.oldestId,
+                busy = false,
+            )
+        }
+        saveCache()
+        applyHistoryTodo(sessionId, api.sessionTodo(sessionId))
+        return ReloadResult.REPLACED
+    }
+
+    /** 一条消息里正文部分，用来跟历史比对是不是同一次提问。 */
+    private fun UiMessage.promptText(): String = blocks
+        .filterIsInstance<Block.Text>()
+        .joinToString("\n") { it.markdown }
+        .trim()
 
     /** 这条助手消息是不是「没说完就断了」——只有这种才该被重放顶掉。 */
     private fun isCutOff(message: UiMessage): Boolean {
@@ -1411,6 +1602,14 @@ class ChatViewModel(private val api: DeckApi) : ViewModel() {
     companion object {
         /** 每页展示消息条数，和服务端文档 / 网页端一致。 */
         private const val HISTORY_PAGE = 30
+
+        /** 接回后台那一轮最多重试几次（退避 1.5s、3s、4.5s）。 */
+        private const val MAX_REATTACH = 3
+        private const val REATTACH_DELAY_MS = 1500L
+
+        /** 断流后问「还在不在跑」的重试次数：网络刚恢复时第一次经常失败。 */
+        private const val TAKEOVER_ATTEMPTS = 3
+        private const val TAKEOVER_DELAY_MS = 1500L
 
         val Factory: ViewModelProvider.Factory = viewModelFactory {
             initializer { ChatViewModel(DeckApp.instance.api) }
