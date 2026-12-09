@@ -7,6 +7,7 @@ import com.agentdeck.app.data.Captcha
 import com.agentdeck.app.data.ContextUsage
 import com.agentdeck.app.data.Persona
 import com.agentdeck.app.data.SessionSummary
+import com.agentdeck.app.data.TodoItem
 import com.agentdeck.app.data.UpdateInfo
 import com.agentdeck.app.data.UploadedFile
 
@@ -89,6 +90,39 @@ enum class TurnOutcome {
 /** 登录页的两个页签。 */
 enum class AuthMode { LOGIN, REGISTER }
 
+// ---------------- 任务清单（Todo） ----------------
+//
+// 这东西不属于 blocks：它不按输出顺序排，而是整轮更新、固定钉在气泡最上面，
+// 而且要留在「执行过程」组外面（折进去用户就看不到进度了）。所以单独挂在消息上。
+
+/** 清单头部的标题：运行中看进度，正常结束看「完成」，失败/中断看「未完成」。 */
+internal fun todoTitle(done: Int, total: Int, running: Boolean, outcome: TurnOutcome): String = when {
+    running -> "任务进度 $done/$total"
+    outcome == TurnOutcome.FAILED || outcome == TurnOutcome.INTERRUPTED -> "任务未完成 $done/$total"
+    // 和网页端 _renderTodoCard 完全一致：结束就叫「任务完成 done/total」，
+    // 即使模型自己收工时还剩几步也不改成别的说法，两边文案必须对得上
+    else -> "任务完成 $done/$total"
+}
+
+/**
+ * 默认展开还是收起。
+ *
+ * 运行中必须展开（用户就是来看「做到哪一步」的）；正常结束收起；
+ * 失败 / 中断展开，让人一眼看到停在哪。
+ */
+internal fun todoAutoExpanded(running: Boolean, outcome: TurnOutcome): Boolean = when {
+    running -> true
+    outcome == TurnOutcome.FAILED || outcome == TurnOutcome.INTERRUPTED -> true
+    else -> false
+}
+
+/** 实际的展开状态：用户手动点过就听用户的，没点过就跟着回合状态走。 */
+internal fun resolveTodoExpanded(
+    userChoice: Boolean?,
+    running: Boolean,
+    outcome: TurnOutcome,
+): Boolean = userChoice ?: todoAutoExpanded(running, outcome)
+
 @Immutable
 data class UiMessage(
     val id: Long,
@@ -111,6 +145,21 @@ data class UiMessage(
     val answerIndex: Int = -1,
     /** 回合结局，收尾时用来决定执行过程折叠还是保持展开。 */
     val outcome: TurnOutcome = TurnOutcome.RUNNING,
+    /**
+     * 这一轮的任务清单。每次 `todo` 事件整表替换；空表示这轮没有清单（小任务不建卡）。
+     * 它固定在气泡顶部、执行过程组之外，不参与 [com.agentdeck.app.ui.components.buildTurnLayout]。
+     */
+    val todo: List<TodoItem> = emptyList(),
+    /**
+     * 用户手动点过标题栏之后的选择（null = 没点过，跟着运行/结束状态自动走）。
+     * 存下来是为了「用户收起了，新事件别又给弹开」。
+     */
+    val todoExpanded: Boolean? = null,
+    /**
+     * 这张卡是从历史快照（`GET /sessions/{id}/todo`）补出来的。
+     * 只是让实时事件知道该把它撤掉，避免上下各一张。
+     */
+    val todoSnapshot: Boolean = false,
 )
 
 data class ChatUiState(

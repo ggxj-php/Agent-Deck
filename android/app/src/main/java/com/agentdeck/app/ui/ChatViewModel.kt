@@ -18,6 +18,7 @@ import com.agentdeck.app.data.DeckException
 import com.agentdeck.app.data.HistoryItem
 import com.agentdeck.app.data.Persona
 import com.agentdeck.app.data.SessionSummary
+import com.agentdeck.app.data.TodoItem
 import com.agentdeck.app.data.UpdateChecker
 import com.agentdeck.app.data.UploadedFile
 import com.agentdeck.app.service.ChatForeground
@@ -576,6 +577,9 @@ class ChatViewModel(private val api: DeckApi) : ViewModel() {
                     )
                 }
                 saveCache()
+                // 正文里没有清单（历史只存文字），单独拉一次快照。老服务端没这个路由 →
+                // 返回空，什么都不做。
+                applyHistoryTodo(id, api.sessionTodo(id))
                 // 这个会话在服务器上可能还挂着一轮（重开 App、切回这个会话都会走到这儿）
                 runCatching { reattachIfRunning() }
             } catch (error: Exception) {
@@ -749,7 +753,15 @@ class ChatViewModel(private val api: DeckApi) : ViewModel() {
             val assistantId = nextId++
             _state.update { current ->
                 current.copy(
-                    messages = current.messages + listOf(
+                    messages = current.messages.map { old ->
+                        // 新回合开始：历史快照卡退休，免得跟这一轮的新卡上下重复。
+                        // 旧回合自己的实时卡保留（它记录的是那一轮干了什么）。
+                        if (old.todoSnapshot) {
+                            old.copy(todo = emptyList(), todoSnapshot = false, todoExpanded = null)
+                        } else {
+                            old
+                        }
+                    } + listOf(
                         UiMessage(
                             id = userId,
                             role = Role.USER,
@@ -1100,6 +1112,9 @@ class ChatViewModel(private val api: DeckApi) : ViewModel() {
                 }
             }
 
+            // 显式任务清单：整表替换本轮那张卡（不新增），并撤掉历史快照
+            is ChatEvent.Todo -> applyTodo(event.items)
+
             is ChatEvent.AwaitUser -> updateLastAssistant { msg ->
                 msg.copy(
                     blocks = settleThinking(msg.blocks) + Block.Ask(
@@ -1293,6 +1308,79 @@ class ChatViewModel(private val api: DeckApi) : ViewModel() {
             it is Block.Thinking && !it.done -> it.copy(done = true)
             it is Block.Tool && !it.done -> it.copy(done = true)
             else -> it
+        }
+    }
+
+    /**
+     * 历史快照：把一个会话最新的清单挂到最后一条助手消息上。
+     *
+     * 只在「屏幕上还没有实时清单」时才补——两边都画就是上下各一张卡，
+     * 用户会以为有两件事在做。
+     */
+    private fun applyHistoryTodo(sessionId: String, items: List<TodoItem>) {
+        if (items.isEmpty()) return
+        _state.update { current ->
+            if (current.currentSessionId != sessionId) return@update current
+            // 已经有实时卡（这一轮正在跑）：历史卡不要插进来，交给实时事件更新
+            val hasLive = current.messages.any { it.todo.isNotEmpty() && !it.todoSnapshot }
+            if (hasLive) return@update current
+            val index = current.messages.indexOfLast { it.role == Role.ASSISTANT && it.blocks.isNotEmpty() }
+            if (index < 0) return@update current
+            val list = current.messages.toMutableList()
+            // 展开状态交给卡片自己判断（快照卡按「还有没有没做完的」算作进行中），
+            // 这样和网页端 loadTodoSnapshot 的 state 选择完全一致
+            list[index] = list[index].copy(todo = items, todoSnapshot = true)
+            current.copy(messages = list)
+        }
+    }
+
+    /**
+     * 实时清单：整表替换最后一条助手消息上的卡。
+     *
+     * 一轮里 `todo_write` 会调很多次，服务端每次发的都是完整列表——所以这里永远是
+     * 「替换」，绝不新增块或新消息，否则一轮下来会竖着长出一串卡。
+     * 顺手把历史快照卡撤掉：实时数据比它新，两张并存就是重复。
+     */
+    private fun applyTodo(items: List<TodoItem>) {
+        val targetId = _state.value.messages.lastOrNull { it.role == Role.ASSISTANT }?.id ?: return
+        _state.update { current ->
+            current.copy(
+                messages = current.messages.map { msg ->
+                    when {
+                        msg.id == targetId -> msg.copy(
+                            todo = items,
+                            todoSnapshot = false,
+                            // 空列表 = 服务端清空清单，展开状态一并复位
+                            todoExpanded = if (items.isEmpty()) null else msg.todoExpanded,
+                        )
+                        // 历史快照一律让位给实时卡
+                        msg.todoSnapshot -> msg.copy(
+                            todo = emptyList(),
+                            todoSnapshot = false,
+                            todoExpanded = null,
+                        )
+                        else -> msg
+                    }
+                }
+            )
+        }
+    }
+
+    /**
+     * 点清单标题栏：记下用户的选择。
+     *
+     * 记下来之后，后面来的 `todo` 事件不会再把它改回「运行中就展开」，
+     * 否则用户刚收起、下一次工具调用又给弹开，等于点了个寂寞。
+     */
+    fun toggleTodo(messageId: Long) {
+        _state.update { current ->
+            val list = current.messages.toMutableList()
+            val index = list.indexOfFirst { it.id == messageId }
+            if (index < 0) return@update current
+            val msg = list[index]
+            val now = resolveTodoExpanded(msg.todoExpanded, msg.streaming, msg.outcome)
+            list[index] = msg.copy(todoExpanded = !now)
+            current.copy(messages = list)
         }
     }
 

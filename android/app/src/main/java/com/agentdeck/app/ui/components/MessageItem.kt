@@ -11,6 +11,8 @@ import androidx.compose.ui.draw.alpha
 import kotlinx.coroutines.delay
 
 import androidx.compose.material.icons.rounded.ContentCopy
+import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.Checklist
 import androidx.compose.runtime.LaunchedEffect
 
 
@@ -25,6 +27,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
@@ -65,6 +68,7 @@ import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
@@ -72,6 +76,10 @@ import coil.request.ImageRequest
 import com.agentdeck.app.ui.Block
 import com.agentdeck.app.ui.Role
 import com.agentdeck.app.ui.TurnOutcome
+import com.agentdeck.app.data.TodoItem
+import com.agentdeck.app.data.TodoStatus
+import com.agentdeck.app.ui.resolveTodoExpanded
+import com.agentdeck.app.ui.todoTitle
 import com.agentdeck.app.ui.UiMessage
 import com.agentdeck.app.ui.HistoryParser
 import com.agentdeck.app.ui.StickerPart
@@ -102,6 +110,8 @@ fun MessageItem(
     onContinue: () -> Unit = {},
     /** 用户消息上的「重新发送」。 */
     onResend: (UiMessage) -> Unit = {},
+    /** 点任务清单的标题栏：展开 / 收起（按消息 id 记，由 ViewModel 存用户的选择）。 */
+    onTodoToggle: (Long) -> Unit = {},
 ) {
     when (message.role) {
         Role.USER -> UserMessage(message, baseUrl, palette, onPreview, onResend)
@@ -113,6 +123,7 @@ fun MessageItem(
             onPreview = onPreview,
             onAskPick = onAskPick,
             onContinue = onContinue,
+            onTodoToggle = onTodoToggle,
         )
     }
 }
@@ -395,6 +406,181 @@ internal fun buildTurnLayout(
 }
 
 /**
+ * 任务清单卡：一轮只有一张，钉在气泡顶部。
+ *
+ * 状态分三种走法（和网页端一致）：运行中默认展开、正常结束收起、失败/中断展开。
+ * 用户手动点过就记下来，后面来的新清单事件不再改回去——不然刚收起又被弹开。
+ *
+ * 容器照旧不用 `Modifier.clip`：超长内容下会生成裁剪图层，触摸会被吃掉（见气泡注释）。
+ */
+@Composable
+private fun TodoCard(
+    items: List<TodoItem>,
+    running: Boolean,
+    outcome: TurnOutcome,
+    snapshot: Boolean,
+    userExpanded: Boolean?,
+    palette: DeckPalette,
+    onToggle: () -> Unit,
+) {
+    val total = items.size
+    val done = items.count { it.status == TodoStatus.COMPLETED }
+    // 历史快照没有回合状态可用：还有没做完的就按「进行中」算，
+    // 和网页端 loadTodoSnapshot 里 active > 0 ? 'running' : 'done' 一个意思
+    val active = running || (snapshot && done < total)
+    val expanded = resolveTodoExpanded(userExpanded, active, outcome)
+    val shape = RoundedCornerShape(12.dp)
+    val accent = palette.accent
+    val arrow by animateFloatAsState(
+        targetValue = if (expanded) 180f else 0f,
+        label = "todoArrow",
+    )
+
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(bottom = 6.dp)
+            .background(palette.bubble, shape)
+            .border(1.dp, accent.copy(alpha = 0.30f), shape),
+    ) {
+        Column {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable { onToggle() }
+                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Icon(
+                    Icons.Rounded.Checklist,
+                    contentDescription = null,
+                    modifier = Modifier.size(14.dp),
+                    tint = accent,
+                )
+                Spacer(Modifier.width(5.dp))
+                Text(
+                    text = todoTitle(done, total, active, outcome),
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = palette.ink,
+                    modifier = Modifier.weight(1f),
+                )
+                Text(
+                    text = "$done/$total",
+                    fontSize = 10.5.sp,
+                    color = accent,
+                    modifier = Modifier
+                        .background(accent.copy(alpha = 0.10f), RoundedCornerShape(20.dp))
+                        .padding(horizontal = 6.dp, vertical = 1.dp),
+                )
+                Spacer(Modifier.width(3.dp))
+                Icon(
+                    imageVector = Icons.Rounded.ExpandMore,
+                    contentDescription = null,
+                    modifier = Modifier
+                        .size(16.dp)
+                        .rotate(arrow),
+                    tint = palette.inkSoft,
+                )
+            }
+            // 细进度条：收起时也能一眼看到进度，不用点开
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 10.dp)
+                    .height(3.dp)
+                    .background(palette.trackFill, RoundedCornerShape(2.dp)),
+            ) {
+                if (done > 0) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth(done.toFloat() / total.toFloat())
+                            .fillMaxHeight()
+                            .background(accent, RoundedCornerShape(2.dp)),
+                    )
+                }
+            }
+            if (expanded) {
+                Column(modifier = Modifier.padding(start = 6.dp, end = 6.dp, top = 6.dp, bottom = 7.dp)) {
+                    items.forEach { item -> TodoRow(item, palette) }
+                }
+            } else {
+                Spacer(Modifier.height(8.dp))
+            }
+        }
+    }
+}
+
+/** 清单里的一行：三种状态的圆点 + 文字。完成项划掉，当前项高亮。 */
+@Composable
+private fun TodoRow(item: TodoItem, palette: DeckPalette) {
+    val active = item.status == TodoStatus.IN_PROGRESS
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .then(
+                if (active) {
+                    Modifier.background(palette.accent.copy(alpha = 0.07f), RoundedCornerShape(7.dp))
+                } else {
+                    Modifier
+                }
+            )
+            .padding(horizontal = 4.dp, vertical = 3.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        TodoBullet(item.status, palette)
+        Spacer(Modifier.width(7.dp))
+        Text(
+            text = item.content,
+            fontSize = 12.5.sp,
+            lineHeight = 17.sp,
+            color = when (item.status) {
+                TodoStatus.COMPLETED -> palette.inkSoft.copy(alpha = 0.65f)
+                TodoStatus.IN_PROGRESS -> palette.ink
+                TodoStatus.PENDING -> palette.inkSoft
+            },
+            fontWeight = if (active) FontWeight.Medium else FontWeight.Normal,
+            textDecoration = if (item.status == TodoStatus.COMPLETED) TextDecoration.LineThrough else null,
+            modifier = Modifier.weight(1f),
+        )
+    }
+}
+
+/** ○ 待办 / ● 进行中 / ✓ 完成。 */
+@Composable
+private fun TodoBullet(status: TodoStatus, palette: DeckPalette) {
+    Box(modifier = Modifier.size(14.dp), contentAlignment = Alignment.Center) {
+        when (status) {
+            TodoStatus.COMPLETED -> {
+                Box(
+                    modifier = Modifier
+                        .size(14.dp)
+                        .border(1.2.dp, palette.line, CircleShape)
+                )
+                Icon(
+                    Icons.Rounded.Check,
+                    contentDescription = null,
+                    modifier = Modifier.size(10.dp),
+                    tint = palette.inkSoft,
+                )
+            }
+
+            TodoStatus.IN_PROGRESS -> Box(
+                modifier = Modifier
+                    .size(8.dp)
+                    .background(palette.accent, CircleShape)
+            )
+
+            TodoStatus.PENDING -> Box(
+                modifier = Modifier
+                    .size(14.dp)
+                    .border(1.2.dp, palette.line, CircleShape)
+            )
+        }
+    }
+}
+
+/**
  * 「执行过程」折叠组：运行中展开给人看正在干什么，回合结束自动收起。
  *
  * 状态用 [rememberSaveable] 存：切后台被系统回收、Activity 重建回来，
@@ -530,6 +716,7 @@ private fun AssistantMessage(
     onPreview: (String) -> Unit,
     onAskPick: (Long, Int, String) -> Unit,
     onContinue: () -> Unit,
+    onTodoToggle: (Long) -> Unit,
 ) {
     val bubbleShape = RoundedCornerShape(
         topStart = 5.dp,
@@ -564,6 +751,19 @@ private fun AssistantMessage(
                 .border(1.dp, palette.line, bubbleShape)
                 .padding(horizontal = 13.dp, vertical = 10.dp),
         ) {
+            // 任务清单钉在气泡最上面、执行过程组外面：
+            // 折进组里的话，收尾一合上用户就看不到「还剩几步」了。
+            if (message.todo.isNotEmpty()) {
+                TodoCard(
+                    items = message.todo,
+                    running = message.streaming,
+                    outcome = message.outcome,
+                    snapshot = message.todoSnapshot,
+                    userExpanded = message.todoExpanded,
+                    palette = palette,
+                    onToggle = { onTodoToggle(message.id) },
+                )
+            }
             // 一轮只有一个「执行过程」总组：思考、工具、中间图卡、中间正文、表情全在里头；
             // 最终回答 / 最终产物 / 错误 / 选择卡在外面。分组只在相关字段变化时重算。
             val layout = remember(

@@ -198,6 +198,28 @@ data class IssueItem(
     val pending: Boolean get() = status != "accepted" && status != "rejected"
 }
 
+/** 任务清单单项的状态。服务端只认这三个字符串。 */
+enum class TodoStatus {
+    PENDING,
+    IN_PROGRESS,
+    COMPLETED;
+
+    companion object {
+        /** 认不出来的状态一律当「还没做」，别因为后端多一个值就整张卡不见。 */
+        fun of(raw: String): TodoStatus = when (raw.trim().lowercase()) {
+            "in_progress", "inprogress", "doing", "active" -> IN_PROGRESS
+            "completed", "done", "complete" -> COMPLETED
+            else -> PENDING
+        }
+    }
+}
+
+/** `todo_write` 里的一条：一句话任务 + 当前状态。 */
+data class TodoItem(
+    val content: String,
+    val status: TodoStatus = TodoStatus.PENDING,
+)
+
 /** SSE 事件。字段名与后端 `ask_stream` 吐出来的 JSON 一一对应。 */
 sealed interface ChatEvent {
     data class Thinking(val text: String) : ChatEvent
@@ -222,6 +244,14 @@ sealed interface ChatEvent {
         val options: List<String>,
         val allowCustom: Boolean,
     ) : ChatEvent
+    /**
+     * 显式任务清单（`todo_write` 之后服务端发的 SSE）。
+     *
+     * [items] 永远是**完整列表**：一轮里可能来很多次，每次都整表替换，
+     * 客户端在原地更新同一张卡，不能一张张往上加。
+     */
+    data class Todo(val items: List<TodoItem>) : ChatEvent
+
     data class Cut(val reason: String) : ChatEvent
     data class Compressed(val dropped: Int, val beforeTokens: Int, val afterTokens: Int) : ChatEvent
 

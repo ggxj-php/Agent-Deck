@@ -67,6 +67,22 @@ internal fun stickerNames(array: JSONArray): List<String> =
     }
 
 /**
+ * 解析一份任务清单（SSE 的 `todos` 或历史接口的 `todos`，同一份结构）。
+ *
+ * 空内容的条目直接丢掉：画画时真会返回 `content: ""`，留着就是一行看不见的空行。
+ * 状态认不出来按 pending 处理——比整张卡消失要好。
+ */
+internal fun parseTodoItems(array: JSONArray?): List<TodoItem> {
+    if (array == null) return emptyList()
+    return (0 until array.length()).mapNotNull { index ->
+        val obj = array.optJSONObject(index) ?: return@mapNotNull null
+        val content = obj.optString("content").trim()
+        if (content.isEmpty()) return@mapNotNull null
+        TodoItem(content = content, status = TodoStatus.of(obj.optString("status")))
+    }
+}
+
+/**
  * 与 Agent Deck 后端通信。
  *
  * - 登录态走 HttpOnly cookie，由 [PersistentCookieJar] 加密持久化；
@@ -391,6 +407,18 @@ class DeckApi(context: android.content.Context) {
         val obj = JSONObject(call("GET", "/api/context?session_id=$sessionId", null))
         return parseContext(obj)
     }
+
+    /**
+     * 会话的任务清单快照（`GET /api/sessions/{id}/todo`）。
+     *
+     * 历史消息里只有正文，Todo 是单独存的，所以打开会话要额外拉一次，
+     * 否则切回来就只剩一张「执行过程」，用户不知道这轮本该有几步。
+     * 老服务端没有这个路由（404），按「没有清单」处理，不报错。
+     */
+    suspend fun sessionTodo(sessionId: String): List<TodoItem> = runCatching {
+        val obj = JSONObject(call("GET", "/api/sessions/$sessionId/todo", null))
+        parseTodoItems(obj.optJSONArray("todos"))
+    }.getOrDefault(emptyList())
 
     /** 表情包清单：{心情: [文件名, ...]}。 */
     suspend fun stickers(): Map<String, List<String>> {
@@ -764,6 +792,8 @@ class DeckApi(context: android.content.Context) {
             )
 
             "await_user" -> parseAwaitUser(obj)
+            // 显式任务清单：每次都是完整列表，客户端原地替换同一张卡
+            "todo" -> ChatEvent.Todo(parseTodoItems(obj.optJSONArray("todos")))
             // 最终回答锚点：服务端在最终正文之后发，收尾时按它切组
             "answer" -> ChatEvent.Answer
             "cut" -> ChatEvent.Cut(obj.optString("reason"))

@@ -283,6 +283,7 @@ fun ChatScreen(state: ChatUiState, viewModel: ChatViewModel) {
                 onAskPick = viewModel::pickAsk,
                 onContinue = viewModel::continueGeneration,
                 onResend = viewModel::resend,
+                onTodoToggle = viewModel::toggleTodo,
                 onLoadOlder = viewModel::loadOlder,
             )
         }
@@ -922,6 +923,7 @@ private fun MessageList(
     onAskPick: (Long, Int, String) -> Unit,
     onContinue: () -> Unit,
     onResend: (UiMessage) -> Unit,
+    onTodoToggle: (Long) -> Unit,
     onLoadOlder: () -> Unit,
 ) {
     val listState = rememberLazyListState()
@@ -1050,6 +1052,7 @@ private fun MessageList(
                     onAskPick = onAskPick,
                     onContinue = onContinue,
                     onResend = onResend,
+                    onTodoToggle = onTodoToggle,
                 )
             }
             item { Spacer(Modifier.height(8.dp)) }
