@@ -80,15 +80,41 @@ object HistoryParser {
                     // 历史里的表情包标记经常卡在句子中间，先挪到最近的句末/换行，
                     // 和网页端 snapStickersToBoundaries 一个规则（代码块里的标记不动）
                     val snapped = if (codeRanges.isEmpty()) snapStickersToBoundaries(item.text) else item.text
+                    // 最终交付标记先在正文里抠掉，卡片留到最后统一贴到气泡底部（v5）：
+                    // 标记写在画图那一刻，位置在正文中间，照原位插卡会把一条回复劈成两半。
+                    // 中间产物（两段标记）照旧留在原位，它们本来就属于「执行过程」。
+                    val sunk = ArrayList<Block.Artifact>()
+                    val kept = StringBuilder(snapped.length)
+                    var last = 0
+                    for (match in ARTIFACT.findAll(snapped)) {
+                        // 代码块里的标记只是示例文本，不抠
+                        if (codeRanges.any { match.range.first in it }) continue
+                        if (!isDeliverable(match)) continue
+                        // appendRange 而不是 append(CharSequence, Int, Int)：后者在 Kotlin 里
+                        // 会撞上 append(vararg Any?) 的重载，把下标当值拼进正文（正文末尾多个 0）
+                        kept.appendRange(snapped, last, match.range.first)
+                        sunk.add(
+                            Block.Artifact(
+                                id = match.groupValues[1],
+                                title = match.groupValues[2],
+                                deliverable = true,
+                            )
+                        )
+                        last = match.range.last + 1
+                    }
+                    kept.appendRange(snapped, last, snapped.length)
+                    val text = kept.toString()
+                    // 抠掉标记后偏移整体变了，代码块范围按新文本重算（没抠过就不用重算）
+                    val textCodeRanges = if (sunk.isEmpty()) codeRanges else codeRanges(text)
                     // 表情包 / 产物标记要被抠出去单独画，抠点落在 `**` 中间会把格式劈成两半，
                     // 两段各剩半个标记、都渲染成字面量。先把抠点两侧补平衡，再按标记拆块。
-                    val splitRanges = (ARTIFACT.findAll(snapped) + STICKER.findAll(snapped))
-                        .filter { mark -> codeRanges.none { mark.range.first in it } }
+                    val splitRanges = (ARTIFACT.findAll(text) + STICKER.findAll(text))
+                        .filter { mark -> textCodeRanges.none { mark.range.first in it } }
                         .map { it.range }
                         .toList()
-                    val rawText = repairInlineSpans(snapped, splitRanges)
+                    val rawText = repairInlineSpans(text, splitRanges)
                     // 补进去的标记会把后面的偏移整体推后，代码块范围按新文本重算
-                    val safeCodeRanges = if (splitRanges.isEmpty()) codeRanges else codeRanges(rawText)
+                    val safeCodeRanges = if (splitRanges.isEmpty()) textCodeRanges else codeRanges(rawText)
                     var cursor = 0
                     for (match in ARTIFACT.findAll(rawText)) {
                         if (safeCodeRanges.any { match.range.first in it }) continue
@@ -104,7 +130,7 @@ object HistoryParser {
                                 id = match.groupValues[1],
                                 title = match.groupValues[2],
                                 // 和网页端同一个判断：第三段忽略大小写等于 deliverable 才算最终交付
-                                deliverable = match.groupValues[3].trim().equals("deliverable", ignoreCase = true),
+                                deliverable = isDeliverable(match),
                             )
                         )
                         cursor = match.range.last + 1
@@ -116,16 +142,25 @@ object HistoryParser {
                         safeCodeRanges,
                         cursor,
                     )
+                    // 正文渲染完，最终交付卡按标记出现顺序接到最底下
+                    blocks.addAll(sunk)
                     // 空回复（比如只调了工具）就不占位置
                     if (blocks.isEmpty()) continue
 
                     // 一次回复在库里可能是好几条连续的 assistant（工具调用会拆条），
                     // 网页端是合并成一个气泡的，这里照做，否则一条回复会裂成好几个。
+                    // 合并会把前一条末尾的交付卡又夹到中间，合完再沉一次。
                     val previous = out.lastOrNull()
                     if (previous != null && previous.role == Role.ASSISTANT) {
-                        out[out.lastIndex] = previous.copy(blocks = previous.blocks + blocks)
+                        out[out.lastIndex] = sinkDeliverableCards(
+                            previous.copy(blocks = previous.blocks + blocks),
+                        )
                     } else {
-                        out.add(UiMessage(id = messageId, role = Role.ASSISTANT, blocks = blocks))
+                        out.add(
+                            sinkDeliverableCards(
+                                UiMessage(id = messageId, role = Role.ASSISTANT, blocks = blocks),
+                            )
+                        )
                     }
                 }
             }
@@ -165,11 +200,16 @@ object HistoryParser {
         val head = fresh.last()
         val tail = existing.firstOrNull()
         if (tail != null && head.role == Role.ASSISTANT && tail.role == Role.ASSISTANT) {
-            val merged = tail.copy(blocks = head.blocks + tail.blocks)
+            // 合并后前一条的交付卡会跑到新补的正文前面，再沉一次（v5）
+            val merged = sinkDeliverableCards(tail.copy(blocks = head.blocks + tail.blocks))
             return fresh.dropLast(1) + merged + existing.drop(1)
         }
         return fresh + existing
     }
+
+    /** 标记第三段忽略大小写等于 `deliverable` 才算最终交付（和网页端 ARTIFACT_MARK 一致）。 */
+    private fun isDeliverable(match: MatchResult): Boolean =
+        match.groupValues[3].trim().equals("deliverable", ignoreCase = true)
 
     private fun appendAssistantSegment(
         blocks: MutableList<Block>,

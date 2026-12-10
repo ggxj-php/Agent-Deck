@@ -81,3 +81,37 @@ internal fun removeArtifactCard(messages: List<UiMessage>, id: String): List<UiM
     }
     return if (changed) out else messages
 }
+
+/**
+ * 最终交付卡沉到气泡最底部（APP-workdoc-v5）。
+ *
+ * 模型画完成品图往往还要接着写正文（说明、表格、下一题），`artifact` 事件是画完那一刻发的，
+ * 卡片就卡在正文中间，一条回复被劈成两半。历史正文里的 `[[artifact:...|deliverable]]` 标记
+ * 也是写在画图那一刻的位置，刷新后同样卡中间。
+ *
+ * 所以最终交付卡统一挪到这条气泡的最后（在最终正文之下）：
+ * - 只动 `deliverable=true` 的卡；中间产物照旧留在「执行过程」组里；
+ * - 多张卡保持原有先后顺序（不能按标题排）；
+ * - 已经在末尾就原样返回：这个函数每次 `answer` / 收尾都会跑，别让列表无谓地重建；
+ * - [UiMessage.answerIndex] 是块下标，卡片挪位后要重新定位，否则「执行过程」切点错位。
+ */
+internal fun sinkDeliverableCards(msg: UiMessage): UiMessage {
+    val blocks = msg.blocks
+    val moved = blocks.indices.filter { index ->
+        val block = blocks[index]
+        block is Block.Artifact && block.deliverable
+    }
+    if (moved.isEmpty()) return msg
+    // 已经在末尾（连续占满尾部）：不动
+    if (moved.first() == blocks.size - moved.size) return msg
+
+    val restIndexes = blocks.indices.filterNot { it in moved }
+    val reordered = restIndexes.map { blocks[it] } + moved.map { blocks[it] }
+    val answerIndex = when {
+        msg.answerIndex < 0 -> -1
+        // 锚点只可能指向正文块，被挪走的卡不可能是锚点
+        msg.answerIndex in moved -> -1
+        else -> restIndexes.indexOf(msg.answerIndex)
+    }
+    return msg.copy(blocks = reordered, answerIndex = answerIndex)
+}

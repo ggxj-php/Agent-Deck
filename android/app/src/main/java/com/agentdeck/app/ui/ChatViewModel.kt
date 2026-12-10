@@ -936,12 +936,14 @@ class ChatViewModel(private val api: DeckApi) : ViewModel() {
         // 收尾时把还挂着的思考 / 工具标成结束：断流、报错、后台接回的回合，
         // 否则它们会一直停在「思考中…」「运行中…」，折叠起来看着像还在跑。
         updateLastAssistant { msg ->
-            msg.copy(
-                blocks = settleBlocks(msg.blocks),
-                streaming = false,
-                waiting = false,
-                // 没被 error / cut 改过的就是正常跑完
-                outcome = if (msg.outcome == TurnOutcome.RUNNING) TurnOutcome.DONE else msg.outcome,
+            sinkDeliverableCards(
+                msg.copy(
+                    blocks = settleBlocks(msg.blocks),
+                    streaming = false,
+                    waiting = false,
+                    // 没被 error / cut 改过的就是正常跑完
+                    outcome = if (msg.outcome == TurnOutcome.RUNNING) TurnOutcome.DONE else msg.outcome,
+                )
             )
         }
         _state.update { it.copy(busy = false) }
@@ -1195,12 +1197,14 @@ class ChatViewModel(private val api: DeckApi) : ViewModel() {
                 }
             }
 
-            // 最终回答锚点：此刻最后一个正文块就是答案，收尾时把它留在执行过程组外
+            // 最终回答锚点：此刻最后一个正文块就是答案，收尾时把它留在执行过程组外。
+            // 顺便把最终交付卡沉到气泡底部（v5）：锚点到达说明正文基本写完，
+            // 画图那一刻插进来的卡片不能继续卡在正文中间。
             is ChatEvent.Answer -> updateLastAssistant { msg ->
                 val index = msg.blocks.indexOfLast {
                     it is Block.Text && it.markdown.isNotBlank()
                 }
-                msg.copy(answerIndex = index)
+                sinkDeliverableCards(msg.copy(answerIndex = index))
             }
 
             is ChatEvent.Cut -> updateLastAssistant { msg ->
