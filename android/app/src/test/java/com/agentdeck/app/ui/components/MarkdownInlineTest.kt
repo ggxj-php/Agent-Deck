@@ -2,6 +2,7 @@ package com.agentdeck.app.ui.components
 
 import com.agentdeck.app.ui.theme.paletteFor
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -32,6 +33,37 @@ class MarkdownInlineTest {
     fun keepsLinkLabel() {
         val out = inlinePlainText("看这个 [文档](https://example.com/a)", palette)
         assertEquals("看这个 文档", out)
+    }
+
+    @Test
+    fun codeSpanInsideBoldDropsBackticks() {
+        // 线上原句：**① 最大的问题：`σ_{S#=NULL}` 配普通连接，恒为空**
+        // 以前加粗分支把内容整段原样 append，反引号直接印在屏幕上，里面也被当成普通粗体字
+        val out = inlinePlainText(
+            "**① 最大的问题：`σ_{S#=NULL}` 配普通连接，恒为空**",
+            palette,
+        )
+        assertEquals("① 最大的问题：σ_{S#=NULL} 配普通连接，恒为空", out)
+        assertFalse("反引号漏到屏幕上了：$out", out.contains("`"))
+    }
+
+    @Test
+    fun codeSpanInsideBoldKeepsLiteralMarks() {
+        // 代码里的 ** 就是两个星号，不能因为外层是加粗就当成标记
+        val out = inlinePlainText("**注意 `a**b**c` 的写法**", palette)
+        assertEquals("注意 a**b**c 的写法", out)
+    }
+
+    @Test
+    fun boldInsideCodeStaysLiteral() {
+        val out = inlinePlainText("`**不是加粗**`", palette)
+        assertEquals("**不是加粗**", out)
+    }
+
+    @Test
+    fun nestedBoldAndCodeKeepAllText() {
+        val out = inlinePlainText("**甲 `乙` 丙** 丁 `戊` 己", palette)
+        assertEquals("甲 乙 丙 丁 戊 己", out)
     }
 
     @Test

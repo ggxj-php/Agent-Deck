@@ -1193,6 +1193,12 @@ private fun inline(
     palette: DeckPalette,
 ): AnnotatedString = buildAnnotatedString {
     // 中文字体大多没有独立的 Bold 字重，W900 + fontSynthesis 合成出来的加粗才看得出来
+    val styles = InlineStyles(palette)
+    emitInline(text, styles, 0)
+}
+
+/** 行内样式表：每次解析建一次，递归里共用（以前每个调用点各建一套，和现在等价）。 */
+private class InlineStyles(val palette: DeckPalette) {
     val bold = SpanStyle(fontWeight = FontWeight.W900, color = Color(0xFF171219))
     val italic = SpanStyle(fontStyle = FontStyle.Italic)
     val strike = SpanStyle(textDecoration = TextDecoration.LineThrough)
@@ -1202,15 +1208,58 @@ private fun inline(
         color = palette.pinkDeep,
         background = palette.softFill.copy(alpha = 0.9f),
     )
+}
 
+/** 嵌套上限：正常回复两层就够，留点余量，免得畸形输入把栈压爆。 */
+private const val INLINE_MAX_DEPTH = 6
+
+/**
+ * 从 [from] 开始找闭合标记，**跳过行内代码里的同名字符**。
+ *
+ * `` **注意 `a**b**c` 的写法** `` 这种句子，`**` 在代码段里也出现——直接 `indexOf`
+ * 会把加粗提前关在代码中间，后半句就成了裸文本。和 CommonMark 一样：代码段不透明。
+ */
+private fun indexOfCloseMarker(text: String, marker: String, from: Int): Int {
+    var i = from
+    while (i <= text.length - marker.length) {
+        if (text[i] == '`') {
+            val end = text.indexOf('`', i + 1)
+            if (end > i) { // 成对的代码段整段跳过；落单的反引号当普通字符继续往下找
+                i = end + 1
+                continue
+            }
+        }
+        if (text.regionMatches(i, marker, 0, marker.length)) return i
+        i++
+    }
+    return -1
+}
+
+/**
+ * 行内解析。
+ *
+ * 为什么要递归：模型很爱写成
+ * `**① 最大的问题：`σ_{S#=NULL}` 配普通连接，恒为空**`——加粗里套一段行内代码。
+ * 以前只有最外层扫标记，加粗分支把整段内容原样 `append` 进去，反引号就跟着印在
+ * 屏幕上了（截图里那对 ` 就是这么来的），里面的 LaTeX 也被当成普通粗体字。
+ * 现在加粗 / 删除线 / 斜体的**内容**递归解析，只有行内代码的内容保持字面——
+ * 和网页端 markdown-it 的行为一致（`**a `b` c**` → strong 里套 code）。
+ *
+ * [depth] 只是护栏：每递归一层内容一定变短，真出问题也是有限深度。
+ */
+private fun AnnotatedString.Builder.emitInline(text: String, st: InlineStyles, depth: Int) {
+    if (depth > INLINE_MAX_DEPTH) {
+        append(text)
+        return
+    }
     var i = 0
     while (i < text.length) {
         when {
             text.startsWith("**", i) -> {
-                val end = text.indexOf("**", i + 2)
+                val end = indexOfCloseMarker(text, "**", i + 2)
                 if (end > i) {
-                    pushStyle(bold)
-                    append(text.substring(i + 2, end))
+                    pushStyle(st.bold)
+                    emitInline(text.substring(i + 2, end), st, depth + 1)
                     pop()
                     i = end + 2
                 } else {
@@ -1219,10 +1268,10 @@ private fun inline(
             }
 
             text.startsWith("~~", i) -> {
-                val end = text.indexOf("~~", i + 2)
+                val end = indexOfCloseMarker(text, "~~", i + 2)
                 if (end > i) {
-                    pushStyle(strike)
-                    append(text.substring(i + 2, end))
+                    pushStyle(st.strike)
+                    emitInline(text.substring(i + 2, end), st, depth + 1)
                     pop()
                     i = end + 2
                 } else {
@@ -1233,7 +1282,8 @@ private fun inline(
             text[i] == '`' -> {
                 val end = text.indexOf('`', i + 1)
                 if (end > i) {
-                    pushStyle(code)
+                    pushStyle(st.code)
+                    // 代码里的 `**`、反引号、`$` 都是字面量，不再往下解析
                     append(text.substring(i + 1, end))
                     pop()
                     i = end + 1
@@ -1244,10 +1294,10 @@ private fun inline(
 
             text.startsWith("*", i) || text.startsWith("_", i) -> {
                 val marker = text[i].toString()
-                val end = text.indexOf(marker, i + 1)
+                val end = indexOfCloseMarker(text, marker, i + 1)
                 if (end > i + 1 && !text[i + 1].isWhitespace()) {
-                    pushStyle(italic)
-                    append(text.substring(i + 1, end))
+                    pushStyle(st.italic)
+                    emitInline(text.substring(i + 1, end), st, depth + 1)
                     pop()
                     i = end + 1
                 } else {
@@ -1269,12 +1319,14 @@ private fun inline(
                                 url,
                                 TextLinkStyles(
                                     SpanStyle(
-                                        color = palette.accent,
+                                        color = st.palette.accent,
                                         textDecoration = TextDecoration.Underline,
                                     )
                                 ),
                             )
-                        ) { append(label.ifBlank { url }) }
+                        ) {
+                            emitInline(label.ifBlank { url }, st, depth + 1)
+                        }
                         i = open + 1
                     } else {
                         append(label)
@@ -1308,6 +1360,10 @@ private val MATH_WORDS = mapOf(
     "Leftrightarrow" to "⇔", "iff" to "⇔", "mapsto" to "↦",
     "ldots" to "…", "cdots" to "…", "dots" to "…", "vdots" to "⋮", "ddots" to "⋱",
     "angle" to "∠", "perp" to "⊥", "parallel" to "∥", "triangle" to "△", "circ" to "∘",
+    // 连接族：数据库课的公式里全是这几个，以前没映射，兜底出来就是原样的 `\bowtie`
+    "bowtie" to "⋈", "Join" to "⋈", "ltimes" to "⋉", "rtimes" to "⋊",
+    "leftouterjoin" to "⟕", "rightouterjoin" to "⟖", "fullouterjoin" to "⟗",
+    "setminus" to "−", "neg" to "¬", "land" to "∧", "lor" to "∨",
     "degree" to "°", "quad" to "  ", "qquad" to "    ",
     "alpha" to "α", "beta" to "β", "gamma" to "γ", "delta" to "δ", "epsilon" to "ε",
     "varepsilon" to "ε", "zeta" to "ζ", "eta" to "η", "theta" to "θ", "iota" to "ι",
@@ -1326,6 +1382,10 @@ private val SUP = Regex("""\^\s*\{([^{}]*)\}""")
 private val SUB = Regex("""_\s*\{([^{}]*)\}""")
 private val TEXT_CMD = Regex("""\\(?:text|mathrm|mathbf|mathit|operatorname)\s*\{([^{}]*)\}""")
 private val LEFT_RIGHT = Regex("""\\(?:left|right)\s*""")
+/** `\big` `\Big` `\bigg` `\Bigg`（可带 l/m/r 后缀）：只影响括号大小，兜底时不该显示。 */
+private val BIG_SIZE = Regex("""\\(?:bigg|Bigg|big|Big)[lrm]?(?![A-Za-z])""")
+/** LaTeX 的字符转义：`\#` `\%` `\{` …，兜底时应当还原成符号本身。 */
+private val ESCAPED_CHAR = Regex("""\\([#$%&_{}])""")
 private val SPACING = Regex("""\\[,;!]""")
 private val COMMAND = Regex("""\\([A-Za-z]+)""")
 
@@ -1335,6 +1395,8 @@ private fun renderMathBody(source: String): String =
 internal fun demathExpr(input: String): String {
     // 公式渲染失败走纯文本兜底时，`\\[4pt]` 里的方括号不能跟着印出来
     var text = stripLatexLineGaps(input)
+    // `\⟕` 这种「反斜杠 + Unicode 符号」是模型的常见误写，兜底时也不能把反斜杠印出来
+    text = stripBackslashBeforeUnicode(text)
     // 先把 \text{...} / \mathrm{...} 这层壳剥掉：否则 S_{\text{总}} 这种嵌套花括号
     // 会让后面的下标/分式正则一个都匹配不上（之前数学没渲染出来就是这个原因）。
     repeat(3) {
@@ -1346,6 +1408,12 @@ internal fun demathExpr(input: String): String {
     text = text.replace(SQRT_N, "$1√($2)")
     text = text.replace(SQRT, "√($1)")
     text = text.replace(LEFT_RIGHT, "")
+    // \big( \Big[ \bigg\{ 这些纯排版尺寸命令没有语义，留着只会变成一串 `\big(`
+    // （截图里就是这么糊成一片的：`...)\big)\Big)`）。括号本身还在，照常保留。
+    text = text.replace(BIG_SIZE, "")
+    // `\#` `\%` `\{` 这类转义符，兜底时印出来的应该是符号本身；`S\#=NULL` 里那个
+    // 反斜杠就是这么留在屏幕上的（截图里整行 `π_(M\#)`）
+    text = text.replace(ESCAPED_CHAR, "$1")
     text = text.replace(SPACING, " ")
     text = text.replace(COMMAND) { match ->
         MATH_WORDS[match.groupValues[1]] ?: match.value

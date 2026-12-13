@@ -173,9 +173,40 @@ internal fun stripLatexLineGaps(source: String): String {
     return out.toString()
 }
 
+/**
+ * 去掉「反斜杠 + 非 ASCII 字符」里的那个反斜杠。
+ *
+ * 模型写「左外连接」时经常写成 `\⟕`——把 Unicode 符号当命令用。LaTeX 里反斜杠后面
+ * 只能跟字母（命令名）或 ASCII 标点（`\%` `\$` `\{` 这类转义符），跟非 ASCII 符号
+ * 从来就不是合法写法；JLaTeXMath 会直接抛 `Unknown symbol or command: '⟕'`，
+ * **整条公式**渲染失败，退回到一串半生不熟的 Unicode 文本。
+ *
+ * 而裸的 `⟕`（U+27D5）JLaTeXMath 反而认得——它的 msam 字体里有这个字形，
+ * 渲染出来位置、大小都对。所以这里把多余的反斜杠摘掉就行，不用换写法。
+ *
+ * 顺手覆盖 `\⋈` `\⟖` `\⟗` `\⋉` `\ltimes` 之外的一切同类误写。
+ */
+internal fun stripBackslashBeforeUnicode(source: String): String {
+    // 快速通道：没有反斜杠的直接返回，正文里的长段落不必逐字符扫
+    if (!source.contains('\\')) return source
+    val out = StringBuilder(source.length)
+    var i = 0
+    while (i < source.length) {
+        val c = source[i]
+        // 注意 `\\`（换行符）不会被误伤：两杠相连时下一个字符是 ASCII 的反斜杠
+        if (c == '\\' && i + 1 < source.length && source[i + 1].code > 127) {
+            i++ // 只丢反斜杠，符号本身留着
+            continue
+        }
+        out.append(c)
+        i++
+    }
+    return out.toString()
+}
+
 /** 把一段 LaTeX 洗成 JLaTeXMath 能吃的样子；认不出来的命令一律保持原样，不吞内容。 */
 internal fun sanitizeLatex(latex: String): String {
-    var text = stripLatexLineGaps(latex)
+    var text = stripBackslashBeforeUnicode(stripLatexLineGaps(latex))
     for (rule in LATEX_RULES) {
         // 用 lambda 替换：替换串里的 "\b" 会被当成转义，反斜杠会丢
         text = rule.pattern.replace(text) { rule.replacement }
