@@ -204,6 +204,28 @@ internal fun stripBackslashBeforeUnicode(source: String): String {
     return out.toString()
 }
 
+/**
+ * 给裸露的 `#` 补上转义。
+ *
+ * `#` 在 TeX 里是宏参数符，裸着出现 JLaTeXMath 直接抛
+ * 「You can't use macro parameter character」，整条公式退回纯文本。
+ * 模型抄筛选条件时爱写 `S#=NULL`（尤其写在行内代码里，反斜杠常被省掉），
+ * 所以这里统一补成 `\#`；已经转义过的（`\#`）不动。
+ *
+ * 手写扫描而不是正则：Android 的 ICU 正则对 `(?<!\\)` 这类写法兼容性不一致，
+ * 这里纯粹是逐字符判断，不编译正则，真机上不会栽跟头。
+ */
+internal fun escapeBareHash(source: String): String {
+    if (!source.contains('#')) return source
+    val out = StringBuilder(source.length + 4)
+    for (i in source.indices) {
+        val c = source[i]
+        if (c == '#' && (i == 0 || source[i - 1] != '\\')) out.append('\\')
+        out.append(c)
+    }
+    return out.toString()
+}
+
 /** 把一段 LaTeX 洗成 JLaTeXMath 能吃的样子；认不出来的命令一律保持原样，不吞内容。 */
 internal fun sanitizeLatex(latex: String): String {
     var text = stripBackslashBeforeUnicode(stripLatexLineGaps(latex))
@@ -211,6 +233,7 @@ internal fun sanitizeLatex(latex: String): String {
         // 用 lambda 替换：替换串里的 "\b" 会被当成转义，反斜杠会丢
         text = rule.pattern.replace(text) { rule.replacement }
     }
+    text = escapeBareHash(text)
     // 只剩对齐符没法验算的奇数行：aligned 里 & 多了会报错，简单兜一下
     text = text.replace(Regex("&{3,}"), "&")
     return text.trim()

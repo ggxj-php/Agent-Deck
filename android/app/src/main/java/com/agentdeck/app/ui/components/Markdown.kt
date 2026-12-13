@@ -105,6 +105,62 @@ private val IMAGE_LINE = Regex("""^!\[([^\]]*)]\(([^)\s]+)\)$""")
 /** 行内公式：$...$、$$...$$、\(...\) 都算。 */
 private val INLINE_MATH = Regex("""\$\$([\s\S]+?)\$\$|\$([^$\n]+?)\$|\\\(([\s\S]+?)\\\)""")
 
+/** 单反引号行内代码（围栏代码块在更外层就整块切走了，不会落到这里）。 */
+private val CODE_SPAN = Regex("""`([^`\n]+)`""")
+
+/** LaTeX 里用来转义特殊字符的反斜杠组合，如 `\#` `\%` `\_`。 */
+private val TEX_ESCAPED_CHARS = setOf('#', '%', '&', '_', '$', '{', '}')
+
+/**
+ * 反引号里装的其实是 LaTeX —— 模型很爱这么写：`` `S\#=NULL` ``、`` `\pi_{M\#}` ``。
+ * 这类内容按行内公式渲染，和网页端 `looksLikeTexInline()` 同一个判断：
+ * 真的代码（`IS NULL`、`path/to/file`、`C:\Users\x`）不会被误当成公式。
+ */
+internal fun looksLikeTexInline(source: String): Boolean {
+    if (source.isBlank()) return false
+    // \# \% \& \_ \$ \{ \}：只有 LaTeX 才会这么写
+    if (source.indices.any { i ->
+            source[i] == '\\' && i + 1 < source.length && source[i + 1] in TEX_ESCAPED_CHARS
+        }
+    ) return true
+    // x_{...} / x^{...}
+    if (Regex("""[_^][{][^{}]*[}]""").containsMatchIn(source)) return true
+    // \pi_{...} 这类「命令 + 上下标/花括号」的组合
+    return Regex("""\\[A-Za-z]+""").containsMatchIn(source) &&
+        source.any { it == '{' || it == '}' || it == '_' || it == '^' }
+}
+
+/** 一段正文里所有要当公式渲染的片段（`$...$` 和「LaTeX 味的行内代码」）。 */
+private data class MathSpan(val range: IntRange, val latex: String)
+
+private fun mathSpans(source: String): List<MathSpan> {
+    val codeSpans = CODE_SPAN.findAll(source).map { it.range to it.groupValues[1] }.toList()
+    val spans = mutableListOf<MathSpan>()
+    for (match in INLINE_MATH.findAll(source)) {
+        // 普通行内代码里的 $ 只是代码的一部分（`` `$HOME` ``），不能抠成公式
+        val insidePlainCode = codeSpans.any { (range, content) ->
+            match.range.first > range.first && match.range.last < range.last &&
+                !looksLikeTexInline(content)
+        }
+        if (insidePlainCode) continue
+        spans.add(
+            MathSpan(match.range, match.groupValues.drop(1).firstOrNull { it.isNotEmpty() } ?: "")
+        )
+    }
+    for ((range, content) in codeSpans) {
+        if (!looksLikeTexInline(content)) continue
+        if (spans.any { it.range.first <= range.last && range.first <= it.range.last }) continue
+        spans.add(MathSpan(range, content))
+    }
+    // 占位符替换不能重叠：从前往后取，撞上已选片段就跳过
+    val picked = mutableListOf<MathSpan>()
+    for (span in spans.sortedBy { it.range.first }) {
+        val last = picked.lastOrNull()
+        if (last == null || span.range.first > last.range.last) picked.add(span)
+    }
+    return picked
+}
+
 /**
  * 公式占位符：私用区字符包住序号，正常正文里绝不会出现。
  *
@@ -123,13 +179,12 @@ internal data class InlineSegment(val text: String, val math: Boolean)
 internal fun splitInlineMath(source: String): List<InlineSegment> {
     val out = mutableListOf<InlineSegment>()
     var last = 0
-    for (match in INLINE_MATH.findAll(source)) {
-        if (match.range.first > last) {
-            out.add(InlineSegment(source.substring(last, match.range.first), false))
+    for (span in mathSpans(source)) {
+        if (span.range.first > last) {
+            out.add(InlineSegment(source.substring(last, span.range.first), false))
         }
-        val latex = match.groupValues.drop(1).firstOrNull { it.isNotEmpty() } ?: ""
-        out.add(InlineSegment(latex, true))
-        last = match.range.last + 1
+        out.add(InlineSegment(span.latex, true))
+        last = span.range.last + 1
     }
     if (last < source.length) out.add(InlineSegment(source.substring(last), false))
     return out
@@ -143,11 +198,11 @@ internal fun splitInlineMathPlaceholders(source: String): MathSplitText {
     val formulas = mutableListOf<String>()
     val out = StringBuilder(source.length)
     var last = 0
-    for (match in INLINE_MATH.findAll(source)) {
-        out.append(source, last, match.range.first)
-        formulas.add(match.groupValues.drop(1).firstOrNull { it.isNotEmpty() } ?: "")
+    for (span in mathSpans(source)) {
+        out.append(source, last, span.range.first)
+        formulas.add(span.latex)
         out.append(MATH_MARK).append(formulas.lastIndex).append(MATH_MARK)
-        last = match.range.last + 1
+        last = span.range.last + 1
     }
     out.append(source, last, source.length)
     return MathSplitText(out.toString(), formulas)
