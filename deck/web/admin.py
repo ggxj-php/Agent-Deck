@@ -6,6 +6,7 @@
 
 默认管理员在第一次启动时自动创建（见 auth.ensure_default_admin）。
 """
+
 import io
 import json
 import os
@@ -26,6 +27,7 @@ from .. import (
     db_backup,
     geoip,
     llm,
+    observability,
     persona,
     ratelimit,
     settings,
@@ -33,6 +35,9 @@ from .. import (
     store,
     tools,
     usage,
+)
+from .. import (
+    video as video_mod,
 )
 from ..config import CONTEXT_COMPRESS_AT, EMBED_DIM, LLM_TPM_BUDGET
 from ..kb import stats as kb_stats
@@ -44,6 +49,7 @@ blacklist.start_sync()
 router = APIRouter()
 
 STATIC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
+
 
 def _current_user(request):
     """从 cookie 认人（不抛异常，认不出来返回 None）。"""
@@ -80,6 +86,11 @@ def _state():
         "chat_base_source": settings.base_source(vision=False),
         "premium_base_url": settings.premium_base(),
         "premium_key_set": bool(settings.premium_key()),
+        # 视频生成服务（另一台机器上的渲染服务）：地址给出来，令牌只说配没配
+        "video_base_url": settings.video_base(),
+        "video_token_set": bool(settings.video_token()),
+        "video_token_source": settings.video_token_source(),
+        "video_ready": bool(settings.video_base() and settings.video_token()),
         "vision_base_source": settings.base_source(vision=True),
         # 检索翻译那一路的连接：留空就跟聊天那套一样，所以键和地址都说清楚它们是哪来的
         "translate_base_url": settings.translate_base_url(),
@@ -153,12 +164,17 @@ class KeysRequest(BaseModel):
     # 究极兜底检索（DeepSeek 官方付费 Search/Fetch）
     premium_key: str = ""
     premium_base_url: str = ""
+    # 视频生成：另一台服务器上的渲染服务（地址带端口，令牌是 Bearer）
+    video_key: str = ""
+    video_base_url: str = ""
 
 
 def _check_base(name, value):
     value = value.strip()
     if value and not value.startswith(("http://", "https://")):
-        raise HTTPException(status_code=400, detail=f"{name}的接口地址要以 http:// 或 https:// 开头")
+        raise HTTPException(
+            status_code=400, detail=f"{name}的接口地址要以 http:// 或 https:// 开头"
+        )
     return value
 
 
@@ -169,21 +185,44 @@ def save_keys(req: KeysRequest, request: Request):
     vision_base = _check_base("图片", req.vision_base_url)
     translate_base = _check_base("检索翻译", req.translate_base_url)
     premium_base = _check_base("兜底检索", req.premium_base_url)
+    video_base = _check_base("视频生成", req.video_base_url)
     chat_key = req.chat_key.strip()
     vision_key = req.vision_key.strip()
     translate_key = req.translate_key.strip()
     premium_key = (req.premium_key or "").strip()
-    if not any((chat_key, vision_key, translate_key, chat_base, vision_base, translate_base,
-                premium_key, premium_base)):
+    video_key = (req.video_key or "").strip()
+    if not any(
+        (
+            chat_key,
+            vision_key,
+            translate_key,
+            chat_base,
+            vision_base,
+            translate_base,
+            premium_key,
+            premium_base,
+            video_key,
+            video_base,
+        )
+    ):
         raise HTTPException(status_code=400, detail="一个都没填，那就先不动它")
-    settings.update_keys(chat_key, vision_key, chat_base, vision_base,
-                         translate_key_new=translate_key, translate_base=translate_base)
+    settings.update_keys(
+        chat_key,
+        vision_key,
+        chat_base,
+        vision_base,
+        translate_key_new=translate_key,
+        translate_base=translate_base,
+    )
     if premium_key or premium_base:
         settings.set_premium(premium_base, premium_key)
+    if video_key or video_base:
+        settings.set_video(video_base, video_key)
     return _state()
 
 
 # ---------- 仪表盘 ----------
+
 
 @router.get("/api/admin/sysinfo")
 def sysinfo_state(request: Request):
@@ -194,9 +233,11 @@ def sysinfo_state(request: Request):
 
 # ---------- 访问日志 / 流量 ----------
 
+
 @router.get("/api/admin/traffic")
-def traffic_state(request: Request, days: int = 7, overseas: int = 0,
-                  scanners: int = 1, site: str = "www"):
+def traffic_state(
+    request: Request, days: int = 7, overseas: int = 0, scanners: int = 1, site: str = "www"
+):
     """访问日志统计：页面访问 / 独立 IP / 地区分布 / 热门路径 / 状态码。
 
     口径和命令行版脚本一样：排掉本机、扫描器、腾讯网段，
@@ -204,8 +245,7 @@ def traffic_state(request: Request, days: int = 7, overseas: int = 0,
     结果在模块里缓存 60 秒，重复点不会反复扫日志。
     """
     _require(request)
-    return traffic.snapshot(days=days, overseas=bool(overseas),
-                            scanners=bool(scanners), site=site)
+    return traffic.snapshot(days=days, overseas=bool(overseas), scanners=bool(scanners), site=site)
 
 
 # 同一个 IP 半小时内分析过就直接给结果，别让人多点几次就多烧几次 token
@@ -223,7 +263,7 @@ _IP_SYSTEM_PROMPT = (
     "具体在干什么：<把行为按时间顺序还原成 2~4 句，带上路径和次数，"
     "比如「先探 /x 3 次、再连打 /y 16 次」>\n"
     "有没有得手：<综合状态码 + 响应体大小判断。注意 HTTP 200 不等于成功："
-    "很多接口失败也返回 200（例如登录失败会返回 {\"success\":false}，只有几十字节），"
+    '很多接口失败也返回 200（例如登录失败会返回 {"success":false}，只有几十字节），'
     "真正的成功响应体通常大得多。敏感文件被读走会返回 2xx 且体积明显偏大。"
     "数据不足以判断就直说「无法确定」，不要猜>\n"
     "建议：<一句话：放行 / 观察 / 封禁，加简短理由>\n"
@@ -254,13 +294,17 @@ def _ip_prompt(d):
         lines.append("敏感路径命中（路径 次数 状态码）：")
         for h in d["sensitive"]:
             st = "、".join(f"{c}×{n}" for c, n in h["statuses"])
-            sz = "、".join(f"{s.split(':')[0]}→{s.split(':')[1]}B×{n}" for s, n in (h.get("sizes") or []))
+            sz = "、".join(
+                f"{s.split(':')[0]}→{s.split(':')[1]}B×{n}" for s, n in (h.get("sizes") or [])
+            )
             lines.append(f"  {h['path']} ×{h['count']}  → {st}   响应体: {sz}")
     if d.get("login"):
         lines.append("登录接口调用（路径 次数 状态码 响应体大小）：")
         for h in d["login"]:
             st = "、".join(f"{c}×{n}" for c, n in h["statuses"])
-            sz = "、".join(f"{s.split(':')[0]}→{s.split(':')[1]}B×{n}" for s, n in (h.get("sizes") or []))
+            sz = "、".join(
+                f"{s.split(':')[0]}→{s.split(':')[1]}B×{n}" for s, n in (h.get("sizes") or [])
+            )
             lines.append(f"  {h['path']} ×{h['count']}  → {st}   响应体: {sz}")
     lines += [
         "User-Agent：" + " | ".join(ua for ua, _ in d["uas"]),
@@ -298,9 +342,12 @@ def ip_analyze(req: IpAnalyzeRequest, request: Request):
 
     # thinking 关掉：这种短判断不需要绕弯子，省 token 也快
     text = llm.complete(
-        [{"role": "system", "content": _IP_SYSTEM_PROMPT},
-         {"role": "user", "content": _ip_prompt(detail)}],
-        max_tokens=1200, thinking=False,
+        [
+            {"role": "system", "content": _IP_SYSTEM_PROMPT},
+            {"role": "user", "content": _ip_prompt(detail)},
+        ],
+        max_tokens=1200,
+        thinking=False,
     )
     text = (text or "").strip() or "模型没给出分析结果"
     with _ip_cache_lock:
@@ -357,7 +404,7 @@ def _parse_risk_json(text):
     if start < 0 or end <= start:
         return []
     try:
-        data = json.loads(s[start:end + 1])
+        data = json.loads(s[start : end + 1])
     except ValueError:
         return []
     if not isinstance(data, list):
@@ -365,18 +412,20 @@ def _parse_risk_json(text):
     out = []
     for item in data:
         if isinstance(item, dict) and item.get("ip"):
-            out.append({
-                "ip": str(item.get("ip")).strip(),
-                "risk": str(item.get("risk") or "medium").strip().lower(),
-                "role": str(item.get("role") or "").strip()[:20],
-                "reason": str(item.get("reason") or "").strip()[:80],
-            })
+            out.append(
+                {
+                    "ip": str(item.get("ip")).strip(),
+                    "risk": str(item.get("risk") or "medium").strip().lower(),
+                    "role": str(item.get("role") or "").strip()[:20],
+                    "reason": str(item.get("reason") or "").strip()[:80],
+                }
+            )
     return out
 
 
 class RiskScanRequest(BaseModel):
     days: int = 7
-    site: str = "all"      # all / www / api
+    site: str = "all"  # all / www / api
 
 
 @router.post("/api/admin/risk-scan")
@@ -397,13 +446,21 @@ def risk_scan(req: RiskScanRequest, request: Request):
         raise HTTPException(status_code=400, detail=scan.get("error") or "读不到日志")
     cands = scan.get("candidates") or []
     if not cands:
-        return {"ok": True, "cached": False, "total_scanned": scan.get("total_scanned", 0),
-                "items": [], "note": "这段时间没有可疑 IP"}
+        return {
+            "ok": True,
+            "cached": False,
+            "total_scanned": scan.get("total_scanned", 0),
+            "items": [],
+            "note": "这段时间没有可疑 IP",
+        }
 
     text = llm.complete(
-        [{"role": "system", "content": _RISK_SYSTEM_PROMPT},
-         {"role": "user", "content": _risk_prompt(cands)}],
-        max_tokens=1600, thinking=False,
+        [
+            {"role": "system", "content": _RISK_SYSTEM_PROMPT},
+            {"role": "user", "content": _risk_prompt(cands)},
+        ],
+        max_tokens=1600,
+        thinking=False,
     )
     judged = {j["ip"]: j for j in _parse_risk_json(text)}
 
@@ -411,12 +468,14 @@ def risk_scan(req: RiskScanRequest, request: Request):
     items = []
     for c in cands:
         j = judged.get(c["ip"]) or {}
-        items.append({
-            **c,
-            "risk": j.get("risk") or "medium",
-            "role": j.get("role") or "",
-            "reason": j.get("reason") or "模型未给出，按规则判定",
-        })
+        items.append(
+            {
+                **c,
+                "risk": j.get("risk") or "medium",
+                "role": j.get("role") or "",
+                "reason": j.get("reason") or "模型未给出，按规则判定",
+            }
+        )
     order = {"high": 0, "medium": 1, "low": 2}
     items.sort(key=lambda x: (order.get(x["risk"], 1), -x["score"]))
 
@@ -434,17 +493,20 @@ def risk_scan(req: RiskScanRequest, request: Request):
 
 # ---------- IP 黑名单 ----------
 
+
 class BlacklistRequest(BaseModel):
     ip: str
-    action: str = "add"        # add / remove
+    action: str = "add"  # add / remove
     reason: str = ""
 
 
 def _actor_ip(request):
     """操作者自己的 IP（nginx 会把真实 IP 放在 X-Real-IP）。"""
-    return (request.headers.get("x-real-ip")
-            or (request.headers.get("x-forwarded-for") or "").split(",")[0].strip()
-            or (request.client.host if request.client else ""))
+    return (
+        request.headers.get("x-real-ip")
+        or (request.headers.get("x-forwarded-for") or "").split(",")[0].strip()
+        or (request.client.host if request.client else "")
+    )
 
 
 @router.get("/api/admin/blacklist")
@@ -472,6 +534,7 @@ def blacklist_change(req: BlacklistRequest, request: Request):
 
 
 # ---------- 检查更新 ----------
+
 
 @router.get("/api/admin/update")
 def update_check(request: Request, remote: str = ""):
@@ -527,11 +590,14 @@ def save_embed(req: EmbedRequest, request: Request):
     model = req.embed_model.strip()
     key = req.embed_key.strip()
     if req.embed_max_tokens is not None:
-        if req.embed_max_tokens != 0 and not EMBED_TOKENS_MIN <= req.embed_max_tokens <= EMBED_TOKENS_MAX:
+        if (
+            req.embed_max_tokens != 0
+            and not EMBED_TOKENS_MIN <= req.embed_max_tokens <= EMBED_TOKENS_MAX
+        ):
             raise HTTPException(
                 status_code=400,
                 detail=f"单条输入上限得在 {EMBED_TOKENS_MIN} ~ {EMBED_TOKENS_MAX} 之间，"
-                       f"或者填 0（自动探测）",
+                f"或者填 0（自动探测）",
             )
         settings.set_embed_max_tokens(req.embed_max_tokens)
     if req.embed_enabled is not None:
@@ -610,6 +676,7 @@ def save_prompt(req: PromptRequest, request: Request):
         raise HTTPException(status_code=400, detail=err)
     return _prompt_payload()
 
+
 # ---------------- 用户管理 ----------------
 
 _NAME_ERR = "用户名 3~20 位，只能中文 / 字母 / 数字 / _ -"
@@ -620,7 +687,7 @@ def _user_row(row):
     item["is_admin"] = bool(item.get("is_admin"))
     item["disabled"] = bool(item.get("disabled"))
     item["ban_until"] = float(item.get("ban_until") or 0)
-    item["banned"] = auth.is_banned(item)          # 临时封禁到期后这里就是 False
+    item["banned"] = auth.is_banned(item)  # 临时封禁到期后这里就是 False
     item["sessions"] = store.count_for_user(item["id"])
     item["last_ip"] = item.get("last_ip") or ""
     item["ip_location"] = geoip.lookup(item["last_ip"])
@@ -632,6 +699,18 @@ def api_usage(request: Request):
     """模型用量（照 DSH token-meter 的思路：每轮记真实/估算 tokens，看看是不是撞限流）。"""
     _require(request)
     return usage.stats(window_minutes=10)
+
+
+@router.get("/api/admin/observability")
+def observability_state(request: Request):
+    """调用观测：最近 100 轮的耗时 / token / 工具 / 技能汇总（只读）。
+
+    数据全在进程内存里（见 deck/observability.py）：重启清零、不落盘，
+    只记数值和受限标识，不含对话内容、工具参数与结果、错误原文和密钥。
+    后台面板打开时才拉一次，不做轮询。
+    """
+    _require(request)
+    return observability.snapshot()
 
 
 @router.get("/api/admin/skills")
@@ -649,9 +728,10 @@ class SkillToggle(BaseModel):
 @router.post("/api/admin/skills/toggle")
 def toggle_skill(req: SkillToggle, request: Request):
     """启用/停用某个技能（只影响模型能不能用，不删文件）。"""
-    _require(request)
+    user = _require(request)
+    actor = f"user:{user.get('id')} ip:{request.client.host if request.client else ''}"
     try:
-        enabled = skills.set_enabled(req.name, req.enabled)
+        enabled = skills.set_enabled(req.name, req.enabled, actor=actor)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     return {"ok": True, "name": req.name, "enabled": enabled}
@@ -665,14 +745,16 @@ class SkillInstall(BaseModel):
 @router.post("/api/admin/skills/install")
 def install_skill(req: SkillInstall, request: Request):
     """从 GitHub/Gitee 安装技能（可只取仓库里的某个子目录）。"""
-    _require(request)
+    user = _require(request)
+    actor = f"user:{user.get('id')} ip:{request.client.host if request.client else ''}"
     try:
-        names = skills.install_from_git(req.url, req.subdir)
+        names = skills.install_from_git(req.url, req.subdir, actor=actor)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    except Exception as exc:                 # noqa: BLE001
-        raise HTTPException(status_code=500,
-                            detail=f"安装失败：{type(exc).__name__}: {exc}") from exc
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(
+            status_code=500, detail=f"安装失败：{type(exc).__name__}: {exc}"
+        ) from exc
     return {"ok": True, "installed": names}
 
 
@@ -683,12 +765,20 @@ class SkillUninstall(BaseModel):
 @router.post("/api/admin/skills/uninstall")
 def uninstall_skill(req: SkillUninstall, request: Request):
     """删除装在 workspace/skills 里的技能。"""
-    _require(request)
+    user = _require(request)
+    actor = f"user:{user.get('id')} ip:{request.client.host if request.client else ''}"
     try:
-        name = skills.uninstall(req.name)
+        name = skills.uninstall(req.name, actor=actor)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     return {"ok": True, "name": name}
+
+
+@router.get("/api/admin/skills/audit")
+def skill_audit(request: Request):
+    """技能审计：最近安装/卸载/启停记录 + 最近的自动备份。"""
+    _require(request)
+    return {"audit": skills.read_audit(80), "snapshots": skills.list_snapshots(20)}
 
 
 @router.get("/api/admin/users")
@@ -704,10 +794,17 @@ def list_users(request: Request, page: int = 1, size: int = 10):
             "       (SELECT ip FROM auth_tokens t WHERE t.user_id = users.id "
             "        ORDER BY t.created_at DESC LIMIT 1) AS last_ip "
             "FROM users ORDER BY COALESCE(last_active, 0) DESC, id "
-            "LIMIT ? OFFSET ?", (size, offset)
+            "LIMIT ? OFFSET ?",
+            (size, offset),
         ).fetchall()
-    return {"users": [_user_row(row) for row in rows], "me": me["id"],
-            "total": int(total), "page": page, "size": size, "pages": pages}
+    return {
+        "users": [_user_row(row) for row in rows],
+        "me": me["id"],
+        "total": int(total),
+        "page": page,
+        "size": size,
+        "pages": pages,
+    }
 
 
 # 「AI 分析」缓存：10 分钟内重复点直接给上次结果，省钱也省等待
@@ -720,11 +817,14 @@ def analyze_users(request: Request, refresh: bool = False):
     """用户活跃度与行为分析（AI 写报告，只读统计）。"""
     _require(request)
     now = time.time()
-    if (not refresh and _ANALYSIS_CACHE["text"]
-            and now - _ANALYSIS_CACHE["at"] < _ANALYSIS_TTL):
-        return {"ok": True, "text": _ANALYSIS_CACHE["text"],
-                "generated_at": _ANALYSIS_CACHE["at"], "cached": True,
-                "totals": (_ANALYSIS_CACHE["stats"] or {}).get("totals", {})}
+    if not refresh and _ANALYSIS_CACHE["text"] and now - _ANALYSIS_CACHE["at"] < _ANALYSIS_TTL:
+        return {
+            "ok": True,
+            "text": _ANALYSIS_CACHE["text"],
+            "generated_at": _ANALYSIS_CACHE["at"],
+            "cached": True,
+            "totals": (_ANALYSIS_CACHE["stats"] or {}).get("totals", {}),
+        }
 
     stats = analytics.collect_user_activity()
     messages = analytics.build_analysis_prompt(stats)
@@ -740,15 +840,20 @@ def analyze_users(request: Request, refresh: bool = False):
             max_tokens=8000,
             thinking=False,
         )
-    except Exception as exc:                     # noqa: BLE001
+    except Exception as exc:  # noqa: BLE001
         detail = getattr(exc, "message", None) or str(exc)
         raise HTTPException(status_code=502, detail=f"分析失败：{detail}") from exc
     text = (reply or "").strip()
     if not text:
         raise HTTPException(status_code=502, detail="分析失败：模型没返回内容")
     _ANALYSIS_CACHE.update({"at": now, "text": text, "stats": stats})
-    return {"ok": True, "text": text, "generated_at": now, "cached": False,
-            "totals": stats["totals"]}
+    return {
+        "ok": True,
+        "text": text,
+        "generated_at": now,
+        "cached": False,
+        "totals": stats["totals"],
+    }
 
 
 class UserCreate(BaseModel):
@@ -762,8 +867,9 @@ class UserCreate(BaseModel):
 def create_user(req: UserCreate, request: Request):
     """管理员直接开号（不用邀请码）。"""
     _require(request)
-    user, err = auth.create_user(req.name, req.password, invited_by="admin",
-                                 is_admin=req.is_admin, note=req.note)
+    user, err = auth.create_user(
+        req.name, req.password, invited_by="admin", is_admin=req.is_admin, note=req.note
+    )
     if err:
         raise HTTPException(status_code=400, detail=err)
     return {"ok": True, "user": auth.public_user(user)}
@@ -799,24 +905,27 @@ def update_user(user_id: int, req: UserUpdate, request: Request):
     if target.get("is_admin") and req.is_admin is False:
         with db.cursor() as conn:
             others = conn.execute(
-                "SELECT COUNT(*) AS n FROM users WHERE is_admin = 1 AND id != ?",
-                (target["id"],)).fetchone()["n"]
+                "SELECT COUNT(*) AS n FROM users WHERE is_admin = 1 AND id != ?", (target["id"],)
+            ).fetchone()["n"]
         if not others:
             raise HTTPException(status_code=400, detail="这是最后一个管理员，不能降权")
 
     with db.cursor() as conn:
         if req.is_admin is not None:
-            conn.execute("UPDATE users SET is_admin = ? WHERE id = ?",
-                         (1 if req.is_admin else 0, target["id"]))
+            conn.execute(
+                "UPDATE users SET is_admin = ? WHERE id = ?",
+                (1 if req.is_admin else 0, target["id"]),
+            )
         if req.disabled is not None:
-            conn.execute("UPDATE users SET disabled = ? WHERE id = ?",
-                         (1 if req.disabled else 0, target["id"]))
+            conn.execute(
+                "UPDATE users SET disabled = ? WHERE id = ?",
+                (1 if req.disabled else 0, target["id"]),
+            )
         if req.note is not None:
-            conn.execute("UPDATE users SET note = ? WHERE id = ?",
-                         (req.note[:200], target["id"]))
+            conn.execute("UPDATE users SET note = ? WHERE id = ?", (req.note[:200], target["id"]))
     # 封禁：优先按 ban_minutes 走（0 = 永久），其次按 disabled（True 永久 / False 解封）
     if req.ban_minutes is not None:
-        auth.set_ban(target["id"], req.ban_minutes)      # 内部会踢掉他的登录态
+        auth.set_ban(target["id"], req.ban_minutes)  # 内部会踢掉他的登录态
     elif req.disabled is False:
         auth.clear_ban(target["id"])
     elif req.disabled is True:
@@ -827,7 +936,7 @@ def update_user(user_id: int, req: UserUpdate, request: Request):
         if err:
             raise HTTPException(status_code=400, detail=err)
         if target["id"] != me["id"]:
-            auth.revoke_all(target["id"])       # 改了别人密码就把他的登录态全踢掉
+            auth.revoke_all(target["id"])  # 改了别人密码就把他的登录态全踢掉
     return {"ok": True}
 
 
@@ -842,8 +951,8 @@ def delete_user(user_id: int, request: Request):
     if target.get("is_admin"):
         with db.cursor() as conn:
             others = conn.execute(
-                "SELECT COUNT(*) AS n FROM users WHERE is_admin = 1 AND id != ?",
-                (user_id,)).fetchone()["n"]
+                "SELECT COUNT(*) AS n FROM users WHERE is_admin = 1 AND id != ?", (user_id,)
+            ).fetchone()["n"]
         if not others:
             raise HTTPException(status_code=400, detail="这是最后一个管理员，不能删")
     with db.cursor() as conn:
@@ -852,6 +961,7 @@ def delete_user(user_id: int, request: Request):
 
 
 # ---------------- 人设管理 ----------------
+
 
 class PersonaRequest(BaseModel):
     id: str = ""
@@ -889,8 +999,9 @@ def persona_detail(pid: str, request: Request):
 def persona_create(req: PersonaRequest, request: Request):
     _require(request)
     if not persona.safe_id(req.id):
-        raise HTTPException(status_code=400,
-                            detail="id 只能是 2~24 位小写字母 / 数字 / _ -，且以字母开头")
+        raise HTTPException(
+            status_code=400, detail="id 只能是 2~24 位小写字母 / 数字 / _ -，且以字母开头"
+        )
     if persona.exists(req.id):
         raise HTTPException(status_code=409, detail="这个人设 id 已经有了")
     data = req.model_dump()
@@ -935,6 +1046,7 @@ def persona_delete(pid: str, request: Request):
 
 # ---------------- 服务器能力 ----------------
 
+
 @router.get("/api/admin/capabilities")
 def capabilities_state(request: Request):
     """这台机器能提供哪些运维功能（流量 / 黑名单 / 一键更新 / 境外拦截）。
@@ -946,6 +1058,7 @@ def capabilities_state(request: Request):
 
 
 # ---------------- 工具开关 ----------------
+
 
 class ToolGroupsRequest(BaseModel):
     groups: list[str] = []
@@ -967,6 +1080,7 @@ def tools_save(req: ToolGroupsRequest, request: Request):
 
 # ---------------- 配置总览 ----------------
 
+
 @router.get("/api/admin/config")
 def config_overview(request: Request):
     """把散在 .env / admin.json / config.py 里的配置汇总成一张表（只读）。
@@ -976,11 +1090,12 @@ def config_overview(request: Request):
     _require(request)
     try:
         return config_report.report()
-    except Exception as exc:          # noqa: BLE001
+    except Exception as exc:  # noqa: BLE001
         raise HTTPException(status_code=500, detail=f"配置总览生成失败：{exc}")
 
 
 # ---------------- 共享约束提示词 ----------------
+
 
 class CorePromptRequest(BaseModel):
     text: str = ""
@@ -1103,7 +1218,7 @@ async def persona_import(request: Request, pid: str = ""):
     for item in zf.infolist():
         name = item.filename.replace("\\", "/")
         if prefix and name.startswith(prefix):
-            name = name[len(prefix):]
+            name = name[len(prefix) :]
         if not name or name.endswith("/") or ".." in name or name.startswith("/"):
             continue
         parts = name.split("/")
@@ -1135,7 +1250,7 @@ def persona_sticker_exts():
         from .stickers import EXTS
 
         return tuple(EXTS)
-    except Exception:                    # noqa: BLE001
+    except Exception:  # noqa: BLE001
         return (".png", ".jpg", ".jpeg", ".gif", ".webp")
 
 
@@ -1177,22 +1292,44 @@ async def persona_asset(pid: str, request: Request, kind: str = "avatar"):
             size = img.size
     except HTTPException:
         raise
-    except Exception:                    # noqa: BLE001
+    except Exception:  # noqa: BLE001
         raise HTTPException(status_code=400, detail="这不是一张能识别的图片")
 
     persona.save(pid, {kind: f"{kind}.png"})
     persona._cache["key"] = None
-    return {"ok": True, "kind": kind, "size": list(size),
-            "url": f"/api/persona/{kind}?pid={pid}"}
+    return {"ok": True, "kind": kind, "size": list(size), "url": f"/api/persona/{kind}?pid={pid}"}
+
+
+# ---------------- 后台：视频任务（全站） ----------------
+
+
+@router.get("/api/admin/videos")
+def admin_videos(request: Request, refresh: int = 0, limit: int = 200):
+    """后台「视频任务」：所有用户的任务，可按需向渲染服务刷一次最新进度。"""
+    _require(request)
+    if refresh:
+        video_mod.refresh_all(force=True)
+    items = []
+    for row in video_mod.list_all(limit):
+        item = video_mod.public(row)
+        item["user_id"] = int(row.get("user_id") or 0)
+        item["user_name"] = row.get("user_name") or ""
+        items.append(item)
+    return {
+        "ok": True,
+        "configured": video_mod.configured(),
+        "items": items,
+        "summary": video_mod.summary_all(),
+    }
 
 
 # ---------------- 数据库备份 ----------------
 
+
 @router.get("/api/admin/db-backups")
 def admin_db_backup_list(request: Request):
     _require(request)
-    return {"dir": db_backup.BACKUP_DIR, "keep": db_backup.KEEP,
-            "items": db_backup.list_backups()}
+    return {"dir": db_backup.BACKUP_DIR, "keep": db_backup.KEEP, "items": db_backup.list_backups()}
 
 
 @router.post("/api/admin/db-backups")
@@ -1200,10 +1337,9 @@ def admin_db_backup_create(request: Request):
     _require(request)
     try:
         path = db_backup.backup_now("manual")
-    except Exception as exc:                 # noqa: BLE001
+    except Exception as exc:  # noqa: BLE001
         raise HTTPException(status_code=500, detail=f"备份失败：{type(exc).__name__}: {exc}")
-    return {"ok": True, "file": os.path.basename(path),
-            "items": db_backup.list_backups()}
+    return {"ok": True, "file": os.path.basename(path), "items": db_backup.list_backups()}
 
 
 @router.get("/api/admin/db-backups/{name}")

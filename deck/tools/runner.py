@@ -13,13 +13,14 @@ from .. import sandbox
 from ..config import CXX
 from ..sandbox import safe_path
 from . import _codescan
+from . import jobs as jobs_mod
 
 SPECS = [
     {
         "type": "function",
         "function": {
             "name": "run_code",
-            "description": "编译并运行 workspace 里已有的代码文件，返回程序输出（含报错）。支持 .py / .js / .java / .cpp / .c；.java 和 C/C++ 会先编译再运行。只能读写 workspace（相对路径、不许用 ..），联网 / 起进程 / 碰系统路径都会被拦。C/C++ 是 TDM-GCC 4.9.2，只到 C++11：别用 C++14/17 的语法和标准库。",
+            "description": "编译并运行 workspace 里**已经存在**的代码文件，返回程序输出（含报错）。如果文件是本轮刚生成的，必须先单独 write_file，等它返回成功后再调用 run_code，不要和 write_file 放在同一轮并发调用。支持 .py / .js / .java / .cpp / .c；.java 和 C/C++ 会先编译再运行。只能读写 workspace（相对路径、不许用 ..），联网 / 起进程 / 碰系统路径都会被拦。C/C++ 是 TDM-GCC 4.9.2，只到 C++11：别用 C++14/17 的语法和标准库。",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -40,6 +41,10 @@ SPECS = [
                         "type": "integer",
                         "description": "超时秒数，默认 20，最大 60",
                     },
+                    "background": {
+                        "type": "boolean",
+                        "description": "后台运行：立即返回 job_id，之后用 job_output 取结果；长任务用。",
+                    },
                 },
                 "required": ["path"],
             },
@@ -47,15 +52,36 @@ SPECS = [
     },
 ]
 
-_RUNNERS = {".js": ["node"]}
+_RUNNERS = {".js": ["node"], ".mjs": ["node"], ".cjs": ["node"]}
 
 # Python 不是直接跑，而是先过一层审计钩子，越界操作当场被拦
 _PY_GUARD = os.path.join(os.path.dirname(os.path.abspath(__file__)), "_pyguard.py")
 
-# JS 没有钩子可用，改用 Node 自带的权限模型：只放开 workspace 的读写，
-# 不给 --allow-child-process / --allow-worker / --allow-addons，这些就都用不了
-def _node_perm(root):
-    return ["--permission", "--allow-fs-read=" + root, "--allow-fs-write=" + root]
+# JS 没有钩子可用，改用 Node 自带的权限模型：普通脚本只放开 workspace 读写；
+# 技能脚本按管理员信任代码处理，额外允许起子进程（archify / PPT 等渲染器需要）。
+_NODE_PERM_OK = None
+
+
+def _node_perm_supported():
+    """Node 20+ 才有 --permission；老版本传了会直接 bad option。"""
+    global _NODE_PERM_OK
+    if _NODE_PERM_OK is None:
+        try:
+            ver = subprocess.run(["node", "--version"], capture_output=True,
+                                 text=True, timeout=5).stdout.strip().lstrip("v")
+            _NODE_PERM_OK = int(ver.split(".")[0]) >= 20
+        except Exception:  # noqa: BLE001
+            _NODE_PERM_OK = False
+    return _NODE_PERM_OK
+
+
+def _node_perm(root, skill=False):
+    if not _node_perm_supported():
+        return []
+    args = ["--permission", "--allow-fs-read=" + root, "--allow-fs-write=" + root]
+    if skill:
+        args.append("--allow-child-process")
+    return args
 
 # 子进程环境变量里这些字样的一律抹掉，免得模型能读到 API Key 之类的机密
 _SECRET_ENV = ("KEY", "TOKEN", "SECRET", "PASSWORD", "PASSWD", "CREDENTIAL", "AUTH")
@@ -134,6 +160,7 @@ def _exec(cmd: list, timeout: int, stdin: str = "", skill_script: bool = False):
         env=env,
         creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0,
     )
+    jobs_mod.register_process(proc, _kill_tree)
     box = {"data": b"", "overflow": False}
 
     def feed():
@@ -236,7 +263,19 @@ def _unsafe_arg(args: list) -> str:
     return None
 
 
-def run_code(path: str, args=None, stdin: str = "", timeout: int = RUN_TIMEOUT) -> str:
+def run_code(path: str, args=None, stdin: str = "", timeout: int = RUN_TIMEOUT,
+             background: bool = False) -> str:
+    """编译运行 workspace 内的代码文件；background=True 时交给 job 后台跑。"""
+    if background:
+        return jobs_mod.start_job(
+            f"run_code {path}",
+            lambda: _run_code_sync(path, args, stdin, timeout),
+            kind="run_code",
+        )
+    return _run_code_sync(path, args, stdin, timeout)
+
+
+def _run_code_sync(path: str, args=None, stdin: str = "", timeout: int = RUN_TIMEOUT) -> str:
     """编译运行 workspace 内的代码文件并返回输出，支持 .py / .js / .java / .cpp / .c"""
     full = safe_path(path)
     if not os.path.isfile(full):
@@ -257,11 +296,12 @@ def run_code(path: str, args=None, stdin: str = "", timeout: int = RUN_TIMEOUT) 
 
     # 非 Python 的几种语言跑起来就是原生进程，拦不住运行时行为，
     # 只能先静态审一遍源码，有危险调用直接不给跑
-    blocked = _codescan.check(full, ext)
-    if blocked:
-        return blocked
-
     skill = _is_skill_script(full)
+    # 技能脚本是管理员安装并明确启用的信任代码；普通 workspace 脚本仍走静态扫描。
+    if not skill:
+        blocked = _codescan.check(full, ext)
+        if blocked:
+            return blocked
     root = sandbox.WORKSPACE if skill else sandbox.user_workspace()
     if ext == ".py":
         code, out = _exec(
@@ -271,7 +311,7 @@ def run_code(path: str, args=None, stdin: str = "", timeout: int = RUN_TIMEOUT) 
         return out if code is None else f"退出码 {code}\n{_shorten(out)}"
 
     if ext in _RUNNERS:
-        perm = _node_perm(root) if ext in (".js", ".mjs") else []
+        perm = _node_perm(root, skill=skill) if ext in (".js", ".mjs", ".cjs") else []
         code, out = _exec(_RUNNERS[ext] + perm + [full] + args, timeout, stdin,
                           skill_script=skill)
         return out if code is None else f"退出码 {code}\n{_shorten(out)}"

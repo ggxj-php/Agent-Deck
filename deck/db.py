@@ -72,6 +72,32 @@ CREATE TABLE IF NOT EXISTS artifacts (
     created_at REAL    NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_artifacts_session ON artifacts(session_id);
+
+CREATE TABLE IF NOT EXISTS video_jobs (
+    -- 视频生成任务。渲染服务只有一个全局队列，这里按 user_id 记归属：
+    -- 列表 / 查询 / 下载 / 取消全部先过滤 user_id，别人的任务 id 拿到手也打不开。
+    id               TEXT    PRIMARY KEY,          -- 渲染服务给的任务 id
+    user_id          INTEGER NOT NULL DEFAULT 0,
+    topic            TEXT    NOT NULL DEFAULT '',
+    title            TEXT    NOT NULL DEFAULT '',  -- 成片标题（渲染服务写脚本时定）
+    state            TEXT    NOT NULL DEFAULT 'queued',
+    stage            TEXT    NOT NULL DEFAULT '',
+    progress         REAL    NOT NULL DEFAULT 0,
+    position         INTEGER,                      -- 排队位置，1 = 下一个
+    error            TEXT    NOT NULL DEFAULT '',
+    duration         INTEGER NOT NULL DEFAULT 0,   -- 用户要的目标时长（秒）
+    tts              INTEGER NOT NULL DEFAULT 1,
+    voice            TEXT    NOT NULL DEFAULT '',  -- 配音音色 id（edge-tts，空 = 服务端默认）
+    duration_seconds REAL    NOT NULL DEFAULT 0,   -- 实际成片时长
+    eta_seconds      REAL,                         -- 渲染服务给的动态预估（秒），NULL = 还没拿到
+    eta_note         TEXT    NOT NULL DEFAULT '',  -- 渲染服务给的说明（提交/刷新时的快照）
+    frames_done      INTEGER,                      -- 已渲染帧数（渲染过程中才有）
+    frames_total     INTEGER,                      -- 本片总帧数（渲染开始后才有）
+    created_at       REAL    NOT NULL DEFAULT 0,
+    updated_at       REAL    NOT NULL DEFAULT 0,
+    seen_at          REAL    NOT NULL DEFAULT 0    -- 本地最后一次问远端的时间（轮询限流用）
+);
+CREATE INDEX IF NOT EXISTS idx_video_user ON video_jobs(user_id, created_at DESC);
 """
 
 _lock = threading.Lock()
@@ -105,6 +131,19 @@ def _migrate(conn):
             conn.execute(f"ALTER TABLE users ADD COLUMN {name} {ddl}")
     # 老用户以前没记 last_login（默认 0）：按「注册即上次登录」补成注册时间
     conn.execute("UPDATE users SET last_login = created_at WHERE last_login = 0")
+
+    # 视频任务后加的列（音色、动态预估）
+    job_cols = {row[1] for row in conn.execute("PRAGMA table_info(video_jobs)")}
+    if job_cols and "voice" not in job_cols:
+        conn.execute("ALTER TABLE video_jobs ADD COLUMN voice TEXT NOT NULL DEFAULT ''")
+    if job_cols and "eta_seconds" not in job_cols:
+        conn.execute("ALTER TABLE video_jobs ADD COLUMN eta_seconds REAL")
+    if job_cols and "eta_note" not in job_cols:
+        conn.execute("ALTER TABLE video_jobs ADD COLUMN eta_note TEXT NOT NULL DEFAULT ''")
+    if job_cols and "frames_done" not in job_cols:
+        conn.execute("ALTER TABLE video_jobs ADD COLUMN frames_done INTEGER")
+    if job_cols and "frames_total" not in job_cols:
+        conn.execute("ALTER TABLE video_jobs ADD COLUMN frames_total INTEGER")
 
 
 def init():

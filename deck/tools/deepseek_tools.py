@@ -85,7 +85,7 @@ SPECS = [
             "required": ["query"]}}},
     {"type": "function", "function": {
         "name": "ultra_fetch",
-        "description": "究极兜底抓取（付费）：把网页抓成 Markdown 正文。打开链接的正常链路是 open_url → browser_open，**这两个都不行才用本工具**。但如果这一轮已经用过 ultra_search，读它的结果链接要**优先用本工具**，不要再用前两个重试。",
+        "description": "究极兜底抓取（付费）：把网页抓成 Markdown 正文。打开链接的正常链路是 open_url → browser_open → remote_fetch → remote_browser，**这四个都不行才用本工具**。但如果这一轮已经用过 ultra_search，读它的结果链接要**优先用本工具**，不要再用前四个重试。",
         "parameters": {"type": "object", "properties": {
             "url": {"type": "string", "description": "http/https 网址"}}, "required": ["url"]}}},
 ]

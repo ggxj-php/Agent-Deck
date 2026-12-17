@@ -191,7 +191,7 @@ def browser_video() -> str:
                 os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "workspace"))
         except Exception:                    # noqa: BLE001
             payload["saved_path"] = data["saved"]
-        payload["note"] = "视频已存到服务器，12 小时后自动清理；把 download_url 原样发给用户即可"
+        payload["note"] = "视频已存到服务器，72 小时后自动清理；把 download_url 原样发给用户即可"
     return _dumps(payload)
 
 

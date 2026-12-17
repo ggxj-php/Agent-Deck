@@ -37,6 +37,9 @@
           <button type="button" class="nav-item" data-view="traffic" title="访问流量">
             <span class="nav-text">访问流量</span>
           </button>
+          <button type="button" class="nav-item" data-view="observability" title="调用观测">
+            <span class="nav-text">调用观测</span>
+          </button>
         </div>
       </section>
 
@@ -117,6 +120,10 @@
         <div class="nav-items">
           <button type="button" class="nav-item" data-view="users" title="用户管理">
             <span class="nav-text">用户管理</span>
+          </button>
+          <button type="button" class="nav-item" data-view="videos" title="视频任务">
+            <span class="nav-text">视频任务</span>
+            <span class="nav-badge" id="nav-video-active" hidden>0</span>
           </button>
           <button type="button" class="nav-item" data-view="issues" title="用户反馈">
             <span class="nav-text">用户反馈</span>
@@ -203,6 +210,40 @@
             <span class="hint" id="user-analysis-time"></span>
           </div>
           <div class="analysis-md" id="user-analysis-box" hidden></div>
+        </div>
+      </section>
+
+      <!-- ---------- 视频任务（全站） ---------- -->
+      <section class="view" data-view="videos" hidden>
+        <div class="card">
+          <h2>视频任务（全部用户）</h2>
+          <p class="hint">
+            这里汇总所有用户提交的科普短视频任务，数据来自本地任务表。
+            <b>刷新状态</b>会顺便向渲染服务问一遍还在跑的任务；渲染服务是单队列串行，
+            同一时间只有一条在渲染。
+          </p>
+          <div class="user-create-row">
+            <select id="video-filter">
+              <option value="">全部（新的在前）</option>
+              <option value="active">只看进行中（排队 / 渲染）</option>
+              <option value="done">只看已完成</option>
+              <option value="failed">只看失败 / 取消</option>
+            </select>
+            <button type="button" id="video-refresh">刷新状态</button>
+            <span class="hint" id="video-msg" hidden></span>
+          </div>
+          <div class="video-stats" id="video-stats"></div>
+          <div class="table-wrap">
+            <table class="user-table">
+              <thead>
+                <tr>
+                  <th>状态</th><th>标题</th><th>用户</th><th>进度</th>
+                  <th>目标 / 成片时长</th><th>提交时间</th><th>操作</th>
+                </tr>
+              </thead>
+              <tbody id="video-rows"></tbody>
+            </table>
+          </div>
         </div>
       </section>
 
@@ -294,6 +335,52 @@
           </div>
           <div class="bar"><span id="mem-bar"></span></div>
           <p class="hint" id="sysinfo-hint">每 5 秒自己刷一次。</p>
+        </div>
+      </section>
+
+      <!-- ---------- 调用观测 ---------- -->
+      <section class="view" data-view="observability" hidden>
+        <div class="card">
+          <h2>调用观测 <span class="hint">（最近 100 轮 · 进程内存）</span></h2>
+          <p class="hint">
+            每轮对话结束由 <code>core.py</code> 记一笔，<b>只统计主模型调用</b>（工具执行本身不计）；
+            token 来自接口 usage，是<i>观测值不是真实账单</i>，对账以服务商账单为准。<br>
+            口径：只留<b>最近 100 轮</b>、只放内存（重启清零，不落盘、不写日志）；
+            只记数值和受限标识（耗时、token、主模型请求次数、系统提示字符数、工具名、技能名、状态），
+            <b>不采集</b>对话内容、用户 / 会话标识、工具参数与结果、报错原文和任何密钥。
+            拿不到的 token / 首字耗时记「未知」并单独计数，<b>不按 0 算</b>。
+          </p>
+          <div class="user-create-row">
+            <button type="button" id="obs-refresh">刷新</button>
+            <span class="hint" id="obs-msg">点开这个面板时才加载一次，不会自动轮询。</span>
+          </div>
+          <div class="stats" id="obs-stats"></div>
+          <p class="hint" id="obs-scope"></p>
+        </div>
+
+        <div class="card">
+          <h3 class="sub">工具调用次数</h3>
+          <div class="bars" id="obs-tools"></div>
+          <p class="hint" id="obs-tools-hint"></p>
+          <h3 class="sub">技能使用</h3>
+          <div class="bars" id="obs-skills"></div>
+          <p class="hint" id="obs-skills-hint"></p>
+        </div>
+
+        <div class="card">
+          <h2>最近轮次 <span class="hint">（最新在前，最多 20 条）</span></h2>
+          <div class="table-wrap">
+            <table class="user-table">
+              <thead>
+                <tr>
+                  <th>时间</th><th>耗时</th><th>首字</th>
+                  <th>tokens（提示 / 生成 / 缓存）</th>
+                  <th>主模型请求</th><th>系统提示字符</th><th>技能</th><th>状态</th>
+                </tr>
+              </thead>
+              <tbody id="obs-rows"></tbody>
+            </table>
+          </div>
         </div>
       </section>
 
@@ -628,7 +715,7 @@
           </label>
           <p class="hint" id="translate-state"></p>
 
-                    <h3 class="sub">兜底检索（DeepSeek 官方付费）</h3>
+          <h3 class="sub">兜底检索（DeepSeek 官方付费）</h3>
           <label>接口地址
             <input id="premium-base" autocomplete="off">
           </label>
@@ -638,12 +725,24 @@
           </label>
           <p class="hint" id="premium-state"></p>
 
+          <h3 class="sub">视频生成（另一台机器上的渲染服务）</h3>
+          <label>接口地址
+            <input id="video-base" placeholder="http://渲染服务地址:8787" autocomplete="off">
+          </label>
+          <label>令牌
+            <input type="password" id="video-key" placeholder="留空不改动；填了就覆盖"
+                   autocomplete="new-password">
+          </label>
+          <p class="hint" id="video-state"></p>
+
 <button type="button" id="save-keys">保存接口设置</button>
           <p class="hint">
             聊天和图片两套互相独立：聊天用 GLM、图片用 DeepSeek 也行，各填各的 key 和地址。
             输入框留空表示「这项不改」，当前生效的值写在上面那行提示里。<br>
             <b>检索翻译</b>是查知识库时把中文问题翻成英文关键词用的那一路，默认借聊天那套；
             想让它走另一家或者本机的小模型（省钱、也不怕限流），就把地址和 key 单独填上。<br>
+            <b>视频生成</b>填那台渲染服务的地址和令牌（令牌不回显），填好对话里就能「做个视频」了；
+            用户任务在网页「我的视频」和 App 抽屉里看和下载。<br>
             存下来立刻生效不用重启；key 不回显，也不显示头尾。
           </p>
         </div>
@@ -723,7 +822,7 @@
             <b>压缩包里的文件名规则：心情 + 序号 + 后缀</b>，例如
             <code>happy1.gif</code>、<code>love_02.png</code>、<code>think-3.webp</code>。
             去掉后缀后开头那串字母就是心情，后面的数字随便写（只影响显示顺序）。<br>
-            心情只能是这八个：<code>happy</code> <code>think</code> <code>confused</code>
+            心情只能是这九个：<code>happy</code> <code>think</code> <code>confused</code>
             <code>proud</code> <code>cry</code> <code>angry</code> <code>sleepy</code>
             <code>love</code>。<br>
             支持 png / jpg / gif / webp，<b>gif 会动</b>；单张不超过 8MB，一次最多 500 张。

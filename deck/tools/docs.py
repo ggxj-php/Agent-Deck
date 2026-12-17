@@ -9,11 +9,13 @@ PDF 和 Word 里的**文字**直接抽出来；抽不出文字的图（扫描页
 """
 import base64
 import hashlib
+import json
 import os
 from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
 from threading import Lock
 
-from .. import llm, settings
+from .. import image_safe, llm, settings
 from ..sandbox import safe_path
 
 MAX_OUTPUT_CHARS = 20000          # 一次返回给模型的文字上限
@@ -23,14 +25,25 @@ DEFAULT_MAX_IMAGES = 3             # 单次最多描述几张图
 HARD_MAX_IMAGES = 10
 DEFAULT_PAGE_CAP = 12              # 不给 pages 时最多读多少页
 VISION_MAX_TOKENS = int(os.environ.get("VISION_MAX_TOKENS", "3000"))
+VISION_PARALLEL = max(1, int(os.environ.get("VISION_PARALLEL", "3")))
 VISION_MAX_SIDE = int(os.environ.get("VISION_MAX_SIDE", "3000"))
 VISION_JPEG_QUALITY = int(os.environ.get("VISION_JPEG_QUALITY", "92"))
+VISION_MIN_WIDTH = int(os.environ.get("VISION_MIN_WIDTH", "900"))
+VISION_TILE_HEIGHT = int(os.environ.get("VISION_TILE_HEIGHT", "1500"))
+VISION_TILE_OVERLAP = int(os.environ.get("VISION_TILE_OVERLAP", "300"))
+VISION_UPSCALE_MAX = float(os.environ.get("VISION_UPSCALE_MAX", "4.0"))
 
 # 同一张图 + 同一个 prompt 的视觉结果缓存。模型在长会话里很容易重复 read_img，
 # 每次都要重新走视觉模型（慢、按张计费）；缓存后重复调用直接返回。
 _IMG_CACHE = OrderedDict()
 _IMG_CACHE_LOCK = Lock()
 _IMG_CACHE_MAX = 64
+
+# 多模态主模型直通模式：只把压缩后的图片挂在内存里，工具回执给一个 id，
+# core 再把图片作为 image_url 附加到下一轮上下文。不调用视觉模型。
+_DIRECT_IMAGES = OrderedDict()
+_DIRECT_IMAGES_LOCK = Lock()
+_DIRECT_IMAGES_MAX = 32
 
 TRANSCRIBE_INSTRUCTION = (
     "完整、逐字转录图片里所有可见内容：题目、选项、填空、手写答案、公式、符号、"
@@ -86,6 +99,53 @@ def _prepare_image(data):
         return data
 
 
+def _vision_tiles(data):
+    """把窄/长截图变成适合视觉模型的图块。
+
+    手机长截图常见 300px 宽、1500px 高，直接送模型字太小；先按宽度放大，
+    再按纵向切块（带重叠），每块单独转录。普通图片原样返回，不额外调用。
+    返回 [(段标签, JPEG bytes), ...]。
+    """
+    try:
+        import io
+
+        from PIL import Image, ImageFilter, ImageOps
+
+        img = Image.open(io.BytesIO(data))
+        img = ImageOps.exif_transpose(img)
+        if img.mode not in ("RGB", "L"):
+            img = img.convert("RGB")
+        # 窄图先放大；放大后再切，避免一块里字太小
+        if img.width < VISION_MIN_WIDTH:
+            scale = min(VISION_UPSCALE_MAX, VISION_MIN_WIDTH / max(1, img.width))
+            if scale > 1:
+                img = img.resize((max(1, int(img.width * scale)),
+                                  max(1, int(img.height * scale))), Image.LANCZOS)
+                img = img.filter(ImageFilter.UnsharpMask(radius=1.1, percent=80, threshold=2))
+        if img.width > VISION_MAX_SIDE:
+            img.thumbnail((VISION_MAX_SIDE, VISION_MAX_SIDE))
+        if img.height <= VISION_TILE_HEIGHT:
+            tiles = [("", img)]
+        else:
+            step = max(1, VISION_TILE_HEIGHT - VISION_TILE_OVERLAP)
+            tiles = []
+            top = 0
+            while top < img.height:
+                bottom = min(img.height, top + VISION_TILE_HEIGHT)
+                tiles.append((f"第{len(tiles) + 1}段", img.crop((0, top, img.width, bottom))))
+                if bottom >= img.height:
+                    break
+                top += step
+        out = []
+        for label, tile in tiles:
+            buf = io.BytesIO()
+            tile.save(buf, "JPEG", quality=VISION_JPEG_QUALITY)
+            out.append((label, buf.getvalue()))
+        return out
+    except Exception:  # noqa: BLE001
+        return [("", data)]
+
+
 def _describe_image(data, prompt=""):
     """把一张图丢给视觉模型，返回 (描述, 错误)。"""
     if not data:
@@ -107,13 +167,14 @@ def _describe_image(data, prompt=""):
             _IMG_CACHE.move_to_end(key)
             return cached, ""
     url = "data:" + mime + ";base64," + base64.b64encode(data).decode("ascii")
-    try:
-        text = llm.complete(
+
+    def _ask(image_url):
+        return llm.complete(
             [{
                 "role": "user",
                 "content": [
                     {"type": "text", "text": ask},
-                    {"type": "image_url", "image_url": {"url": url, "detail": "high"}},
+                    {"type": "image_url", "image_url": {"url": image_url, "detail": "high"}},
                 ],
             }],
             model=settings.vision_model(),
@@ -122,8 +183,21 @@ def _describe_image(data, prompt=""):
             max_tokens=VISION_MAX_TOKENS,
             thinking=False,
         )
+
+    try:
+        text = _ask(url)
     except Exception as exc:                       # noqa: BLE001
-        return None, f"视觉模型调用失败：{exc}"
+        if image_safe.looks_like_image_filter(str(exc)):
+            safe = image_safe.sanitize_data_url(url)
+            if safe:
+                try:
+                    text = _ask(safe)
+                except Exception as exc2:          # noqa: BLE001
+                    return None, f"视觉模型调用失败：{exc2}"
+            else:
+                return None, f"视觉模型调用失败：{exc}"
+        else:
+            return None, f"视觉模型调用失败：{exc}"
     text = (text or "").strip()
     if text:
         with _IMG_CACHE_LOCK:
@@ -175,8 +249,96 @@ def _cap(text, budget):
     return keep + f"\n…（内容太长，后面省略了；总长 {len(text)} 字）", 0
 
 
+def read_image(path: str) -> str:
+    """多模态主模型直通：读图、压缩、缓存，返回 image_id，不调用视觉模型。
+
+    这是 DSH `read_image` 的 Python 版：工具本身只负责把图片规范化并挂到
+    下一轮上下文，真正“看”由主模型完成。返回 JSON 用 __taffy_image__ 标记，
+    由 core 消费；图片本体不塞进工具文本，避免 base64 撑爆上下文。
+    """
+    full = safe_path(path)
+    if not os.path.isfile(full):
+        return f"错误：文件不存在 {path}"
+    size = os.path.getsize(full)
+    if size > MAX_IMAGE_BYTES:
+        return f"错误：图片 {size} 字节，超过 {MAX_IMAGE_BYTES} 上限"
+    if size < MIN_IMAGE_BYTES:
+        return f"错误：图片只有 {size} 字节，太小了，多半不是正经图"
+    try:
+        with open(full, "rb") as fh:
+            raw = fh.read()
+    except OSError as exc:
+        return f"读不了这个文件：{exc}"
+    data = _prepare_image(raw)
+    mime = _sniff_mime(data)
+    if not mime:
+        return "读图失败：格式认不出来（不是常见图片）"
+    if len(data) > MAX_IMAGE_BYTES:
+        return f"读图失败：压缩后仍超过 {MAX_IMAGE_BYTES} 字节"
+    key = hashlib.sha256(data).hexdigest()
+    url = "data:" + mime + ";base64," + base64.b64encode(data).decode("ascii")
+    with _DIRECT_IMAGES_LOCK:
+        _DIRECT_IMAGES[key] = url
+        _DIRECT_IMAGES.move_to_end(key)
+        while len(_DIRECT_IMAGES) > _DIRECT_IMAGES_MAX:
+            _DIRECT_IMAGES.popitem(last=False)
+    try:
+        import io
+
+        from PIL import Image
+        with Image.open(io.BytesIO(data)) as im:
+            width, height = im.size
+    except Exception:  # noqa: BLE001
+        width = height = 0
+    return json.dumps({
+        "__taffy_image__": True,
+        "image_id": key,
+        "path": path,
+        "media_type": mime,
+        "bytes": len(data),
+        "width": width,
+        "height": height,
+    }, ensure_ascii=False)
+
+
+def consume_image_result(result):
+    """从 read_img 的工具回执里取出直通图片。
+
+    返回 (path, data_url, width, height) 或 None。兼容 UNTRUSTED_TOOLS 包在
+    外面的「外部内容」边界，避免 JSON 被边界文字包住后解析失败。
+    """
+    text = str(result or "")
+    if "__taffy_image__" not in text:
+        return None
+    start = text.find("{")
+    end = text.rfind("}")
+    if start < 0 or end < start:
+        return None
+    try:
+        payload = json.loads(text[start:end + 1])
+    except Exception:  # noqa: BLE001
+        return None
+    if not payload.get("__taffy_image__"):
+        return None
+    key = str(payload.get("image_id") or "")
+    with _DIRECT_IMAGES_LOCK:
+        url = _DIRECT_IMAGES.get(key)
+        if url:
+            _DIRECT_IMAGES.move_to_end(key)
+    if not url:
+        return None
+    return (str(payload.get("path") or ""), url,
+            int(payload.get("width") or 0), int(payload.get("height") or 0))
+
+
 def read_img(path: str, prompt: str = "") -> str:
-    """读工作区里的一张图片，让视觉模型描述它。"""
+    """读工作区里的一张图片。
+
+    主模型支持图片输入时直接走 read_image（挂图给主模型，不调视觉模型）；
+    否则退回原来的高分辨率视觉转录。
+    """
+    if settings.chat_supports_image():
+        return read_image(path)
     full = safe_path(path)
     if not os.path.isfile(full):
         return f"错误：文件不存在 {path}"
@@ -190,10 +352,26 @@ def read_img(path: str, prompt: str = "") -> str:
             data = fh.read()
     except OSError as exc:
         return f"读不了这个文件：{exc}"
-    desc, err = _describe_image(data, prompt)
-    if err:
-        return f"读图失败：{err}"
-    return f"【{path}】\n{desc}"
+    tiles = _vision_tiles(data)
+    if len(tiles) == 1:
+        desc, err = _describe_image(tiles[0][1], prompt)
+        if err:
+            return f"读图失败：{err}"
+        return f"【{path}】\n{desc}"
+    def _one(item):
+        i, (label, tile) = item
+        tile_prompt = ((prompt or "").strip() + "\n\n" if (prompt or "").strip() else "")
+        tile_prompt += (f"这是同一张长截图从上到下的第 {i}/{len(tiles)} 段。"
+                        "只完整转录本段可见内容，不要补全其他段、不要摘要；保留题号、选项和公式。"
+                        "相邻段有重叠；如果本段边缘的题目被截断，不要据此判定原图看不清，交给相邻段。")
+        desc, err = _describe_image(tile, tile_prompt)
+        if err:
+            return f"【{label}】读取失败：{err}"
+        return f"【{label}】\n{desc}"
+
+    with ThreadPoolExecutor(max_workers=min(VISION_PARALLEL, len(tiles))) as pool:
+        pieces = list(pool.map(_one, list(enumerate(tiles, 1))))
+    return f"【{path}】（长图已分 {len(tiles)} 段识别）\n\n" + "\n\n".join(pieces)
 
 
 def read_pdf(path: str, pages: str = "", with_images: bool = True,
@@ -219,11 +397,17 @@ def read_pdf(path: str, pages: str = "", with_images: bool = True,
     if not wanted:
         return f"pages 参数没解析出有效页码（这个 PDF 共 {total} 页）"
 
-    budget = MAX_OUTPUT_CHARS
-    img_budget = max(0, min(int(max_images or 0), HARD_MAX_IMAGES)) if with_images else 0
-    skipped_images = 0
     lines = [f"《{path}》共 {total} 页，本次读第 {wanted[0]}~{wanted[-1]} 页（{len(wanted)} 页）"
-             + ("，图会顺手让视觉模型看一眼" if img_budget else "，跳过图")]
+             "；内嵌图不再自动送视觉模型，下面给图片占位符。"]
+
+    # 图片序号按整份文档的全局顺序编号，保证 extract_images(images="n") 对得上。
+    image_no = 0
+    prior_pages = range(1, wanted[0])
+    for number in prior_pages:
+        try:
+            image_no += len(list(reader.pages[number - 1].images))
+        except Exception:                          # noqa: BLE001
+            pass
 
     for number in wanted:
         page = reader.pages[number - 1]
@@ -245,27 +429,14 @@ def read_pdf(path: str, pages: str = "", with_images: bool = True,
         else:
             lines.append("（这一页既没有文字也没有图）")
 
-        if not images:
-            continue
-        for idx, img in enumerate(images, 1):
-            try:
-                data = img.data
-            except Exception:                      # noqa: BLE001
-                continue
-            if len(data) < MIN_IMAGE_BYTES:
-                skipped_images += 1
-                continue
-            if img_budget <= 0:
-                skipped_images += 1
-                continue
-            img_budget -= 1
-            desc, err = _describe_image(data)
-            lines.append(f"[图 {idx}] " + (desc if desc else f"（没看成：{err}）"))
+        for img in images:
+            image_no += 1
+            lines.append(
+                f"[图片 #{image_no}｜第 {number} 页] 用 extract_images(path=\"{path}\", "
+                f"images=\"{image_no}\") 提取，再用 read_img 查看原图。"
+            )
 
-    if skipped_images:
-        lines.append(f"\n（另有 {skipped_images} 张图没看：额度用完或图片太小；"
-                     f"要看得把 max_images 调大一点）")
-    return _cap("\n".join(lines), budget)[0]
+    return _cap("\n".join(lines), MAX_OUTPUT_CHARS)[0]
 
 
 def read_doc(path: str, with_images: bool = True,
@@ -311,20 +482,142 @@ def read_doc(path: str, with_images: bool = True,
     lines.append("\n--- 正文 ---")
     lines.append(body or "（没有文字内容）")
 
-    img_budget = max(0, min(int(max_images or 0), HARD_MAX_IMAGES)) if with_images else 0
-    skipped = 0
     if blobs:
-        lines.append("\n--- 内嵌图 ---")
-        for idx, data in enumerate(blobs, 1):
-            if len(data) < MIN_IMAGE_BYTES or img_budget <= 0:
-                skipped += 1
-                continue
-            img_budget -= 1
-            desc, err = _describe_image(data)
-            lines.append(f"[图 {idx}] " + (desc if desc else f"（没看成：{err}）"))
-        if skipped:
-            lines.append(f"（另有 {skipped} 张图没看：额度用完或图片太小）")
+        lines.append("\n--- 内嵌图（不自动送视觉模型）---")
+        for idx in range(1, len(blobs) + 1):
+            lines.append(
+                f"[图片 #{idx}] 用 extract_images(path=\"{path}\", images=\"{idx}\") "
+                "提取，再用 read_img 查看原图。"
+            )
     return _cap("\n".join(lines), MAX_OUTPUT_CHARS)[0]
+
+
+def _parse_number_spec(spec, total):
+    """解析 all / 3 / 3-5 / 3,5 这类 1-based 序号范围。"""
+    raw = str(spec or "all").strip().lower()
+    if raw in ("", "all", "*"):
+        return list(range(1, total + 1))
+    picked = set()
+    for piece in raw.replace("，", ",").split(","):
+        piece = piece.strip()
+        if not piece:
+            continue
+        if "-" in piece:
+            a, b = piece.split("-", 1)
+            try:
+                start, end = int(a), int(b)
+            except ValueError:
+                raise ValueError(f"图片范围不是数字：{piece}")
+            if start > end:
+                start, end = end, start
+            picked.update(range(max(1, start), min(total, end) + 1))
+        else:
+            try:
+                n = int(piece)
+            except ValueError:
+                raise ValueError(f"图片序号不是数字：{piece}")
+            if 1 <= n <= total:
+                picked.add(n)
+    return sorted(picked)
+
+
+def _image_ext(name="", content_type=""):
+    ext = os.path.splitext(str(name or ""))[1].lower()
+    if ext in (".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"):
+        return ext
+    return {
+        "image/png": ".png", "image/jpeg": ".jpg", "image/gif": ".gif",
+        "image/webp": ".webp", "image/bmp": ".bmp",
+    }.get(str(content_type or "").lower(), ".png")
+
+
+def extract_images(path: str, images: str = "all", pages: str = "all",
+                   out_dir: str = "extracted_images") -> str:
+    """提取 PDF / DOCX 内嵌图片到 workspace，返回路径，供 read_img 直通查看。
+
+    images: all / 3 / 3-5 / 3,5（1-based，按整份文档顺序）
+    pages:  仅 PDF 有效，all / 3 / 3-5；docx 无稳定页码，指定 pages 会报错
+    """
+    full = safe_path(path)
+    if not os.path.isfile(full):
+        return f"错误：文件不存在 {path}"
+    ext = os.path.splitext(full)[1].lower()
+    out_full = safe_path(out_dir)
+    os.makedirs(out_full, exist_ok=True)
+    entries = []
+    if ext == ".pdf":
+        try:
+            from pypdf import PdfReader
+        except ImportError:
+            return "错误：这台机器没装 pypdf，提取不了 PDF 图片"
+        try:
+            reader = PdfReader(full)
+            total_pages = len(reader.pages)
+        except Exception as exc:  # noqa: BLE001
+            return f"打不开这个 PDF（{path}）：{exc}"
+        page_wanted = set(_parse_pages(pages, total_pages)) if pages not in ("", "all", "*") else None
+        idx = 0
+        for page_no, page in enumerate(reader.pages, 1):
+            if page_wanted is not None and page_no not in page_wanted:
+                continue
+            try:
+                imgs = list(page.images)
+            except Exception:  # noqa: BLE001
+                continue
+            for img in imgs:
+                idx += 1
+                try:
+                    data = img.data
+                except Exception:  # noqa: BLE001
+                    continue
+                suffix = _image_ext(getattr(img, "name", ""))
+                entries.append({"index": idx, "page": page_no, "data": data,
+                                "name": f"pdf_p{page_no}_img{idx}{suffix}"})
+    elif ext == ".docx":
+        if pages not in ("", "all", "*"):
+            return "错误：DOCX 没有稳定页码，pages 只对 PDF 有效"
+        try:
+            import docx
+        except ImportError:
+            return "错误：这台机器没装 python-docx，提取不了 Word 图片"
+        try:
+            document = docx.Document(full)
+        except Exception as exc:  # noqa: BLE001
+            return f"打不开这个 Word（{path}）：{exc}"
+        idx = 0
+        try:
+            for related in document.part.related_parts.values():
+                ctype = getattr(related, "content_type", "") or ""
+                if not ctype.startswith("image/"):
+                    continue
+                idx += 1
+                try:
+                    data = related.blob
+                except Exception:  # noqa: BLE001
+                    continue
+                suffix = _image_ext("", ctype)
+                entries.append({"index": idx, "page": None, "data": data,
+                                "name": f"doc_img{idx}{suffix}"})
+        except Exception:  # noqa: BLE001
+            pass
+    else:
+        return f"错误：extract_images 只支持 .pdf / .docx，收到 {ext or '无扩展名'}"
+
+    if not entries:
+        return f"《{path}》里没有可提取的内嵌图片"
+    wanted = set(_parse_number_spec(images, len(entries)))
+    selected = [e for e in entries if e["index"] in wanted]
+    if not selected:
+        return f"没有匹配的图片（共 {len(entries)} 张，images={images}）"
+    lines = [f"《{path}》共 {len(entries)} 张内嵌图，提取 {len(selected)} 张："]
+    for e in selected:
+        target = os.path.join(out_full, e["name"])
+        with open(target, "wb") as fh:
+            fh.write(e["data"])
+        rel = os.path.relpath(target, safe_path("."))
+        lines.append(f"图片 #{e['index']}｜第 {e['page']} 页｜{rel}")
+    lines.append("下一步：对需要的路径调用 read_img(path)，主模型会直接看原图。")
+    return "\n".join(lines)
 
 
 SPECS = [
@@ -334,8 +627,8 @@ SPECS = [
             "name": "read_pdf",
             "description": (
                 "读取工作区 workspace 里的 PDF，按页抽取文字（带页码）。"
-                "扫描页 / 插图这类抽不出文字的图，会交给视觉模型看一眼并返回描述。"
-                "看图按张计费，默认最多 3 张，可以用 max_images 调整。"
+                "内嵌图不再自动送视觉模型：返回图片占位符和全局图片序号，"
+                "需要看原图时用 extract_images 提取，再 read_img。"
             ),
             "parameters": {
                 "type": "object",
@@ -351,14 +644,6 @@ SPECS = [
                             "不填就默认读前 12 页"
                         ),
                     },
-                    "with_images": {
-                        "type": "boolean",
-                        "description": "是否把图交给视觉模型看，默认 true；只想要文字就传 false",
-                    },
-                    "max_images": {
-                        "type": "integer",
-                        "description": "本次最多看几张图，默认 3，上限 10",
-                    },
                 },
                 "required": ["path"],
             },
@@ -369,8 +654,8 @@ SPECS = [
         "function": {
             "name": "read_doc",
             "description": (
-                "读取工作区 workspace 里的 Word 文档（.docx），抽取段落、表格和内嵌图片。"
-                "内嵌图会交给视觉模型看一眼并返回描述，默认最多 3 张。"
+                "读取工作区 workspace 里的 Word 文档（.docx），抽取段落和表格；"
+                "内嵌图只返回占位符和序号，用 extract_images 提取后再 read_img 看原图。"
                 "老式 .doc 不支持，得先另存成 .docx。"
             ),
             "parameters": {
@@ -380,14 +665,28 @@ SPECS = [
                         "type": "string",
                         "description": "相对 workspace 的文件路径，例如 reports/周报.docx",
                     },
-                    "with_images": {
-                        "type": "boolean",
-                        "description": "是否把内嵌图交给视觉模型看，默认 true",
-                    },
-                    "max_images": {
-                        "type": "integer",
-                        "description": "本次最多看几张图，默认 3，上限 10",
-                    },
+                },
+                "required": ["path"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "extract_images",
+            "description": "从 PDF / DOCX 提取内嵌图片到 workspace，返回路径。"
+                           "支持图片序号 all / 3 / 3-5 / 3,5；PDF 还支持 pages 页码范围。"
+                           "提取后对路径调用 read_img 让主模型看原图。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "工作区里的 .pdf / .docx 路径"},
+                    "images": {"type": "string",
+                                "description": "图片序号：all（默认）/ 3 / 3-5 / 3,5，按整份文档顺序"},
+                    "pages": {"type": "string",
+                              "description": "仅 PDF：页码 all / 3 / 3-5；DOCX 不支持"},
+                    "out_dir": {"type": "string",
+                                 "description": "输出目录，默认 extracted_images"},
                 },
                 "required": ["path"],
             },
@@ -398,9 +697,9 @@ SPECS = [
         "function": {
             "name": "read_img",
             "description": (
-                "读取工作区里的一张图片，做高分辨率逐字转录，不要摘要。"
-                "返回题目/选项/手写答案/公式/表格的完整文字；图片没有文字时再描述画面。"
-                "支持 png/jpg/gif/webp/bmp，单张不超过 4MB；同一张图同一 prompt 会复用缓存，"
+                "读取工作区里的一张图片。主模型支持图片输入时直接把原图挂到上下文，"
+                "由主模型自己看；不支持时才走视觉逐字转录。"
+                "支持 png/jpg/gif/webp/bmp，单张不超过 4MB；同一张图会复用缓存，"
                 "不要为了同一个目的反复读同一张图。"
             ),
             "parameters": {
@@ -409,10 +708,6 @@ SPECS = [
                     "path": {
                         "type": "string",
                         "description": "相对 workspace 的图片路径，例如 samples/chart.png",
-                    },
-                    "prompt": {
-                        "type": "string",
-                        "description": "额外关注点（可选）；无论如何都会先完整逐字转录整张图",
                     },
                 },
                 "required": ["path"],

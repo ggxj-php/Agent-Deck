@@ -9,6 +9,7 @@ WORKSPACE = os.path.realpath(os.path.join(PROJECT_ROOT, "workspace"))
 os.makedirs(WORKSPACE, exist_ok=True)
 
 _OWNER = threading.local()
+_SESSION = threading.local()
 
 
 def set_owner(owner):
@@ -18,6 +19,15 @@ def set_owner(owner):
 
 def current_owner():
     return getattr(_OWNER, "value", None)
+
+
+def set_session(session_id):
+    """当前工具调用属于哪个会话；todo/goal 按会话隔离。"""
+    _SESSION.value = session_id
+
+
+def current_session():
+    return getattr(_SESSION, "value", None)
 
 
 def user_workspace(owner=None):
@@ -53,7 +63,15 @@ def safe_path(path: str, owner=None) -> str:
             if seg and _reserved(seg):
                 raise ValueError(f"路径里含 Windows 保留设备名，不能当普通文件用：{path}")
     rel = os.path.normpath(str(path or "."))
+    # 兼容模型把「用户根」也写进路径：users/<当前用户>/xxx 等价于 xxx。
+    # 别的用户的前缀直接拒绝，不能借这个绕过隔离。
     owner = current_owner() if owner is None else owner
+    if owner is not None and rel not in (".", ""):
+        parts = rel.split(os.sep)
+        if len(parts) >= 2 and parts[0] == "users":
+            if parts[1] != str(owner):
+                raise ValueError("不能访问其他用户的工作区")
+            rel = os.sep.join(parts[2:]) if len(parts) > 2 else "."
     # 共享技能目录：所有用户只读共用（run_code 的技能脚本靠它）
     if rel == "skills" or rel.startswith("skills" + os.sep):
         base = WORKSPACE

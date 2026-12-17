@@ -75,7 +75,7 @@ def rename(user_id, session_id, title):
         )
 
 
-def load_messages(session_id, for_model=False):
+def load_messages(session_id, for_model=False, with_ids=False):
     """把一条会话的全部消息读出来（不含 system 提示词）。
 
     for_model=True 时会把正文里的产物标记（[[artifact:id|标题]]）剥掉——
@@ -83,7 +83,7 @@ def load_messages(session_id, for_model=False):
     """
     with db.cursor() as conn:
         rows = conn.execute(
-            "SELECT payload FROM messages WHERE session_id = ? ORDER BY seq",
+            "SELECT id,payload,ts FROM messages WHERE session_id = ? ORDER BY seq",
             (session_id,),
         ).fetchall()
     out = []
@@ -94,10 +94,16 @@ def load_messages(session_id, for_model=False):
             continue
         if not isinstance(item, dict):
             continue
+        if with_ids:
+            item = dict(item)
+            item["_msg_id"] = row["id"]
+        if for_model:
+            item = dict(item)
+            # 图片按日期卸载需要消息时间；只给模型投影，不进 API 字段。
+            item["_ts"] = row["ts"]
         if for_model and isinstance(item.get("content"), str):
             from .tools.render import strip_marks
 
-            item = dict(item)
             item["content"] = strip_marks(item["content"])
         out.append(item)
     return out
@@ -157,14 +163,25 @@ def _content_of(message):
     return (content or "").strip()
 
 
-def display(messages):
-    """给网页聊天区看的精简版：只留用户说的和助手的正文，工具那些不摆出来。"""
+def display(messages, with_ids=False):
+    """给网页/APP 聊天区看的精简版：只留用户和助手正文，工具/内部消息不摆出来。"""
     items = []
     for message in messages:
         role = message.get("role")
-        if role not in ("user", "assistant"):
+        if role not in ("user", "assistant") or message.get("internal"):
             continue
         text = _content_of(message)
+        if not text:
+            continue
+        if role == "user":
+            if text.startswith("[系统自动附加图片]"):
+                continue
+            marker = text.find("【上一轮中断检查点】")
+            if marker >= 0:
+                text = text[:marker].strip()
         if text:
-            items.append({"role": role, "text": text})
+            item = {"role": role, "text": text}
+            if with_ids and message.get("_msg_id") is not None:
+                item["id"] = int(message["_msg_id"])
+            items.append(item)
     return items

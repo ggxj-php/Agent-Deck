@@ -8,6 +8,7 @@
   - 数据合法就一定能画出来，不会因为 CSS 写错炸掉
 创意海报、界面草图、动画这类仍然用 render_html。
 """
+
 import html as _html
 import json
 import math
@@ -16,7 +17,10 @@ import shutil
 import subprocess
 import threading
 
+from . import diagram_plan as diagram_plan_tool
+from . import diagram_model as diagram_model_compiler
 from . import render
+from .diagram_validate import validate_diagram
 
 # 画布参数
 PAD = 24
@@ -49,8 +53,7 @@ def _esc(text):
         if _u == s:
             break
         s = _u
-    return (s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
-            .replace('"', "&quot;"))
+    return s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace('"', "&quot;")
 
 
 def _label_len(text):
@@ -82,12 +85,16 @@ def _para(x, y, w, h, label, color=None):
     """输入/输出：平行四边形。"""
     fill, stroke, text_color = _color_of(color)
     sk = min(w * 0.18, h * 0.55)
-    pts = (f"{x - w / 2:.1f},{y + h / 2:.1f} {x - w / 2 + sk:.1f},{y - h / 2:.1f} "
-           f"{x + w / 2:.1f},{y - h / 2:.1f} {x + w / 2 - sk:.1f},{y + h / 2:.1f}")
-    return (f'<polygon points="{pts}" fill="{fill}" stroke="{stroke}" stroke-width="1.6"/>'
-            f'<text x="{x:.1f}" y="{y + 4.5:.1f}" font-size="{FONT}" fill="{text_color}" '
-            f'text-anchor="middle" font-family="system-ui, -apple-system, Segoe UI, '
-            f'PingFang SC, Microsoft YaHei, sans-serif">{_esc(label)}</text>')
+    pts = (
+        f"{x - w / 2:.1f},{y + h / 2:.1f} {x - w / 2 + sk:.1f},{y - h / 2:.1f} "
+        f"{x + w / 2:.1f},{y - h / 2:.1f} {x + w / 2 - sk:.1f},{y + h / 2:.1f}"
+    )
+    return (
+        f'<polygon points="{pts}" fill="{fill}" stroke="{stroke}" stroke-width="1.6"/>'
+        f'<text x="{x:.1f}" y="{y + 4.5:.1f}" font-size="{FONT}" fill="{text_color}" '
+        f'text-anchor="middle" font-family="system-ui, -apple-system, Segoe UI, '
+        f'PingFang SC, Microsoft YaHei, sans-serif">{_esc(label)}</text>'
+    )
 
 
 def _box(x, y, w, h, label, color=None, shape="rect", bold=False):
@@ -100,51 +107,67 @@ def _box(x, y, w, h, label, color=None, shape="rect", bold=False):
         rx = w / 2
     elif shape in ("square", "sharp"):
         rx = 0
-    parts = [f'<rect x="{x - w / 2:.1f}" y="{y - h / 2:.1f}" width="{w:.1f}" '
-             f'height="{h:.1f}" rx="{rx:.1f}" fill="{fill}" stroke="{stroke}" stroke-width="1.6"/>']
+    parts = [
+        f'<rect x="{x - w / 2:.1f}" y="{y - h / 2:.1f}" width="{w:.1f}" '
+        f'height="{h:.1f}" rx="{rx:.1f}" fill="{fill}" stroke="{stroke}" stroke-width="1.6"/>'
+    ]
     weight = "600" if bold else "400"
-    parts.append(f'<text x="{x:.1f}" y="{y + 4.5:.1f}" font-size="{FONT}" font-weight="{weight}" '
-                 f'fill="{text_color}" text-anchor="middle" font-family="system-ui, -apple-system, '
-                 f'Segoe UI, PingFang SC, Microsoft YaHei, sans-serif">{_esc(label)}</text>')
+    parts.append(
+        f'<text x="{x:.1f}" y="{y + 4.5:.1f}" font-size="{FONT}" font-weight="{weight}" '
+        f'fill="{text_color}" text-anchor="middle" font-family="system-ui, -apple-system, '
+        f'Segoe UI, PingFang SC, Microsoft YaHei, sans-serif">{_esc(label)}</text>'
+    )
     return "".join(parts)
 
 
 def _diamond(x, y, w, h, label, color=None):
     fill, stroke, text_color = _color_of(color or "gold")
     pts = f"{x:.1f},{y - h / 2:.1f} {x + w / 2:.1f},{y:.1f} {x:.1f},{y + h / 2:.1f} {x - w / 2:.1f},{y:.1f}"
-    return (f'<polygon points="{pts}" fill="{fill}" stroke="{stroke}" stroke-width="1.6"/>'
-            f'<text x="{x:.1f}" y="{y + 4.5:.1f}" font-size="{FONT}" fill="{text_color}" '
-            f'text-anchor="middle" font-family="system-ui, sans-serif">{_esc(label)}</text>')
+    return (
+        f'<polygon points="{pts}" fill="{fill}" stroke="{stroke}" stroke-width="1.6"/>'
+        f'<text x="{x:.1f}" y="{y + 4.5:.1f}" font-size="{FONT}" fill="{text_color}" '
+        f'text-anchor="middle" font-family="system-ui, sans-serif">{_esc(label)}</text>'
+    )
 
 
 def _arrow(x1, y1, x2, y2, label="", dashed=False, color=LINE):
     """直线箭头，带可选标签（放在中点）。"""
     dash = ' stroke-dasharray="5 4"' if dashed else ""
-    parts = [f'<line x1="{x1:.1f}" y1="{y1:.1f}" x2="{x2:.1f}" y2="{y2:.1f}" '
-             f'stroke="{color}" stroke-width="1.5"{dash}/>']
+    parts = [
+        f'<line x1="{x1:.1f}" y1="{y1:.1f}" x2="{x2:.1f}" y2="{y2:.1f}" '
+        f'stroke="{color}" stroke-width="1.5"{dash}/>'
+    ]
     # 箭头三角
     ang = math.atan2(y2 - y1, x2 - x1)
     size = 8
     ax, ay = x2 - size * math.cos(ang), y2 - size * math.sin(ang)
     left = (ax + size * 0.55 * math.sin(ang), ay - size * 0.55 * math.cos(ang))
     right = (ax - size * 0.55 * math.sin(ang), ay + size * 0.55 * math.cos(ang))
-    parts.append(f'<polygon points="{x2:.1f},{y2:.1f} {left[0]:.1f},{left[1]:.1f} '
-                 f'{right[0]:.1f},{right[1]:.1f}" fill="{color}"/>')
+    parts.append(
+        f'<polygon points="{x2:.1f},{y2:.1f} {left[0]:.1f},{left[1]:.1f} '
+        f'{right[0]:.1f},{right[1]:.1f}" fill="{color}"/>'
+    )
     if label:
         mx, my = (x1 + x2) / 2, (y1 + y2) / 2
-        parts.append(f'<text x="{mx:.1f}" y="{my - 6:.1f}" font-size="12" fill="#6b6f80" '
-                     f'text-anchor="middle" font-family="system-ui, sans-serif">{_esc(label)}</text>')
+        parts.append(
+            f'<text x="{mx:.1f}" y="{my - 6:.1f}" font-size="12" fill="#6b6f80" '
+            f'text-anchor="middle" font-family="system-ui, sans-serif">{_esc(label)}</text>'
+        )
     return "".join(parts)
 
 
 def _canvas(w, h, body, title=""):
     head = ""
     if title:
-        head = (f'<text x="{w / 2:.1f}" y="26" font-size="15" font-weight="600" fill="{INK}" '
-                f'text-anchor="middle" font-family="system-ui, sans-serif">{_esc(title)}</text>')
-    return (f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {w:.0f} {h:.0f}" '
-            f'width="100%" role="img">'
-            f'<rect x="0" y="0" width="{w:.0f}" height="{h:.0f}" fill="none"/>{head}{body}</svg>')
+        head = (
+            f'<text x="{w / 2:.1f}" y="26" font-size="15" font-weight="600" fill="{INK}" '
+            f'text-anchor="middle" font-family="system-ui, sans-serif">{_esc(title)}</text>'
+        )
+    return (
+        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {w:.0f} {h:.0f}" '
+        f'width="100%" role="img">'
+        f'<rect x="0" y="0" width="{w:.0f}" height="{h:.0f}" fill="none"/>{head}{body}</svg>'
+    )
 
 
 def _norm_edges(raw):
@@ -172,25 +195,35 @@ def _norm_nodes(raw):
             label = item.get("label", nid)
             if nid is None:
                 continue
-            nodes.append({
-                "id": str(nid),
-                "label": _clip(label if label is not None else nid),
-                "color": item.get("color"),
-                "kind": str(item.get("kind") or "process"),
-                "x": item.get("x"),
-                "y": item.get("y"),
-            })
+            nodes.append(
+                {
+                    "id": str(nid),
+                    "label": _clip(label if label is not None else nid),
+                    "color": item.get("color"),
+                    "kind": str(item.get("kind") or "process"),
+                    "x": item.get("x"),
+                    "y": item.get("y"),
+                }
+            )
         else:
-            nodes.append({"id": str(item), "label": _clip(item), "color": None,
-                          "kind": "process", "x": None, "y": None})
+            nodes.append(
+                {
+                    "id": str(item),
+                    "label": _clip(item),
+                    "color": None,
+                    "kind": "process",
+                    "x": None,
+                    "y": None,
+                }
+            )
         if len(nodes) >= MAX_NODES:
             break
     return nodes
 
 
 # ---------------- 公共：分层排版（按节点实际尺寸）----------------
-LEVEL_GAP = 108          # 层与层之间的垂直距离
-ROW_GAP = 34             # 同一层里节点之间的水平距离
+LEVEL_GAP = 108  # 层与层之间的垂直距离
+ROW_GAP = 34  # 同一层里节点之间的水平距离
 
 
 def _layered_positions(nodes, edges, start=None):
@@ -278,16 +311,17 @@ def _orth_arrow(x1, y1, x2, y2, label="", color=LINE, label_dy=0, label_dx=0):
     文字标签也移到水平段旁边，不再压在节点或线上。
     """
     mid_y = (y1 + y2) / 2 if abs(y2 - y1) > 40 else y1
-    d = (f"M {x1:.1f} {y1:.1f} L {x1:.1f} {mid_y:.1f} "
-         f"L {x2:.1f} {mid_y:.1f} L {x2:.1f} {y2:.1f}")
+    d = f"M {x1:.1f} {y1:.1f} L {x1:.1f} {mid_y:.1f} L {x2:.1f} {mid_y:.1f} L {x2:.1f} {y2:.1f}"
     parts = [f'<path d="{d}" fill="none" stroke="{color}" stroke-width="1.5"/>']
     parts.append(_arrow(x2, mid_y, x2, y2, "", color=color))
     if label:
         lx = (x1 + x2) / 2 + label_dx
         ly = mid_y - 7 + label_dy
-        parts.append(f'<text x="{lx:.1f}" y="{ly:.1f}" font-size="12" fill="#5a6480" '
-                     f'text-anchor="middle" font-family="system-ui, sans-serif">'
-                     f'{_esc(label)}</text>')
+        parts.append(
+            f'<text x="{lx:.1f}" y="{ly:.1f}" font-size="12" fill="#5a6480" '
+            f'text-anchor="middle" font-family="system-ui, sans-serif">'
+            f"{_esc(label)}</text>"
+        )
     return "".join(parts)
 
 
@@ -358,10 +392,10 @@ def draw_tree(data, title=""):
 
 
 # ---------------- 2. 流程图 ----------------
-FLOW_VGAP = 46       # 主流程上下节点的间距
-FLOW_BGAP = 16       # 两侧分支链节点之间的间距
-FLOW_HGAP = 34       # 菱形顶点到两侧分支框的水平距离
-FLOW_IO_EXTRA = 18   # 输入输出矩形比普通处理框稍宽一点
+FLOW_VGAP = 46  # 主流程上下节点的间距
+FLOW_BGAP = 16  # 两侧分支链节点之间的间距
+FLOW_HGAP = 34  # 菱形顶点到两侧分支框的水平距离
+FLOW_IO_EXTRA = 18  # 输入输出矩形比普通处理框稍宽一点
 
 
 def _flow_kind(n):
@@ -383,8 +417,8 @@ def _flow_node_width(n):
 
 def _flow_structure(nodes, edges, start):
     """把「一条主脊 + 菱形左右两分支 + 汇合点」的结构抽出来；形状不符就返回 None。"""
-    by_id = {n["id"]: n for n in nodes}
     ids = [n["id"] for n in nodes]
+    by_id = {n["id"]: n for n in nodes}
     succ = {nid: [] for nid in ids}
     pred = {nid: [] for nid in ids}
     elabel = {}
@@ -443,8 +477,14 @@ def _flow_structure(nodes, edges, start):
                 node = outs2[0]
             if not ok:
                 return None
-            info.append({"child": child, "label": elabel.get((cur, child)) or "",
-                         "chain": chain, "merge": node})
+            info.append(
+                {
+                    "child": child,
+                    "label": elabel.get((cur, child)) or "",
+                    "chain": chain,
+                    "merge": node,
+                }
+            )
 
         if info[0]["merge"] is None or info[0]["merge"] != info[1]["merge"]:
             return None
@@ -542,8 +582,15 @@ def _flow_side_svg(nodes, edges, start, has_title):
             for chain, sign, cw in ((left["chain"], -1, cw_l), (right["chain"], 1, cw_r)):
                 if cw:
                     max_ext = max(max_ext, dw / 2 + FLOW_HGAP + cw)
-            geoms[nid] = {"cy": cy, "dw": dw, "dh": dh, "cw_l": cw_l, "cw_r": cw_r,
-                          "branch_top": branch_top, "junction_y": junction_y}
+            geoms[nid] = {
+                "cy": cy,
+                "dw": dw,
+                "dh": dh,
+                "cw_l": cw_l,
+                "cw_r": cw_r,
+                "branch_top": branch_top,
+                "junction_y": junction_y,
+            }
         else:
             w, h = _node_size(by_id[nid]["label"])
             cy = cursor + h / 2
@@ -554,8 +601,10 @@ def _flow_side_svg(nodes, edges, start, has_title):
     body = []
 
     def hline(x1, x2, y):
-        body.append(f'<line x1="{x1:.1f}" y1="{y:.1f}" x2="{x2:.1f}" y2="{y:.1f}" '
-                    f'stroke="{LINE}" stroke-width="1.5"/>')
+        body.append(
+            f'<line x1="{x1:.1f}" y1="{y:.1f}" x2="{x2:.1f}" y2="{y:.1f}" '
+            f'stroke="{LINE}" stroke-width="1.5"/>'
+        )
 
     # 主脊连线
     for i, nid in enumerate(spine[:-1]):
@@ -583,15 +632,18 @@ def _flow_side_svg(nodes, edges, start, has_title):
                 body.append(
                     f'<text x="{lx:.1f}" y="{cy - 10:.1f}" font-size="12" fill="#5a6480" '
                     f'text-anchor="{"end" if sign < 0 else "start"}" '
-                    f'font-family="system-ui, sans-serif">{_esc(label)}</text>')
+                    f'font-family="system-ui, sans-serif">{_esc(label)}</text>'
+                )
             chain = info["chain"]
             sx = sign * dw / 2
             if not chain:
                 # 空分支：从菱形侧面绕出去再回来，汇合到下方节点
                 x_side = sign * (dw / 2 + FLOW_HGAP)
                 hline(sx, x_side, cy)
-                body.append(f'<line x1="{x_side:.1f}" y1="{cy:.1f}" x2="{x_side:.1f}" '
-                            f'y2="{junction_y:.1f}" stroke="{LINE}" stroke-width="1.5"/>')
+                body.append(
+                    f'<line x1="{x_side:.1f}" y1="{cy:.1f}" x2="{x_side:.1f}" '
+                    f'y2="{junction_y:.1f}" stroke="{LINE}" stroke-width="1.5"/>'
+                )
                 hline(x_side, 0, junction_y)
                 continue
             cw = g["cw_l"] if sign < 0 else g["cw_r"]
@@ -606,8 +658,10 @@ def _flow_side_svg(nodes, edges, start, has_title):
                 body.append(_arrow(col, ay, col, by))
             last = chain[-1]
             last_bottom = branch_pos[last][1] + h_of(last) / 2
-            body.append(f'<line x1="{col:.1f}" y1="{last_bottom:.1f}" x2="{col:.1f}" '
-                        f'y2="{junction_y:.1f}" stroke="{LINE}" stroke-width="1.5"/>')
+            body.append(
+                f'<line x1="{col:.1f}" y1="{last_bottom:.1f}" x2="{col:.1f}" '
+                f'y2="{junction_y:.1f}" stroke="{LINE}" stroke-width="1.5"/>'
+            )
             hline(col, 0, junction_y)
         # 汇合点小圆点
         body.append(f'<circle cx="0" cy="{junction_y:.1f}" r="3" fill="{INK}"/>')
@@ -622,17 +676,17 @@ def _flow_side_svg(nodes, edges, start, has_title):
     height = cursor + 24
     # 坐标是以主轴 x=0 为中心的，画布得整体平移到正区间，否则左侧会被裁掉
     shift = max_ext + 24
-    return (f'<g transform="translate({shift:.1f},0)">' + "".join(body) + '</g>'), width, height
+    return (f'<g transform="translate({shift:.1f},0)">' + "".join(body) + "</g>"), width, height
 
 
 # ---------------- 流程图：结构化自绘排版 ----------------
 # Graphviz 的通用布局画不出教材/黑板那种「主轴 + 左右分支 + 汇合 + 回边」的结构化样式，
 # 这里自己解析 sequence / if-else / do-until 结构，全部用同一套画法。
-_FV_GAP = 40        # 主流程竖向间距
-_FV_HGAP = 36       # 判断到左右分支列的水平距离
-_FV_BGAP = 20       # 分支块底部到汇合横线的距离
-_FV_MGAP = 18       # 汇合横线到下一个框的距离
-_FV_LOOP = 26       # 循环回边离外框的距离
+_FV_GAP = 40  # 主流程竖向间距
+_FV_HGAP = 36  # 判断到左右分支列的水平距离
+_FV_BGAP = 20  # 分支块底部到汇合横线的距离
+_FV_MGAP = 18  # 汇合横线到下一个框的距离
+_FV_LOOP = 26  # 循环回边离外框的距离
 
 
 class _FlowBad(Exception):
@@ -659,8 +713,14 @@ def _flow_custom_svg(data, has_title=False):
     _merge_labels = ("汇合", "合并", "汇合点", "合并点", "merge", "join")
     _drop = set()
     for n in nodes:
-        if str(n.get("label") or "").strip().lower() in _merge_labels \
-                and _flow_kind(n) not in ("decision", "判断", "条件", "start", "end", "start/end"):
+        if str(n.get("label") or "").strip().lower() in _merge_labels and _flow_kind(n) not in (
+            "decision",
+            "判断",
+            "条件",
+            "start",
+            "end",
+            "start/end",
+        ):
             _drop.add(n["id"])
     for mid in _drop:
         ins = [(a, lab) for a, b, lab in edges if b == mid]
@@ -714,11 +774,11 @@ def _flow_custom_svg(data, has_title=False):
             if nid in stack:
                 return ("cycle",)
             stack.add(nid)
-            outs = tuple(sorted((labels.get((nid, c), ""), _sub_sig(c, stack))
-                                for c in fwd.get(nid, [])))
+            outs = tuple(
+                sorted((labels.get((nid, c), ""), _sub_sig(c, stack)) for c in fwd.get(nid, []))
+            )
             stack.discard(nid)
-            sig = ((by_id[nid].get("kind") or "").strip().lower(),
-                   by_id[nid]["label"], outs)
+            sig = ((by_id[nid].get("kind") or "").strip().lower(), by_id[nid]["label"], outs)
             _sig_cache[nid] = sig
             return sig
 
@@ -798,9 +858,14 @@ def _flow_custom_svg(data, has_title=False):
         eu, ev, elab = exits[0]
         if header in loops:
             return ""
-        loops[header] = {"latch": latch, "nodes": in_loop, "exit": ev,
-                         "exit_label": elab, "back_label": labels.get((latch, header), ""),
-                         "exit_from_latch": eu == latch}
+        loops[header] = {
+            "latch": latch,
+            "nodes": in_loop,
+            "exit": ev,
+            "exit_label": elab,
+            "back_label": labels.get((latch, header), ""),
+            "exit_from_latch": eu == latch,
+        }
 
     # 判断的汇合点：在去掉回边的 DAG 上做后支配
     dag = {nid: list(fwd[nid]) for nid in ids}
@@ -959,13 +1024,17 @@ def _flow_custom_svg(data, has_title=False):
                 nvout.append(_arrow_head(lx, by, 0, 1))
 
             if lc:
-                nvout.append(f'<text x="{cx - dw / 2 - 8:.1f}" y="{cy - 10:.1f}" font-size="12" fill="#5a6480" text-anchor="end" font-family="system-ui, sans-serif">{_esc(lc)}</text>')
+                nvout.append(
+                    f'<text x="{cx - dw / 2 - 8:.1f}" y="{cy - 10:.1f}" font-size="12" fill="#5a6480" text-anchor="end" font-family="system-ui, sans-serif">{_esc(lc)}</text>'
+                )
             if not right_empty:
                 nvout.append(_polyline([(cx + dw / 2, cy), (rx, cy), (rx, by)]))
                 nvout.append(_arrow_head(rx, by, 0, 1))
 
             if rc:
-                nvout.append(f'<text x="{cx + dw / 2 + 8:.1f}" y="{cy - 10:.1f}" font-size="12" fill="#5a6480" text-anchor="start" font-family="system-ui, sans-serif">{_esc(rc)}</text>')
+                nvout.append(
+                    f'<text x="{cx + dw / 2 + 8:.1f}" y="{cy - 10:.1f}" font-size="12" fill="#5a6480" text-anchor="start" font-family="system-ui, sans-serif">{_esc(rc)}</text>'
+                )
             # 分支底部到汇合
             if left_empty:
                 ex = cx - dw / 2 - _FV_HGAP / 2
@@ -991,25 +1060,30 @@ def _flow_custom_svg(data, has_title=False):
             nvout.append(_arrow_head(bx, by, 0, 1))
             _tl = b.get("inside_label") or "T"
             if _tl:
-                nvout.append(f'<text x="{cx + dw / 2 + 8:.1f}" y="{cy - 10:.1f}" font-size="12" fill="#5a6480" text-anchor="start" font-family="system-ui, sans-serif">{_esc(_tl)}</text>')
+                nvout.append(
+                    f'<text x="{cx + dw / 2 + 8:.1f}" y="{cy - 10:.1f}" font-size="12" fill="#5a6480" text-anchor="start" font-family="system-ui, sans-serif">{_esc(_tl)}</text>'
+                )
             bend = draw(b["body"], bx, by, nvout)
             # 回边：从循环体底部中间向上，接到 header 上方入线（教材画法），不戳菱形侧面
             loop_x = cx + dw / 2 + _FV_HGAP + bw + _FV_LOOP
             join_y = top - _FV_GAP / 2
             if join_y < top:
                 nvout.append(_polyline([(cx, join_y), (cx, top)]))
-            nvout.append(_polyline([(bx, bend), (loop_x, bend),
-                                    (loop_x, join_y), (cx, join_y)]))
+            nvout.append(_polyline([(bx, bend), (loop_x, bend), (loop_x, join_y), (cx, join_y)]))
             nvout.append(_arrow_head(cx, join_y, -1, 0))
             bl = b.get("back_label") or ""
             if bl:
-                nvout.append(f'<text x="{loop_x + 6:.1f}" y="{cy + 12:.1f}" font-size="12" fill="#5a6480" font-family="system-ui, sans-serif">{_esc(bl)}</text>')
+                nvout.append(
+                    f'<text x="{loop_x + 6:.1f}" y="{cy + 12:.1f}" font-size="12" fill="#5a6480" font-family="system-ui, sans-serif">{_esc(bl)}</text>'
+                )
             # 出口：菱形底部一路向下（接下一个块）
             ey = by + bh + _FV_BGAP
             nvout.append(_arrow(cx, cy + dh / 2, cx, ey))
             el = b.get("exit_label") or "F"
             if el:
-                nvout.append(f'<text x="{cx + 8:.1f}" y="{cy + dh / 2 + 16:.1f}" font-size="12" fill="#5a6480" font-family="system-ui, sans-serif">{_esc(el)}</text>')
+                nvout.append(
+                    f'<text x="{cx + 8:.1f}" y="{cy + dh / 2 + 16:.1f}" font-size="12" fill="#5a6480" font-family="system-ui, sans-serif">{_esc(el)}</text>'
+                )
             return ey
         if k == "LoopSeq":
             hw, hh = size(b["hd"])
@@ -1029,14 +1103,19 @@ def _flow_custom_svg(data, has_title=False):
             loop_x = cx - bw / 2 - _FV_LOOP
             # 回边要接到 header 上方那条入线（教材画法），不要直接戳在框侧面
             join_y = top - _FV_GAP / 2
-            nvout.append(_polyline([(cx - lw / 2, ly), (loop_x, ly),
-                                    (loop_x, join_y), (cx, join_y)]))
+            nvout.append(
+                _polyline([(cx - lw / 2, ly), (loop_x, ly), (loop_x, join_y), (cx, join_y)])
+            )
             if back_label:
-                nvout.append(f'<text x="{loop_x - 8:.1f}" y="{ly - 8:.1f}" font-size="12" fill="#5a6480" text-anchor="end" font-family="system-ui, sans-serif">{_esc(back_label)}</text>')
+                nvout.append(
+                    f'<text x="{loop_x - 8:.1f}" y="{ly - 8:.1f}" font-size="12" fill="#5a6480" text-anchor="end" font-family="system-ui, sans-serif">{_esc(back_label)}</text>'
+                )
             ey = ly + lh / 2 + _FV_BGAP
             nvout.append(_arrow(cx, ly + lh / 2, cx, ey))
             if exit_label:
-                nvout.append(f'<text x="{cx + 8:.1f}" y="{ly + lh / 2 + 16:.1f}" font-size="12" fill="#5a6480" font-family="system-ui, sans-serif">{_esc(exit_label)}</text>')
+                nvout.append(
+                    f'<text x="{cx + 8:.1f}" y="{ly + lh / 2 + 16:.1f}" font-size="12" fill="#5a6480" font-family="system-ui, sans-serif">{_esc(exit_label)}</text>'
+                )
             return ey
         if k == "Case":
             dw, dh = size(b["dec"])
@@ -1045,8 +1124,7 @@ def _flow_custom_svg(data, has_title=False):
             branches = b["branches"]
             ws = [measure(br["body"])[0] for br in branches]
             colw = max(ws or [0]) + _FV_HGAP
-            xs = [cx + (i - (len(branches) - 1) / 2) * colw
-                  for i in range(len(branches))]
+            xs = [cx + (i - (len(branches) - 1) / 2) * colw for i in range(len(branches))]
             by = top + dh + _FV_GAP
             bar_y = top + dh + _FV_GAP / 2
             nvout.append(_polyline([(cx, top + dh), (cx, bar_y)]))
@@ -1056,7 +1134,9 @@ def _flow_custom_svg(data, has_title=False):
                 nvout.append(_arrow_head(x, by, 0, 1))
                 lab = br.get("label") or ""
                 if lab:
-                    nvout.append(f'<text x="{x:.1f}" y="{by - 6:.1f}" font-size="12" fill="#5a6480" text-anchor="middle" font-family="system-ui, sans-serif">{_esc(lab)}</text>')
+                    nvout.append(
+                        f'<text x="{x:.1f}" y="{by - 6:.1f}" font-size="12" fill="#5a6480" text-anchor="middle" font-family="system-ui, sans-serif">{_esc(lab)}</text>'
+                    )
                 ends.append(draw(br["body"], x, by, nvout))
             yb = (max(ends) if ends else by) + _FV_BGAP
             for x, ey in zip(xs, ends):
@@ -1095,16 +1175,31 @@ def _flow_custom_svg(data, has_title=False):
                         raise _FlowBad()
                     body = parse(inside[0], info["latch"])
                     body = {"k": "Seq", "items": body["items"] + [{"k": "S", "nid": info["latch"]}]}
-                    items.append({"k": "LoopIf", "hd": cur, "latch": info["latch"],
-                                  "body": body, "back_label": info["back_label"],
-                                  "exit_label": info["exit_label"],
-                                  "inside_label": labels.get((cur, inside[0]), "")})
+                    items.append(
+                        {
+                            "k": "LoopIf",
+                            "hd": cur,
+                            "latch": info["latch"],
+                            "body": body,
+                            "back_label": info["back_label"],
+                            "exit_label": info["exit_label"],
+                            "inside_label": labels.get((cur, inside[0]), ""),
+                        }
+                    )
                 else:
-                    body = parse(fwd[cur][0], info["latch"]) if fwd[cur] else {"k": "Seq", "items": []}
-                    items.append({"k": "LoopSeq", "hd": cur, "body": body,
-                                  "latch": info["latch"],
-                                  "back_label": info["back_label"],
-                                  "exit_label": info["exit_label"]})
+                    body = (
+                        parse(fwd[cur][0], info["latch"]) if fwd[cur] else {"k": "Seq", "items": []}
+                    )
+                    items.append(
+                        {
+                            "k": "LoopSeq",
+                            "hd": cur,
+                            "body": body,
+                            "latch": info["latch"],
+                            "back_label": info["back_label"],
+                            "exit_label": info["exit_label"],
+                        }
+                    )
                 cur = info["exit"]
                 continue
             outs = fwd[cur]
@@ -1123,29 +1218,51 @@ def _flow_custom_svg(data, has_title=False):
             if M is None or M == cur:
                 raise _FlowBad()
             if len(outs) > 2:
-                items.append({"k": "Case", "dec": cur, "branches": [
-                    {"nid": v, "label": labels.get((cur, v), ""),
-                     "body": parse(v, M)} for v in outs]})
+                items.append(
+                    {
+                        "k": "Case",
+                        "dec": cur,
+                        "branches": [
+                            {"nid": v, "label": labels.get((cur, v), ""), "body": parse(v, M)}
+                            for v in outs
+                        ],
+                    }
+                )
                 cur = M
                 continue
             a, b = outs
             la, lb = labels.get((cur, a), ""), labels.get((cur, b), "")
+
             def is_f(x):
                 return str(x or "").strip().upper() in ("F", "否", "N", "FALSE")
+
             if is_f(la) and not is_f(lb):
                 left_child, right_child = a, b
             else:
                 left_child, right_child = b, a
-            items.append({"k": "If", "dec": cur, "lchild": left_child,
-                          "rchild": right_child, "left": parse(left_child, M),
-                          "right": parse(right_child, M)})
+            items.append(
+                {
+                    "k": "If",
+                    "dec": cur,
+                    "lchild": left_child,
+                    "rchild": right_child,
+                    "left": parse(left_child, M),
+                    "right": parse(right_child, M),
+                }
+            )
             cur = M
         return {"k": "Seq", "items": items}
 
     try:
-        root = str(data.get("start")) if data.get("start") and str(data.get("start")) in by_id else None
+        root = (
+            str(data.get("start"))
+            if data.get("start") and str(data.get("start")) in by_id
+            else None
+        )
         if root is None:
-            roots = [nid for nid in ids if not any(a in by_id and b == nid for a in ids for b in fwd[a])]
+            roots = [
+                nid for nid in ids if not any(a in by_id and b == nid for a in ids for b in fwd[a])
+            ]
             root = roots[0] if len(roots) == 1 else ids[0]
         b = parse(root, None)
         w, h = measure(b)
@@ -1156,7 +1273,7 @@ def _flow_custom_svg(data, has_title=False):
         return _canvas(left + right + 40, top + h + 24, "".join(out), "")
     except _FlowBad:
         return ""
-    except Exception:      # noqa: BLE001
+    except Exception:  # noqa: BLE001
         return ""
 
 
@@ -1223,7 +1340,7 @@ def draw_dtable(data, title=""):
         else:
             rv = list(rule or [])
             ra = []
-        _row = [str(x).strip() for x in rv][:len(conds)]
+        _row = [str(x).strip() for x in rv][: len(conds)]
         if len(_row) < len(conds):
             _row += ["-"] * (len(conds) - len(_row))
         vals.append(_row)
@@ -1258,7 +1375,7 @@ def draw_dtable(data, title=""):
         for _grp, _start, _count in cgroups:
             if _count < 2:
                 continue
-            _seg = _vals[_start:_start + _count]
+            _seg = _vals[_start : _start + _count]
             if sum(1 for v in _seg if v == "Y") == 1:
                 for _k in range(_start, _start + _count):
                     if _vals[_k] != "Y":
@@ -1303,62 +1420,71 @@ def draw_dtable(data, title=""):
     for grp, start, count in cgroups:
         gy = yc + start * row_h
         out.append(_ink_rect(x1, gy, group_w, count * row_h))
-        out.append(_fit_text(x1 + group_w / 2, gy + count * row_h / 2,
-                             _wrap_text(grp, 10), group_w - 10))
+        out.append(
+            _fit_text(x1 + group_w / 2, gy + count * row_h / 2, _wrap_text(grp, 10), group_w - 10)
+        )
     for i, row in enumerate(conds):
         ry = yc + i * row_h
         out.append(_ink_rect(x2, ry, item_w, row_h))
-        out.append(_fit_text(x2 + item_w / 2, ry + row_h / 2,
-                             _wrap_text(row["label"], 18), item_w - 10))
+        out.append(
+            _fit_text(x2 + item_w / 2, ry + row_h / 2, _wrap_text(row["label"], 18), item_w - 10)
+        )
         if i:
             out.append(_ink_line(x2, ry, total_w, ry))
         for j in range(len(rules)):
             rx = x3 + j * rule_w
             value = vals[j][i] if i < len(vals[j]) else ""
             value = {"—": "-", "–": "-", "－": "-"}.get(value, value)
-            out.append(_fit_text(rx + rule_w / 2, ry + row_h / 2, [value], rule_w - 6,
-                                 bold=True))
+            out.append(_fit_text(rx + rule_w / 2, ry + row_h / 2, [value], rule_w - 6, bold=True))
     # 动作
     out.append(_ink_line(0, yc, total_w, yc))
     out.append(_fit_text(x1 / 2, ya + act_h / 2, ["动作"], x1 - 8))
     for grp, start, count in agroups:
         gy = ya + start * row_h
         out.append(_ink_rect(x1, gy, group_w, count * row_h))
-        out.append(_fit_text(x1 + group_w / 2, gy + count * row_h / 2,
-                             _wrap_text(grp, 10), group_w - 10))
+        out.append(
+            _fit_text(x1 + group_w / 2, gy + count * row_h / 2, _wrap_text(grp, 10), group_w - 10)
+        )
     for i, row in enumerate(acts):
         ry = ya + i * row_h
         out.append(_ink_rect(x2, ry, item_w, row_h))
-        out.append(_fit_text(x2 + item_w / 2, ry + row_h / 2,
-                             _wrap_text(row["label"], 18), item_w - 10))
+        out.append(
+            _fit_text(x2 + item_w / 2, ry + row_h / 2, _wrap_text(row["label"], 18), item_w - 10)
+        )
         if i:
             out.append(_ink_line(x2, ry, total_w, ry))
         for j in range(len(rules)):
             if i in execs[j]:
                 rx = x3 + j * rule_w
-                out.append(_fit_text(rx + rule_w / 2, ry + row_h / 2, ["√"], rule_w - 6,
-                                     bold=True))
+                out.append(_fit_text(rx + rule_w / 2, ry + row_h / 2, ["√"], rule_w - 6, bold=True))
     out.append(_ink_line(0, ya, total_w, ya))
     legend_lines = []
     if 0 < len(rules) <= 12:
         for j in range(len(rules)):
             parts = []
             for _grp, start, count in cgroups:
-                seg = vals[j][start:start + count]
-                picked = [conds[i]["label"] for i in range(start, start + count)
-                          if i < len(vals[j]) and vals[j][i] == "Y"]
+                seg = vals[j][start : start + count]
+                picked = [
+                    conds[i]["label"]
+                    for i in range(start, start + count)
+                    if i < len(vals[j]) and vals[j][i] == "Y"
+                ]
                 if picked:
                     parts.append("+".join(picked))
                 elif seg and all(v == "-" for v in seg):
                     parts.append("（不关心）")
                 else:
-                    _ns = [conds[i]["label"] for i in range(start, start + count)
-                           if i < len(vals[j]) and vals[j][i] == "N"]
+                    _ns = [
+                        conds[i]["label"]
+                        for i in range(start, start + count)
+                        if i < len(vals[j]) and vals[j][i] == "N"
+                    ]
                     parts.append("、".join(_ns) + "不成立" if _ns else "（条件缺失）")
             done = [acts[i]["label"] for i in sorted(execs[j]) if i < len(acts)]
             legend_lines.append(
-                "规则 %d：%s → %s" % (j + 1, "；".join(parts),
-                                    "、".join(done) if done else "（无动作）"))
+                "规则 %d：%s → %s"
+                % (j + 1, "；".join(parts), "、".join(done) if done else "（无动作）")
+            )
     legend_h = len(legend_lines) * 18 + (10 if legend_lines else 0)
     note = str(data.get("note") or data.get("description") or data.get("说明") or "").strip()
     extra = 0
@@ -1376,7 +1502,8 @@ def draw_dtable(data, title=""):
             legend_svg.append(
                 f'<text x="10" y="{extra + total_h + 12 + i * 18:.1f}" '
                 f'font-size="12" fill="#111111" font-family="system-ui, sans-serif">'
-                f'{_esc(line)}</text>')
+                f"{_esc(line)}</text>"
+            )
         body = body + "".join(legend_svg)
     return _sheet(total_w, total_h + extra + legend_h, body, title)
 
@@ -1401,7 +1528,7 @@ def draw_flow(data, title=""):
     for (a, b, x1, y1, x2, y2, label), dy in zip(geom, slots):
         w1, h1 = sizes[a]
         w2, h2 = sizes[b]
-        if abs(y2 - y1) < 1:                     # 同一层：水平箭头
+        if abs(y2 - y1) < 1:  # 同一层：水平箭头
             body.append(_arrow(x1 + w1 / 2 + 4, y1, x2 - w2 / 2 - 6, y2, label))
         else:
             body.append(_orth_arrow(x1, y1 + h1 / 2, x2, y2 - h2 / 2, label, label_dy=dy))
@@ -1410,14 +1537,12 @@ def draw_flow(data, title=""):
         w, h = sizes[n["id"]]
         kind = (n.get("kind") or "process").strip().lower()
         if kind in ("start", "end", "起", "止"):
-            body.append(_box(x, y, w + 16, h, n["label"], n.get("color") or "green",
-                             shape="pill"))
+            body.append(_box(x, y, w + 16, h, n["label"], n.get("color") or "green", shape="pill"))
         elif kind in ("decision", "判断", "条件"):
             body.append(_diamond(x, y, w + 34, h + 18, n["label"], n.get("color")))
         elif kind in ("io", "input", "output", "输入", "输出", "输入输出", "inout"):
             # 输入/输出：矩形（不再画平行四边形）
-            body.append(_box(x, y, w + 18, h, n["label"], n.get("color"),
-                            shape="square"))
+            body.append(_box(x, y, w + 18, h, n["label"], n.get("color"), shape="square"))
         else:
             # 标准流程图：处理框是直角矩形（开始/结束才用圆角 pill）
             body.append(_box(x, y, w, h, n["label"], n.get("color"), shape="square"))
@@ -1426,15 +1551,15 @@ def draw_flow(data, title=""):
 
 # ---------------- 2b. 盒图（N-S 图） / PAD（问题分析图） ----------------
 
-NS_HEAD = 64        # 选择 / 分支的条件带高度（F/T 画在带内的左右三角形里）
-NS_ROW = 34         # 多分支的「值」那一行
-NS_COND = 34        # （保留）
-NS_LOOP_PAD = 34    # 循环体旁边留的回路条宽度
-NS_LOOP_COND = 42   # while / until 的条件带高度
+NS_HEAD = 64  # 选择 / 分支的条件带高度（F/T 画在带内的左右三角形里）
+NS_ROW = 34  # 多分支的「值」那一行
+NS_COND = 34  # （保留）
+NS_LOOP_PAD = 34  # 循环体旁边留的回路条宽度
+NS_LOOP_COND = 42  # while / until 的条件带高度
 
-PAD_BOX = 34        # PAD 单个处理框高度
-PAD_GAP = 9         # PAD 顺序结构之间的竖向间距
-PAD_HGAP = 30       # PAD 主线和右侧分支之间的距离
+PAD_BOX = 34  # PAD 单个处理框高度
+PAD_GAP = 9  # PAD 顺序结构之间的竖向间距
+PAD_HGAP = 30  # PAD 主线和右侧分支之间的距离
 
 
 def _wrap_text(label, per_line=20):
@@ -1449,7 +1574,7 @@ def _wrap_text(label, per_line=20):
             lines.append("")
             continue
         for i in range(0, len(para), per_line):
-            lines.append(para[i:i + per_line])
+            lines.append(para[i : i + per_line])
     return lines or [""]
 
 
@@ -1469,44 +1594,55 @@ def _fit_text(cx, cy, lines, w, color=INK, bold=False):
     for i, line in enumerate(lines):
         extra = ""
         if _label_len(line) > max(20.0, w - 10):
-            extra = (f' textLength="{max(20.0, w - 10):.1f}" '
-                     f'lengthAdjust="spacingAndGlyphs"')
+            extra = f' textLength="{max(20.0, w - 10):.1f}" lengthAdjust="spacingAndGlyphs"'
         weight = "600" if bold else "400"
         out.append(
             f'<text x="{cx:.1f}" y="{first + i * 18:.1f}" font-size="{FONT}" '
             f'font-weight="{weight}" fill="{color}" text-anchor="middle" '
             f'font-family="system-ui, -apple-system, Segoe UI, PingFang SC, '
-            f'Microsoft YaHei, sans-serif"{extra}>{_esc(line)}</text>')
+            f'Microsoft YaHei, sans-serif"{extra}>{_esc(line)}</text>'
+        )
     return "".join(out)
 
 
 def _sheet(w, h, body, title, margin=26):
     top = 46 if title else margin
     cw, ch = w + margin * 2, top + h + margin
-    return _canvas(cw, ch,
-                   f'<rect x="0" y="0" width="{cw:.0f}" height="{ch:.0f}" '
-                   f'fill="#ffffff"/>'
-                   f'<g transform="translate({margin},{top})">{body}</g>', title)
+    return _canvas(
+        cw,
+        ch,
+        f'<rect x="0" y="0" width="{cw:.0f}" height="{ch:.0f}" '
+        f'fill="#ffffff"/>'
+        f'<g transform="translate({margin},{top})">{body}</g>',
+        title,
+    )
 
 
 def _ink_rect(x, y, w, h):
-    return (f'<rect x="{x:.1f}" y="{y:.1f}" width="{w:.1f}" height="{h:.1f}" '
-            f'fill="#ffffff" stroke="{INK}" stroke-width="1.5"/>')
+    return (
+        f'<rect x="{x:.1f}" y="{y:.1f}" width="{w:.1f}" height="{h:.1f}" '
+        f'fill="#ffffff" stroke="{INK}" stroke-width="1.5"/>'
+    )
 
 
 def _ink_line(x1, y1, x2, y2):
-    return (f'<line x1="{x1:.1f}" y1="{y1:.1f}" x2="{x2:.1f}" y2="{y2:.1f}" '
-            f'stroke="{INK}" stroke-width="1.3"/>')
+    return (
+        f'<line x1="{x1:.1f}" y1="{y1:.1f}" x2="{x2:.1f}" y2="{y2:.1f}" '
+        f'stroke="{INK}" stroke-width="1.3"/>'
+    )
 
 
 def _ink_text(x, y, text, color=INK, bold=False, anchor="start"):
     weight = "600" if bold else "400"
-    return (f'<text x="{x:.1f}" y="{y:.1f}" font-size="{FONT}" font-weight="{weight}" '
-            f'fill="{color}" text-anchor="{anchor}" font-family="system-ui, sans-serif">'
-            f'{_esc(text)}</text>')
+    return (
+        f'<text x="{x:.1f}" y="{y:.1f}" font-size="{FONT}" font-weight="{weight}" '
+        f'fill="{color}" text-anchor="{anchor}" font-family="system-ui, sans-serif">'
+        f"{_esc(text)}</text>"
+    )
 
 
 # ---------------- 盒图（N-S 图） ----------------
+
 
 def _ns_steps(data):
     steps = data.get("steps")
@@ -1556,6 +1692,7 @@ def _ns_measure(node):
     lines = _wrap_text(node.get("label"))
     return max(100, min(440, _lines_w(lines) + 20)), _lines_h(lines)
 
+
 def _ns_draw_seq(steps, x, y, w, out):
     yy = y
     for step in steps or []:
@@ -1573,15 +1710,14 @@ def _ns_draw(node, x, y, w, h, out):
         half = w / 2
         sep = y + NS_HEAD
         out.append(_ink_line(x, sep, x + w, sep))
-        out.append(f'<polygon points="{x:.1f},{y:.1f} {x + w:.1f},{y:.1f} '
-                   f'{x + half:.1f},{sep:.1f}" fill="none" stroke="{INK}" '
-                   f'stroke-width="1.5"/>')
-        out.append(_fit_text(x + half, y + 22,
-                             _wrap_text(node.get("condition") or "", 24), w - 30))
-        out.append(_fit_text(x + w * 0.16, sep - 14, ["F"], w * 0.30,
-                             color=INK, bold=True))
-        out.append(_fit_text(x + w * 0.84, sep - 14, ["T"], w * 0.30,
-                             color=INK, bold=True))
+        out.append(
+            f'<polygon points="{x:.1f},{y:.1f} {x + w:.1f},{y:.1f} '
+            f'{x + half:.1f},{sep:.1f}" fill="none" stroke="{INK}" '
+            f'stroke-width="1.5"/>'
+        )
+        out.append(_fit_text(x + half, y + 22, _wrap_text(node.get("condition") or "", 24), w - 30))
+        out.append(_fit_text(x + w * 0.16, sep - 14, ["F"], w * 0.30, color=INK, bold=True))
+        out.append(_fit_text(x + w * 0.84, sep - 14, ["T"], w * 0.30, color=INK, bold=True))
         out.append(_ink_line(x + half, sep, x + half, y + h))
         _ns_draw_seq(node.get("else") or node.get("false") or [], x, sep, half, out)
         _ns_draw_seq(node.get("then") or node.get("true") or [], x + half, sep, half, out)
@@ -1591,11 +1727,14 @@ def _ns_draw(node, x, y, w, h, out):
         out.append(_ink_rect(x, y, w, h))
         sep = y + NS_HEAD
         out.append(_ink_line(x, sep, x + w, sep))
-        out.append(f'<polygon points="{x:.1f},{y:.1f} {x + w:.1f},{y:.1f} '
-                   f'{x + 2 * w / 3:.1f},{sep:.1f} {x + w / 3:.1f},{sep:.1f}" '
-                   f'fill="none" stroke="{INK}" stroke-width="1.5"/>')
-        out.append(_fit_text(x + w / 2, y + 22,
-                             _wrap_text(node.get("condition") or "", 24), w - 24))
+        out.append(
+            f'<polygon points="{x:.1f},{y:.1f} {x + w:.1f},{y:.1f} '
+            f'{x + 2 * w / 3:.1f},{sep:.1f} {x + w / 3:.1f},{sep:.1f}" '
+            f'fill="none" stroke="{INK}" stroke-width="1.5"/>'
+        )
+        out.append(
+            _fit_text(x + w / 2, y + 22, _wrap_text(node.get("condition") or "", 24), w - 24)
+        )
         n = max(1, len(branches))
         col = w / n
         by = sep + NS_ROW
@@ -1603,8 +1742,9 @@ def _ns_draw(node, x, y, w, h, out):
         for i, branch in enumerate(branches):
             cx = x + col * i
             value = str(branch.get("value") or branch.get("label") or (i + 1))
-            out.append(_fit_text(cx + col / 2, sep + NS_ROW / 2, [value], col,
-                                 color=INK, bold=True))
+            out.append(
+                _fit_text(cx + col / 2, sep + NS_ROW / 2, [value], col, color=INK, bold=True)
+            )
             if i:
                 out.append(_ink_line(cx, sep, cx, y + h))
             _ns_draw_seq(branch.get("body") or [], cx, by, col, out)
@@ -1615,8 +1755,14 @@ def _ns_draw(node, x, y, w, h, out):
         out.append(_ink_rect(x, y, w, h))
         out.append(_ink_line(x + m, body_top, x + w, body_top))
         out.append(_ink_line(x + m, body_top, x + m, y + h))
-        out.append(_fit_text(x + m + (w - m) / 2, y + NS_LOOP_COND / 2,
-                             _wrap_text(node.get("condition") or "", 18), w - m - 12))
+        out.append(
+            _fit_text(
+                x + m + (w - m) / 2,
+                y + NS_LOOP_COND / 2,
+                _wrap_text(node.get("condition") or "", 18),
+                w - m - 12,
+            )
+        )
         _ns_draw_seq(node.get("body") or [], x + m, body_top, w - m, out)
         return
     if kind in ("until", "直到型", "直到型循环"):
@@ -1627,19 +1773,27 @@ def _ns_draw(node, x, y, w, h, out):
         out.append(_ink_line(x2, y, x2, body_bottom))
         out.append(_ink_line(x, body_bottom, x2, body_bottom))
         _ns_draw_seq(node.get("body") or [], x, y, w - m, out)
-        out.append(_fit_text(x + (w - m) / 2, body_bottom + NS_LOOP_COND / 2,
-                             _wrap_text(node.get("condition") or "", 18), w - m - 12))
+        out.append(
+            _fit_text(
+                x + (w - m) / 2,
+                body_bottom + NS_LOOP_COND / 2,
+                _wrap_text(node.get("condition") or "", 18),
+                w - m - 12,
+            )
+        )
         return
     if kind in ("ref", "nested", "引用", "嵌套", "子图"):
-        out.append(f'<ellipse cx="{x + w / 2:.1f}" cy="{y + h / 2:.1f}" '
-                   f'rx="{w / 2 - 3:.1f}" ry="{h / 2 - 4:.1f}" fill="#ffffff" '
-                   f'stroke="{INK}" stroke-width="1.5"/>')
-        out.append(_fit_text(x + w / 2, y + h / 2,
-                             _wrap_text(node.get("label") or "", 16), w - 16))
+        out.append(
+            f'<ellipse cx="{x + w / 2:.1f}" cy="{y + h / 2:.1f}" '
+            f'rx="{w / 2 - 3:.1f}" ry="{h / 2 - 4:.1f}" fill="#ffffff" '
+            f'stroke="{INK}" stroke-width="1.5"/>'
+        )
+        out.append(_fit_text(x + w / 2, y + h / 2, _wrap_text(node.get("label") or "", 16), w - 16))
         return
     lines = _wrap_text(node.get("label"))
     out.append(_ink_rect(x, y, w, h))
     out.append(_fit_text(x + w / 2, y + h / 2, lines, w - 10))
+
 
 def draw_ns(data, title=""):
     steps = _ns_steps(data)
@@ -1653,6 +1807,7 @@ def draw_ns(data, title=""):
 
 
 # ---------------- PAD（问题分析图） ----------------
+
 
 def _pad_steps(data):
     steps = data.get("steps")
@@ -1692,8 +1847,7 @@ def _pad_measure(node):
         return cw + PAD_HGAP + max(tw, fw), th + PAD_GAP + ch + PAD_GAP + fh
     if kind in ("case", "multi", "多分支"):
         branches = node.get("branches") or []
-        values = [str(b.get("value") or b.get("label") or (i + 1))
-                  for i, b in enumerate(branches)]
+        values = [str(b.get("value") or b.get("label") or (i + 1)) for i, b in enumerate(branches)]
         lw = max([_label_len(v) for v in values] + [24])
         bx = lw + PAD_HGAP
         bw, bh = 0, 0
@@ -1756,17 +1910,30 @@ def _pad_draw(node, x, y, out):
         out.append(_ink_line(x, y, x, y + total_h))
         out.append(_ink_line(x + cw, cy + ch / 2, bx, y + th))
         out.append(_ink_line(x + cw, cy + ch / 2, bx, fy))
-        out.append(_ink_text(x + cw + PAD_HGAP * 0.4,
-                             (cy + ch / 2 + y + th) / 2 - 5, "T",
-                             color="#555a6b", bold=True, anchor="middle"))
-        out.append(_ink_text(x + cw + PAD_HGAP * 0.4,
-                             (cy + ch / 2 + fy) / 2 + 15, "F",
-                             color="#555a6b", bold=True, anchor="middle"))
+        out.append(
+            _ink_text(
+                x + cw + PAD_HGAP * 0.4,
+                (cy + ch / 2 + y + th) / 2 - 5,
+                "T",
+                color="#555a6b",
+                bold=True,
+                anchor="middle",
+            )
+        )
+        out.append(
+            _ink_text(
+                x + cw + PAD_HGAP * 0.4,
+                (cy + ch / 2 + fy) / 2 + 15,
+                "F",
+                color="#555a6b",
+                bold=True,
+                anchor="middle",
+            )
+        )
         return cw + PAD_HGAP + max(tw, fw), total_h
     if kind in ("case", "multi", "多分支"):
         branches = node.get("branches") or []
-        values = [str(b.get("value") or b.get("label") or (i + 1))
-                  for i, b in enumerate(branches)]
+        values = [str(b.get("value") or b.get("label") or (i + 1)) for i, b in enumerate(branches)]
         lw = max([_label_len(v) for v in values] + [24])
         bx = x + lw + PAD_HGAP
         yy = y
@@ -1857,10 +2024,14 @@ def _dot_plain(dot_src, timeout=15):
     if not _DOT_BIN:
         return ""
     try:
-        proc = subprocess.run([_DOT_BIN, "-Tplain"], input=dot_src.encode("utf-8"),
-                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                              timeout=timeout)
-    except Exception:               # noqa: BLE001
+        proc = subprocess.run(
+            [_DOT_BIN, "-Tplain"],
+            input=dot_src.encode("utf-8"),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            timeout=timeout,
+        )
+    except Exception:  # noqa: BLE001
         return ""
     if proc.returncode != 0:
         return ""
@@ -1869,8 +2040,10 @@ def _dot_plain(dot_src, timeout=15):
 
 def _polyline(points, color=LINE):
     pts = " ".join(f"{x:.1f},{y:.1f}" for x, y in points)
-    return (f'<polyline points="{pts}" fill="none" stroke="{color}" '
-            f'stroke-width="1.4" stroke-linejoin="round"/>')
+    return (
+        f'<polyline points="{pts}" fill="none" stroke="{color}" '
+        f'stroke-width="1.4" stroke-linejoin="round"/>'
+    )
 
 
 def _arrow_head(x, y, dx, dy, color=LINE):
@@ -1878,8 +2051,10 @@ def _arrow_head(x, y, dx, dy, color=LINE):
     size = 7.0
     left = (x - size * math.cos(ang - 0.42), y - size * math.sin(ang - 0.42))
     right = (x - size * math.cos(ang + 0.42), y - size * math.sin(ang + 0.42))
-    return (f'<polygon points="{x:.1f},{y:.1f} {left[0]:.1f},{left[1]:.1f} '
-            f'{right[0]:.1f},{right[1]:.1f}" fill="{color}" stroke="{color}"/>')
+    return (
+        f'<polygon points="{x:.1f},{y:.1f} {left[0]:.1f},{left[1]:.1f} '
+        f'{right[0]:.1f},{right[1]:.1f}" fill="{color}" stroke="{color}"/>'
+    )
 
 
 def _pick_label(lx, ly, text, rects, ignore=()):
@@ -1890,15 +2065,23 @@ def _pick_label(lx, ly, text, rects, ignore=()):
     """
     w = max(16.0, _label_len(str(text)) + 8)
     skip = set(ignore)
-    for ddx, ddy in ((0, 0), (0, -16), (0, 16), (-w, 0), (w, 0),
-                     (0, -30), (0, 30), (-w, -16), (w, -16)):
+    for ddx, ddy in (
+        (0, 0),
+        (0, -16),
+        (0, 16),
+        (-w, 0),
+        (w, 0),
+        (0, -30),
+        (0, 30),
+        (-w, -16),
+        (w, -16),
+    ):
         x, y = lx + ddx, ly + ddy
         hit = False
         for i, (x1, y1, x2, y2) in enumerate(rects):
             if i in skip:
                 continue
-            if (x + w / 2 > x1 and x - w / 2 < x2
-                    and y + 4 > y1 and y - 12 < y2):
+            if x + w / 2 > x1 and x - w / 2 < x2 and y + 4 > y1 and y - 12 < y2:
                 hit = True
                 break
         if not hit:
@@ -1908,11 +2091,13 @@ def _pick_label(lx, ly, text, rects, ignore=()):
 
 def _edge_label(x, y, text):
     w = max(16.0, _label_len(str(text)) + 8)
-    return (f'<rect x="{x - w / 2:.1f}" y="{y - 11:.1f}" width="{w:.1f}" height="16" '
-            f'fill="#ffffff"/>'
-            f'<text x="{x:.1f}" y="{y + 1:.1f}" font-size="12" fill="#5a6480" '
-            f'text-anchor="middle" font-family="system-ui, sans-serif">'
-            f'{_esc(text)}</text>')
+    return (
+        f'<rect x="{x - w / 2:.1f}" y="{y - 11:.1f}" width="{w:.1f}" height="16" '
+        f'fill="#ffffff"/>'
+        f'<text x="{x:.1f}" y="{y + 1:.1f}" font-size="12" fill="#5a6480" '
+        f'text-anchor="middle" font-family="system-ui, sans-serif">'
+        f"{_esc(text)}</text>"
+    )
 
 
 def _flow_svg(data):
@@ -1933,9 +2118,14 @@ def _flow_svg(data):
     for line in rows[1:]:
         parts = line.split()
         if parts and parts[0] == "node" and len(parts) >= 6:
-            geo.append({"x": float(parts[2]), "y": float(parts[3]),
-                        "w": float(parts[4]) * FLOW_PX,
-                        "h": float(parts[5]) * FLOW_PX})
+            geo.append(
+                {
+                    "x": float(parts[2]),
+                    "y": float(parts[3]),
+                    "w": float(parts[4]) * FLOW_PX,
+                    "h": float(parts[5]) * FLOW_PX,
+                }
+            )
     if len(geo) != len(raw_nodes):
         return ""
     for i, g in enumerate(geo):
@@ -1950,8 +2140,10 @@ def _flow_svg(data):
     for g in geo:
         g["cx"] = mx + g["x"] * FLOW_PX
         g["cy"] = my + (gh - g["y"]) * FLOW_PX
-    rects = [(g["cx"] - g["w"] / 2, g["cy"] - g["h"] / 2,
-              g["cx"] + g["w"] / 2, g["cy"] + g["h"] / 2) for g in geo]
+    rects = [
+        (g["cx"] - g["w"] / 2, g["cy"] - g["h"] / 2, g["cx"] + g["w"] / 2, g["cy"] + g["h"] / 2)
+        for g in geo
+    ]
     out = []
     for i, n in enumerate(raw_nodes):
         g = geo[i]
@@ -1959,26 +2151,34 @@ def _flow_svg(data):
         kind = str(n.get("kind") or "process").strip().lower()
         if kind in ("start", "end", "起", "止"):
             fill, stroke, tcolor = PALETTE["green"]
-            out.append(f'<rect x="{cx - w / 2:.1f}" y="{cy - h / 2:.1f}" width="{w:.1f}" '
-                       f'height="{h:.1f}" rx="{h / 2:.1f}" fill="{fill}" stroke="{stroke}" '
-                       f'stroke-width="1.6"/>')
+            out.append(
+                f'<rect x="{cx - w / 2:.1f}" y="{cy - h / 2:.1f}" width="{w:.1f}" '
+                f'height="{h:.1f}" rx="{h / 2:.1f}" fill="{fill}" stroke="{stroke}" '
+                f'stroke-width="1.6"/>'
+            )
             tw = w - 12
         elif kind in ("decision", "判断", "条件"):
             fill, stroke, tcolor = PALETTE["gold"]
-            out.append(f'<polygon points="{cx:.1f},{cy - h / 2:.1f} {cx + w / 2:.1f},{cy:.1f} '
-                       f'{cx:.1f},{cy + h / 2:.1f} {cx - w / 2:.1f},{cy:.1f}" '
-                       f'fill="{fill}" stroke="{stroke}" stroke-width="1.6"/>')
+            out.append(
+                f'<polygon points="{cx:.1f},{cy - h / 2:.1f} {cx + w / 2:.1f},{cy:.1f} '
+                f'{cx:.1f},{cy + h / 2:.1f} {cx - w / 2:.1f},{cy:.1f}" '
+                f'fill="{fill}" stroke="{stroke}" stroke-width="1.6"/>'
+            )
             tw = w * 0.72
         elif kind in ("io", "input", "output", "输入", "输出", "输入输出", "inout"):
             fill, stroke, tcolor = _color_of(n.get("color"))
             # 输入/输出：矩形（不再画平行四边形）
-            out.append(f'<rect x="{cx - w / 2:.1f}" y="{cy - h / 2:.1f}" width="{w:.1f}" '
-                       f'height="{h:.1f}" fill="{fill}" stroke="{stroke}" stroke-width="1.6"/>')
+            out.append(
+                f'<rect x="{cx - w / 2:.1f}" y="{cy - h / 2:.1f}" width="{w:.1f}" '
+                f'height="{h:.1f}" fill="{fill}" stroke="{stroke}" stroke-width="1.6"/>'
+            )
             tw = w - 18
         else:
             fill, stroke, tcolor = _color_of(n.get("color"))
-            out.append(f'<rect x="{cx - w / 2:.1f}" y="{cy - h / 2:.1f}" width="{w:.1f}" '
-                       f'height="{h:.1f}" fill="{fill}" stroke="{stroke}" stroke-width="1.6"/>')
+            out.append(
+                f'<rect x="{cx - w / 2:.1f}" y="{cy - h / 2:.1f}" width="{w:.1f}" '
+                f'height="{h:.1f}" fill="{fill}" stroke="{stroke}" stroke-width="1.6"/>'
+            )
             tw = w - 18
         out.append(_fit_text(cx, cy, _wrap_px(n.get("label"), tw), tw, color=tcolor))
     # ---- 用 Graphviz 自己算的走线（绕开节点），不再手工画折线 ----
@@ -2003,7 +2203,7 @@ def _flow_svg(data):
         if 4 + 2 * _n > len(_p):
             continue
         _pts = [(float(_p[4 + 2 * _k]), float(_p[5 + 2 * _k])) for _k in range(_n)]
-        _rest = _p[4 + 2 * _n:]
+        _rest = _p[4 + 2 * _n :]
         _lpos = None
         if len(_rest) >= 2:
             try:
@@ -2028,9 +2228,11 @@ def _flow_svg(data):
                     _ly = my + (gh - _lpos[1]) * FLOW_PX
                 else:
                     _lx, _ly = _tp[len(_tp) // 2]
-                out.append(f'<text x="{_lx:.1f}" y="{_ly - 8:.1f}" font-size="12" '
-                           f'fill="#5a6480" text-anchor="middle" '
-                           f'font-family="system-ui, sans-serif">{_esc(_label)}</text>')
+                out.append(
+                    f'<text x="{_lx:.1f}" y="{_ly - 8:.1f}" font-size="12" '
+                    f'fill="#5a6480" text-anchor="middle" '
+                    f'font-family="system-ui, sans-serif">{_esc(_label)}</text>'
+                )
         return _canvas(cw, ch, "".join(out), "")
 
     right_ch = mx + gw * FLOW_PX + 34
@@ -2149,13 +2351,17 @@ def _flow_svg(data):
             ga = geo[ia]
             sb = (ga["cx"], bottom(ia))
             dx = gb["cx"] - ga["cx"]
-            if is_decision(ia) and ((ia, ib) in forced_side
-                                    or abs(dx) > max(30.0, ga["w"] * 0.45)):
+            if is_decision(ia) and ((ia, ib) in forced_side or abs(dx) > max(30.0, ga["w"] * 0.45)):
                 if (ia, ib) in forced_side and abs(dx) < 30:
                     sx = ga["cx"] + ga["w"] / 2
                     jog = sx + 26
-                    pts = [(sx, ga["cy"]), (jog, ga["cy"]),
-                           (jog, tb[1] - 18), (gb["cx"], tb[1] - 18), tb]
+                    pts = [
+                        (sx, ga["cy"]),
+                        (jog, ga["cy"]),
+                        (jog, tb[1] - 18),
+                        (gb["cx"], tb[1] - 18),
+                        tb,
+                    ]
                     _draw_arrow(pts)
                     _label(sx + 14, ga["cy"] - 9, label, (ia,))
                 else:
@@ -2239,27 +2445,59 @@ def draw_graph(data, title=""):
         dist = math.hypot(dx, dy) or 1
         r1 = max(size[a]) / 2
         r2 = max(size[b]) / 2 + 6
-        body.append(_arrow(x1 + dx / dist * r1, y1 + dy / dist * r1,
-                           x2 - dx / dist * r2, y2 - dy / dist * r2, label))
+        body.append(
+            _arrow(
+                x1 + dx / dist * r1,
+                y1 + dy / dist * r1,
+                x2 - dx / dist * r2,
+                y2 - dy / dist * r2,
+                label,
+            )
+        )
     for n in nodes:
         x, y = pos[n["id"]]
         w, h = size[n["id"]]
-        body.append(_box(x, y, w, h, n["label"], n.get("color"),
-                         shape="circle" if n.get("kind") == "circle" else "rect"))
+        body.append(
+            _box(
+                x,
+                y,
+                w,
+                h,
+                n["label"],
+                n.get("color"),
+                shape="circle" if n.get("kind") == "circle" else "rect",
+            )
+        )
     return _canvas(width, height, "".join(body), title)
 
 
 # ---------------- 4. 数据流图（DFD）----------------
 DFD_NOTATIONS = {
     # Yourdon / DeMarco：加工画圆，数据存储左侧双竖线
-    "demarco": "demarco", "de marco": "demarco", "demarco-yourdon": "demarco",
-    "yourdon": "demarco", "yourdon-demarco": "demarco", "circle": "demarco",
-    "round": "demarco", "德马科": "demarco", "尤尔登": "demarco",
-    "教材": "demarco", "圆": "demarco", "圆形": "demarco",
+    "demarco": "demarco",
+    "de marco": "demarco",
+    "demarco-yourdon": "demarco",
+    "yourdon": "demarco",
+    "yourdon-demarco": "demarco",
+    "circle": "demarco",
+    "round": "demarco",
+    "德马科": "demarco",
+    "尤尔登": "demarco",
+    "教材": "demarco",
+    "圆": "demarco",
+    "圆形": "demarco",
     # Gane / Sarson：加工画圆角矩形，数据存储左侧单竖线
-    "gane": "gane", "gane-sarson": "gane", "sarson": "gane", "gane&sarson": "gane",
-    "ganeandsarson": "gane", "rounded": "gane", "roundrect": "gane",
-    "甘恩": "gane", "盖恩": "gane", "圆角": "gane", "圆角矩形": "gane",
+    "gane": "gane",
+    "gane-sarson": "gane",
+    "sarson": "gane",
+    "gane&sarson": "gane",
+    "ganeandsarson": "gane",
+    "rounded": "gane",
+    "roundrect": "gane",
+    "甘恩": "gane",
+    "盖恩": "gane",
+    "圆角": "gane",
+    "圆角矩形": "gane",
 }
 
 
@@ -2310,7 +2548,7 @@ def draw_dataflow(data, title=""):
     for (a, b, x1, y1, x2, y2, label), dy in zip(geom, slots):
         w1, h1 = sizes[a]
         w2, h2 = sizes[b]
-        if abs(y2 - y1) < 1:                       # 同一层：水平箭头
+        if abs(y2 - y1) < 1:  # 同一层：水平箭头
             body.append(_arrow(x1 + w1 / 2 + 4, y1, x2 - w2 / 2 - 6, y2, label))
         else:
             body.append(_orth_arrow(x1, y1 + h1 / 2, x2, y2 - h2 / 2, label, label_dy=dy))
@@ -2326,8 +2564,7 @@ def draw_dataflow(data, title=""):
             fill, stroke, text_color = _color_of(n.get("color") or "gray")
             left, right = x - (w + 24) / 2, x + (w + 24) / 2
             top, bottom = y - h / 2, y + h / 2
-            d = (f"M{left:.1f},{top:.1f} H{right:.1f} "
-                 f"M{left:.1f},{bottom:.1f} H{right:.1f}")
+            d = f"M{left:.1f},{top:.1f} H{right:.1f} M{left:.1f},{bottom:.1f} H{right:.1f}"
             if notation != "demarco":
                 d += f" M{left:.1f},{top:.1f} V{bottom:.1f}"
             body.append(
@@ -2335,16 +2572,17 @@ def draw_dataflow(data, title=""):
                 f'fill="{fill}" stroke="none"/>'
                 f'<path d="{d}" fill="none" stroke="{stroke}" stroke-width="1.8"/>'
                 f'<text x="{x:.1f}" y="{y + 4.5:.1f}" font-size="{FONT}" fill="{text_color}" '
-                f'text-anchor="middle" font-family="system-ui, sans-serif">{_esc(n["label"])}</text>')
+                f'text-anchor="middle" font-family="system-ui, sans-serif">{_esc(n["label"])}</text>'
+            )
         elif notation == "gane":
             # Gane/Sarson：加工画圆角矩形
-            body.append(_box(x, y, w + 20, h, n["label"], n.get("color") or "green",
-                             shape="rect"))
+            body.append(_box(x, y, w + 20, h, n["label"], n.get("color") or "green", shape="rect"))
         else:
             # Yourdon/DeMarco：加工画正圆（名字短了才画得下，提示词里已经要求短名）
             side = max(w + 20, h)
-            body.append(_box(x, y, side, side, n["label"], n.get("color") or "green",
-                             shape="circle"))
+            body.append(
+                _box(x, y, side, side, n["label"], n.get("color") or "green", shape="circle")
+            )
     return _canvas(max(width, 320), max(height, 220), "".join(body), title)
 
 
@@ -2372,8 +2610,10 @@ def draw_arch(data, title=""):
     for name, items in cols:
         row_w = len(items) * (box_w + gap) - gap
         if name:
-            body.append(f'<text x="{PAD:.1f}" y="{y + 17:.1f}" font-size="13" font-weight="600" '
-                        f'fill="{INK}" font-family="system-ui, sans-serif">{_esc(name)}</text>')
+            body.append(
+                f'<text x="{PAD:.1f}" y="{y + 17:.1f}" font-size="13" font-weight="600" '
+                f'fill="{INK}" font-family="system-ui, sans-serif">{_esc(name)}</text>'
+            )
         start_x = left + (width - left - PAD - row_w) / 2
         for i, item in enumerate(items):
             x = start_x + i * (box_w + gap) + box_w / 2
@@ -2388,44 +2628,172 @@ def draw_arch(data, title=""):
 
 
 # ---------------- 6. 时序图 ----------------
+def _actor_icon(cx, cy, r):
+    """时序图参与者小人：头、身体、手、腿。"""
+    return (
+        f'<circle cx="{cx:.1f}" cy="{cy - r * 0.55:.1f}" r="{r * 0.28:.1f}" '
+        f'fill="none" stroke="{INK}" stroke-width="2"/>'
+        f'<line x1="{cx:.1f}" y1="{cy - r * 0.27:.1f}" x2="{cx:.1f}" y2="{cy + r * 0.45:.1f}" '
+        f'stroke="{INK}" stroke-width="2"/>'
+        f'<line x1="{cx - r * 0.55:.1f}" y1="{cy + r * 0.02:.1f}" '
+        f'x2="{cx + r * 0.55:.1f}" y2="{cy + r * 0.02:.1f}" stroke="{INK}" stroke-width="2"/>'
+        f'<line x1="{cx:.1f}" y1="{cy + r * 0.45:.1f}" x2="{cx - r * 0.38:.1f}" y2="{cy + r * 0.95:.1f}" '
+        f'stroke="{INK}" stroke-width="2"/>'
+        f'<line x1="{cx:.1f}" y1="{cy + r * 0.45:.1f}" x2="{cx + r * 0.38:.1f}" y2="{cy + r * 0.95:.1f}" '
+        f'stroke="{INK}" stroke-width="2"/>'
+    )
+
+
 def draw_sequence(data, title=""):
-    actors = [str(a.get("label") if isinstance(a, dict) else a)
-              for a in (data.get("actors") or data.get("participants") or [])]
+    raw_actors = data.get("actors") or data.get("participants") or []
     messages = data.get("messages") or []
-    if not actors:
-        # 从消息里推参与者
-        for m in messages:
-            for key in ("from", "to"):
-                if isinstance(m, dict) and m.get(key) is not None and str(m[key]) not in actors:
-                    actors.append(str(m[key]))
+    actors = []
+    for i, a in enumerate(raw_actors):
+        if not isinstance(a, dict):
+            raise ValueError(
+                "sequence actors 必须是对象，并显式给 kind："
+                '人/部门/角色用 kind="actor"，'
+                "界面/控制/实体分别用 boundary|control|entity。"
+                f"当前收到的是字符串：{a!r}"
+            )
+        label = str(a.get("label") or a.get("name") or a.get("id") or f"actor{i + 1}")
+        key = str(a.get("id") or a.get("name") or label)
+        kind = str(a.get("kind") or a.get("stereotype") or "").strip().lower()
+        is_actor = a.get("is_actor") is True
+        aliases = {key, label, str(a.get("name") or "")}
+        kind = {
+            "boundary": "boundary",
+            "边界类": "boundary",
+            "边界": "boundary",
+            "control": "control",
+            "控制类": "control",
+            "控制": "control",
+            "entity": "entity",
+            "实体类": "entity",
+            "实体": "entity",
+            "actor": "actor",
+            "参与者": "actor",
+            "参与者（人）": "actor",
+            "person": "actor",
+            "human": "actor",
+            "小人": "actor",
+        }.get(kind, "")
+        if not kind and is_actor:
+            kind = "actor"
+        if not kind:
+            raise ValueError(
+                f"sequence 参与者“{label}”缺少 kind；必须显式标注："
+                '人/部门/角色用 kind="actor"，界面/控制/实体用 '
+                "boundary|control|entity。不再按名字猜。"
+            )
+        actors.append({"key": key, "label": label, "kind": kind, "aliases": aliases})
     if not actors:
         raise ValueError("actors 是空的，至少给两个参与者")
     actors = actors[:8]
-    col_gap = 150
-    width = PAD * 2 + col_gap * (len(actors) - 1) + 100
-    x_of = {a: PAD + 50 + i * col_gap for i, a in enumerate(actors)}
-    head_y = PAD + 40
-    top_y = head_y + 40
-    step_y = 54
-    height = top_y + step_y * max(1, len(messages)) + PAD
-
-    body = []
+    alias_of = {}
     for a in actors:
-        body.append(_box(x_of[a], head_y + 16, max(90, _label_len(a) + 30), 34, a, "blue"))
-        body.append(f'<line x1="{x_of[a]:.1f}" y1="{head_y + 34:.1f}" x2="{x_of[a]:.1f}" '
-                    f'y2="{height - PAD:.1f}" stroke="{LINE}" stroke-width="1.2" '
-                    f'stroke-dasharray="5 4"/>')
+        for alias in a["aliases"]:
+            if alias:
+                alias_of[alias] = a["key"]
+    if not alias_of:
+        raise ValueError("participants 没有可识别的名字")
+    first_idx, last_idx = {}, {}
     for i, m in enumerate(messages):
         if not isinstance(m, dict):
             continue
-        src, dst = str(m.get("from")), str(m.get("to"))
-        if src not in x_of or dst not in x_of:
+        for side in ("from", "to"):
+            key = alias_of.get(str(m.get(side) or ""))
+            if key:
+                first_idx.setdefault(key, i)
+                last_idx[key] = i
+    gap = max(160, max(_label_len(a["label"]) for a in actors) + 65)
+    width = PAD * 2 + gap * (len(actors) - 1) + 100
+    xs = {a["key"]: PAD + 50 + i * gap for i, a in enumerate(actors)}
+    head_cy = PAD + 44
+    use_bce = any(a["kind"] for a in actors)
+    top_y = head_cy + (70 if use_bce else 46)
+    step = 54
+    height = top_y + step * max(1, len(messages)) + PAD
+    body = []
+    for a in actors:
+        x = xs[a["key"]]
+        if a["kind"] == "actor":
+            body.append(_actor_icon(x, head_cy, 24))
+            body.append(
+                f'<text x="{x:.1f}" y="{head_cy + 47:.1f}" font-size="12" font-weight="600" '
+                f'fill="{INK}" text-anchor="middle" font-family="system-ui, sans-serif">'
+                f"{_esc(_clip(a['label'], 24))}</text>"
+            )
+        elif a["kind"]:
+            fill, stroke = {
+                "boundary": ("#eef4ff", "#6f8cc9"),
+                "control": ("#fff3dd", "#c49a4a"),
+                "entity": ("#eaf7ef", "#6fa883"),
+            }[a["kind"]]
+            body.append(_bce_icon(a["kind"], x, head_cy, 24, fill, stroke))
+            body.append(
+                f'<text x="{x:.1f}" y="{head_cy + 47:.1f}" font-size="12" font-weight="600" '
+                f'fill="{INK}" text-anchor="middle" font-family="system-ui, sans-serif">'
+                f"{_esc(_clip(a['label'], 24))}</text>"
+            )
+        else:
+            body.append(
+                _box(x, head_cy - 17, max(90, _label_len(a["label"]) + 30), 34, a["label"], "blue")
+            )
+        # 生命线只画到该参与者最后一次出现的消息，避免所有人拉到底部。
+        last = last_idx.get(a["key"])
+        end_y = (top_y + last * step + step) if last is not None else (top_y + 16)
+        end_y = min(end_y, height - PAD)
+        body.append(
+            f'<line x1="{x:.1f}" y1="{top_y - 7:.1f}" x2="{x:.1f}" '
+            f'y2="{end_y:.1f}" stroke="{LINE}" stroke-width="1.2" '
+            f'stroke-dasharray="5 4"/>'
+        )
+    # 激活条：按消息自动推算“收到请求 → 发出响应”的短段，不再让一条矩形贯穿全图。
+    spans = {a["key"]: [] for a in actors}
+    valid = [m for m in messages if isinstance(m, dict)]
+    for i, m in enumerate(valid):
+        dst = alias_of.get(str(m.get("to") or ""))
+        src = alias_of.get(str(m.get("from") or ""))
+        if dst in spans:
+            end = None
+            for j in range(i + 1, len(valid)):
+                if alias_of.get(str(valid[j].get("from") or "")) == dst:
+                    end = j
+                    break
+            spans[dst].append((i, end if end is not None else min(i + 1, len(valid) - 1)))
+        elif src in spans:
+            spans[src].append((i, i))
+    for who, intervals in spans.items():
+        if not intervals:
             continue
-        y = top_y + i * step_y
+        intervals.sort()
+        merged = []
+        for start, end in intervals:
+            if merged and start <= merged[-1][1] + 1:
+                merged[-1] = (merged[-1][0], max(merged[-1][1], end))
+            else:
+                merged.append((start, end))
+        for start, end in merged:
+            y1 = top_y + start * step - 12
+            y2 = top_y + end * step + 12
+            body.append(
+                f'<rect x="{xs[who] - 6:.1f}" y="{y1:.1f}" width="12" '
+                f'height="{max(18, y2 - y1):.1f}" rx="2" fill="#f3f6ff" '
+                f'stroke="#6f8cc9" stroke-width="1.2"/>'
+            )
+    for i, m in enumerate(messages):
+        if not isinstance(m, dict):
+            continue
+        src = alias_of.get(str(m.get("from") or ""))
+        dst = alias_of.get(str(m.get("to") or ""))
+        if not src or not dst or src == dst:
+            continue
+        y = top_y + i * step
         text = _clip(m.get("text") or m.get("label") or "", 26)
-        x1, x2 = x_of[src], x_of[dst]
-        body.append(_arrow(x1, y, x2, y, text, dashed=bool(m.get("dashed")),
-                           color="#5a6480"))
+        body.append(
+            _arrow(xs[src], y, xs[dst], y, text, dashed=bool(m.get("dashed")), color="#5a6480")
+        )
     return _canvas(width, height, "".join(body), title)
 
 
@@ -2448,26 +2816,40 @@ def draw_chart(data, title=""):
     if kind in ("pie", "donut", "饼", "饼图"):
         total = sum(v for _, v in pairs) or 1
         r, cx, cy = 110, PAD + 130, PAD + 150
-        colors = ["#ffb3c9", "#9fc6ff", "#a8e6c1", "#ffdf9e", "#c9b6ff",
-                  "#ffc29e", "#9fe6e6", "#e6b3d8"]
+        colors = [
+            "#ffb3c9",
+            "#9fc6ff",
+            "#a8e6c1",
+            "#ffdf9e",
+            "#c9b6ff",
+            "#ffc29e",
+            "#9fe6e6",
+            "#e6b3d8",
+        ]
         body, ang = [], -math.pi / 2
         for i, (label, value) in enumerate(pairs):
             sweep = 2 * math.pi * (value / total)
             x1, y1 = cx + r * math.cos(ang), cy + r * math.sin(ang)
             x2, y2 = cx + r * math.cos(ang + sweep), cy + r * math.sin(ang + sweep)
             large = 1 if sweep > math.pi else 0
-            body.append(f'<path d="M {cx} {cy} L {x1:.1f} {y1:.1f} A {r} {r} 0 {large} 1 '
-                        f'{x2:.1f} {y2:.1f} Z" fill="{colors[i % len(colors)]}" '
-                        f'stroke="#fff" stroke-width="2"/>')
+            body.append(
+                f'<path d="M {cx} {cy} L {x1:.1f} {y1:.1f} A {r} {r} 0 {large} 1 '
+                f'{x2:.1f} {y2:.1f} Z" fill="{colors[i % len(colors)]}" '
+                f'stroke="#fff" stroke-width="2"/>'
+            )
             ang += sweep
         lx = cx + r + 30
         for i, (label, value) in enumerate(pairs):
             ly = PAD + 60 + i * 24
-            body.append(f'<rect x="{lx}" y="{ly - 11}" width="12" height="12" rx="3" '
-                        f'fill="{colors[i % len(colors)]}"/>')
-            body.append(f'<text x="{lx + 20}" y="{ly}" font-size="13" fill="{INK}" '
-                        f'font-family="system-ui, sans-serif">{_esc(_clip(label, 16))}  '
-                        f'{value:g}</text>')
+            body.append(
+                f'<rect x="{lx}" y="{ly - 11}" width="12" height="12" rx="3" '
+                f'fill="{colors[i % len(colors)]}"/>'
+            )
+            body.append(
+                f'<text x="{lx + 20}" y="{ly}" font-size="13" fill="{INK}" '
+                f'font-family="system-ui, sans-serif">{_esc(_clip(label, 16))}  '
+                f"{value:g}</text>"
+            )
         width = lx + 220
         height = max(cy + r + PAD, PAD + 60 + len(pairs) * 24 + PAD)
         return _canvas(width, height, "".join(body), title)
@@ -2477,10 +2859,14 @@ def draw_chart(data, title=""):
     max_v = max(abs(v) for _, v in pairs) or 1
     body = []
     # 坐标轴
-    body.append(f'<line x1="{left}" y1="{top + chart_h}" x2="{left + chart_w}" '
-                f'y2="{top + chart_h}" stroke="{LINE}" stroke-width="1.4"/>')
-    body.append(f'<line x1="{left}" y1="{top}" x2="{left}" y2="{top + chart_h}" '
-                f'stroke="{LINE}" stroke-width="1.4"/>')
+    body.append(
+        f'<line x1="{left}" y1="{top + chart_h}" x2="{left + chart_w}" '
+        f'y2="{top + chart_h}" stroke="{LINE}" stroke-width="1.4"/>'
+    )
+    body.append(
+        f'<line x1="{left}" y1="{top}" x2="{left}" y2="{top + chart_h}" '
+        f'stroke="{LINE}" stroke-width="1.4"/>'
+    )
     if kind in ("line", "折线", "折线图"):
         step = chart_w / max(1, len(pairs) - 1) if len(pairs) > 1 else chart_w
         pts = []
@@ -2488,15 +2874,22 @@ def draw_chart(data, title=""):
             x = left + (i * step if len(pairs) > 1 else chart_w / 2)
             y = top + chart_h - (value / max_v) * (chart_h - 20)
             pts.append((x, y))
-        body.append('<polyline points="' + " ".join(f"{x:.1f},{y:.1f}" for x, y in pts) +
-                    '" fill="none" stroke="#d64570" stroke-width="2.4"/>')
+        body.append(
+            '<polyline points="'
+            + " ".join(f"{x:.1f},{y:.1f}" for x, y in pts)
+            + '" fill="none" stroke="#d64570" stroke-width="2.4"/>'
+        )
         for (x, y), (label, value) in zip(pts, pairs):
             body.append(f'<circle cx="{x:.1f}" cy="{y:.1f}" r="4" fill="#d64570"/>')
-            body.append(f'<text x="{x:.1f}" y="{top + chart_h + 20:.1f}" font-size="12" '
-                        f'fill="{INK}" text-anchor="middle" font-family="system-ui, sans-serif">'
-                        f'{_esc(_clip(label, 10))}</text>')
-            body.append(f'<text x="{x:.1f}" y="{y - 10:.1f}" font-size="11" fill="#6b6f80" '
-                        f'text-anchor="middle" font-family="system-ui, sans-serif">{value:g}</text>')
+            body.append(
+                f'<text x="{x:.1f}" y="{top + chart_h + 20:.1f}" font-size="12" '
+                f'fill="{INK}" text-anchor="middle" font-family="system-ui, sans-serif">'
+                f"{_esc(_clip(label, 10))}</text>"
+            )
+            body.append(
+                f'<text x="{x:.1f}" y="{y - 10:.1f}" font-size="11" fill="#6b6f80" '
+                f'text-anchor="middle" font-family="system-ui, sans-serif">{value:g}</text>'
+            )
     else:
         slot = chart_w / max(1, len(pairs))
         bar_w = min(56, slot * 0.6)
@@ -2504,13 +2897,19 @@ def draw_chart(data, title=""):
             x = left + slot * i + slot / 2
             h = (abs(value) / max_v) * (chart_h - 20)
             y = top + chart_h - h
-            body.append(f'<rect x="{x - bar_w / 2:.1f}" y="{y:.1f}" width="{bar_w:.1f}" '
-                        f'height="{h:.1f}" rx="6" fill="#9fc6ff" stroke="#3c73c4"/>')
-            body.append(f'<text x="{x:.1f}" y="{y - 8:.1f}" font-size="11" fill="#6b6f80" '
-                        f'text-anchor="middle" font-family="system-ui, sans-serif">{value:g}</text>')
-            body.append(f'<text x="{x:.1f}" y="{top + chart_h + 20:.1f}" font-size="12" '
-                        f'fill="{INK}" text-anchor="middle" font-family="system-ui, sans-serif">'
-                        f'{_esc(_clip(label, 10))}</text>')
+            body.append(
+                f'<rect x="{x - bar_w / 2:.1f}" y="{y:.1f}" width="{bar_w:.1f}" '
+                f'height="{h:.1f}" rx="6" fill="#9fc6ff" stroke="#3c73c4"/>'
+            )
+            body.append(
+                f'<text x="{x:.1f}" y="{y - 8:.1f}" font-size="11" fill="#6b6f80" '
+                f'text-anchor="middle" font-family="system-ui, sans-serif">{value:g}</text>'
+            )
+            body.append(
+                f'<text x="{x:.1f}" y="{top + chart_h + 20:.1f}" font-size="12" '
+                f'fill="{INK}" text-anchor="middle" font-family="system-ui, sans-serif">'
+                f"{_esc(_clip(label, 10))}</text>"
+            )
     return _canvas(left + chart_w + PAD, top + chart_h + 40 + PAD, "".join(body), title)
 
 
@@ -2522,8 +2921,12 @@ def draw_timeline(data, title=""):
     rows = []
     for it in items[:16]:
         if isinstance(it, dict):
-            rows.append((str(it.get("time") or it.get("date") or ""),
-                         _clip(it.get("text") or it.get("label") or "", 42)))
+            rows.append(
+                (
+                    str(it.get("time") or it.get("date") or ""),
+                    _clip(it.get("text") or it.get("label") or "", 42),
+                )
+            )
         else:
             rows.append(("", str(it)))
     step = 58
@@ -2531,18 +2934,25 @@ def draw_timeline(data, title=""):
     height = PAD * 2 + 40 + step * len(rows)
     line_x = PAD + 130
     body = []
-    body.append(f'<line x1="{line_x}" y1="{PAD + 40}" x2="{line_x}" y2="{height - PAD}" '
-                f'stroke="{LINE}" stroke-width="2" stroke-dasharray="6 5"/>')
+    body.append(
+        f'<line x1="{line_x}" y1="{PAD + 40}" x2="{line_x}" y2="{height - PAD}" '
+        f'stroke="{LINE}" stroke-width="2" stroke-dasharray="6 5"/>'
+    )
     for i, (when, text) in enumerate(rows):
         y = PAD + 50 + i * step
-        body.append(f'<circle cx="{line_x}" cy="{y}" r="6" fill="#d64570" '
-                    f'stroke="#fff" stroke-width="2"/>')
+        body.append(
+            f'<circle cx="{line_x}" cy="{y}" r="6" fill="#d64570" stroke="#fff" stroke-width="2"/>'
+        )
         if when:
-            body.append(f'<text x="{line_x - 20}" y="{y + 5}" font-size="13" font-weight="600" '
-                        f'fill="{INK}" text-anchor="end" font-family="system-ui, sans-serif">'
-                        f'{_esc(_clip(when, 12))}</text>')
-        body.append(f'<text x="{line_x + 22}" y="{y + 5}" font-size="13" fill="{INK}" '
-                    f'font-family="system-ui, sans-serif">{_esc(text)}</text>')
+            body.append(
+                f'<text x="{line_x - 20}" y="{y + 5}" font-size="13" font-weight="600" '
+                f'fill="{INK}" text-anchor="end" font-family="system-ui, sans-serif">'
+                f"{_esc(_clip(when, 12))}</text>"
+            )
+        body.append(
+            f'<text x="{line_x + 22}" y="{y + 5}" font-size="13" fill="{INK}" '
+            f'font-family="system-ui, sans-serif">{_esc(text)}</text>'
+        )
     return _canvas(width, height, "".join(body), title)
 
 
@@ -2562,7 +2972,6 @@ def _remember_svg(aid, svg):
     while len(_SVG_ORDER) > 200:
         old_aid = _SVG_ORDER.pop(0)
         _SVG_CACHE.pop(old_aid, None)
-
 
 
 # ---------------- Graphviz：布局交给专业工具 ----------------
@@ -2598,29 +3007,32 @@ def _inject_open_rects(svg, dot_src, prefix="_store_", notation="gane"):
         poly = re.search(r'<polygon[^>]*points="([^"]+)"', body)
         if not poly:
             return match.group(0)
-        nums = [float(v) for v in re.findall(r'-?\d+(?:\.\d+)?', poly.group(1))]
+        nums = [float(v) for v in re.findall(r"-?\d+(?:\.\d+)?", poly.group(1))]
         if len(nums) < 8:
             return match.group(0)
         xs, ys = nums[0::2], nums[1::2]
         left, right, top, bottom = min(xs), max(xs), min(ys), max(ys)
         if notation == "demarco":
             # DeMarco：两条平行横线，名字夹在两条线中间
-            path = (f'<path d="M{left:.1f},{top:.1f} H{right:.1f} '
-                    f'M{left:.1f},{bottom:.1f} H{right:.1f}" '
-                    'fill="none" stroke="#4b5563" stroke-width="1.8"/>')
+            path = (
+                f'<path d="M{left:.1f},{top:.1f} H{right:.1f} '
+                f'M{left:.1f},{bottom:.1f} H{right:.1f}" '
+                'fill="none" stroke="#4b5563" stroke-width="1.8"/>'
+            )
         else:
             # Gane：半开矩形（上、下、左三条边，右边开口）
-            path = (f'<path d="M{left:.1f},{top:.1f} H{right:.1f} '
-                    f'M{left:.1f},{top:.1f} V{bottom:.1f} '
-                    f'M{left:.1f},{bottom:.1f} H{right:.1f}" '
-                    'fill="none" stroke="#4b5563" stroke-width="1.8"/>')
+            path = (
+                f'<path d="M{left:.1f},{top:.1f} H{right:.1f} '
+                f"M{left:.1f},{top:.1f} V{bottom:.1f} "
+                f'M{left:.1f},{bottom:.1f} H{right:.1f}" '
+                'fill="none" stroke="#4b5563" stroke-width="1.8"/>'
+            )
         body = body.replace(poly.group(0), path, 1)
         changed += 1
         return head + body + tail
 
     svg = pattern.sub(fix, svg)
     return svg
-
 
 
 def _fix_hr_lines(svg):
@@ -2636,10 +3048,12 @@ def _fix_hr_lines(svg):
             return m.group(0)
         xs, ys = nums[0::2], nums[1::2]
         if max(ys) - min(ys) > 0.01:
-            return m.group(0)          # 不是横线，别碰
-        return (f'<line x1="{min(xs):.1f}" y1="{sum(ys) / len(ys):.1f}" '
-                f'x2="{max(xs):.1f}" y2="{sum(ys) / len(ys):.1f}" '
-                'stroke="#1f2023" stroke-width="1.1"/>')
+            return m.group(0)  # 不是横线，别碰
+        return (
+            f'<line x1="{min(xs):.1f}" y1="{sum(ys) / len(ys):.1f}" '
+            f'x2="{max(xs):.1f}" y2="{sum(ys) / len(ys):.1f}" '
+            'stroke="#1f2023" stroke-width="1.1"/>'
+        )
 
     return pattern.sub(repl, svg)
 
@@ -2651,7 +3065,7 @@ def _dot_svg(dot_src, timeout=15, engine="dot"):
     """
     args = []
     if "pin=true" in dot_src:
-        engine, args = "neato", ["-n2"]      # 坐标已在 DOT 里，只让 neato 连边
+        engine, args = "neato", ["-n2"]  # 坐标已在 DOT 里，只让 neato 连边
     binary = _DOT_BIN
     if engine != "dot":
         binary = shutil.which(engine) or _DOT_BIN
@@ -2659,14 +3073,18 @@ def _dot_svg(dot_src, timeout=15, engine="dot"):
         return ""
     try:
         with _DOT_LOCK:
-            proc = subprocess.run([binary, "-Tsvg", *args], input=dot_src.encode("utf-8"),
-                                  capture_output=True, timeout=timeout)
+            proc = subprocess.run(
+                [binary, "-Tsvg", *args],
+                input=dot_src.encode("utf-8"),
+                capture_output=True,
+                timeout=timeout,
+            )
         if proc.returncode != 0:
             err = proc.stderr.decode("utf-8", "ignore")[:300]
             print(f"[diagram] graphviz 报错（rc={proc.returncode}）：{err}", flush=True)
             return ""
         svg = proc.stdout.decode("utf-8", "ignore")
-    except Exception as exc:                 # noqa: BLE001
+    except Exception as exc:  # noqa: BLE001
         _LAST_DOT_ERROR = f"{type(exc).__name__}: {exc}"
         print(f"[diagram] graphviz 失败：{_LAST_DOT_ERROR}", flush=True)
         return ""
@@ -2692,8 +3110,12 @@ def _dot_colors(color):
 
 
 def _dot_label(text):
-    return (str(text if text is not None else "")
-            .replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n"))
+    return (
+        str(text if text is not None else "")
+        .replace("\\", "\\\\")
+        .replace('"', '\\"')
+        .replace("\n", "\\n")
+    )
 
 
 def _dot_graph(rankdir="TB", splines="ortho", nodesep=0.45, ranksep=0.6, pad=0.22):
@@ -2738,17 +3160,36 @@ def _dot_flow(data):
         kind = (n.get("kind") or "process").strip().lower()
         attrs = {"label": _dot_label(n["label"])}
         if kind in ("start", "end", "起", "止"):
-            attrs.update({"shape": "box", "style": "rounded,filled",
-                          "fillcolor": "#d8f3e0", "color": "#3f9a63",
-                          "fontcolor": "#1d5a36"})
+            attrs.update(
+                {
+                    "shape": "box",
+                    "style": "rounded,filled",
+                    "fillcolor": "#d8f3e0",
+                    "color": "#3f9a63",
+                    "fontcolor": "#1d5a36",
+                }
+            )
         elif kind in ("decision", "判断", "条件"):
-            attrs.update({"shape": "diamond", "style": "filled",
-                          "fillcolor": "#ffefc9", "color": "#c39327",
-                          "fontcolor": "#6b4d08", "margin": "0.04,0.02"})
+            attrs.update(
+                {
+                    "shape": "diamond",
+                    "style": "filled",
+                    "fillcolor": "#ffefc9",
+                    "color": "#c39327",
+                    "fontcolor": "#6b4d08",
+                    "margin": "0.04,0.02",
+                }
+            )
         elif kind in ("io", "input", "output", "输入", "输出", "输入输出", "inout"):
-            attrs.update({"shape": "box", "style": "filled",
-                          "fillcolor": "#ffffff", "color": "#9a9aae",
-                          "fontcolor": "#33333d"})
+            attrs.update(
+                {
+                    "shape": "box",
+                    "style": "filled",
+                    "fillcolor": "#ffffff",
+                    "color": "#9a9aae",
+                    "fontcolor": "#33333d",
+                }
+            )
         else:
             attrs.update(_dot_colors(n.get("color")))
         lines.append(f'  "n{i}" [{_dot_attr(attrs)}];')
@@ -2763,6 +3204,886 @@ def _dot_flow(data):
     return "\n".join(lines)
 
 
+def _pert_parts(data):
+    """把 PERT 活动表整理成 (节点列表, 活动列表)。
+
+    活动既接受 {name,from,to,duration}，也接受 {label,source,target,time}。
+    节点编号只用于显示，不要求连续。
+    """
+    raw = data.get("activities") or data.get("edges") or []
+    acts = []
+    seen = set()
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        a = item.get("from", item.get("source", item.get("start")))
+        b = item.get("to", item.get("target", item.get("end")))
+        if a is None or b is None:
+            continue
+        name = str(item.get("name") or item.get("label") or item.get("activity") or "").strip()
+        duration = item.get("duration", item.get("time"))
+        label = str(item.get("edge_label") or "").strip()
+        if not label:
+            label = name
+            if duration not in (None, ""):
+                label = (label + "\n" if label else "") + str(duration)
+        if not label:
+            label = str(a) + "–" + str(b)
+        acts.append(
+            {"from": str(a), "to": str(b), "name": name, "duration": duration, "label": label}
+        )
+        seen.add(str(a))
+        seen.add(str(b))
+    for n in data.get("nodes") or []:
+        nid = n.get("id") if isinstance(n, dict) else n
+        if nid is not None:
+            seen.add(str(nid))
+    # 按出现的端点补节点；纯节点表里有顺序就按顺序
+    nodes = [
+        str(n.get("id") if isinstance(n, dict) else n)
+        for n in (data.get("nodes") or [])
+        if n is not None
+    ]
+    for nid in seen:
+        if nid not in nodes:
+            nodes.append(nid)
+    return nodes, acts
+
+
+def _pert_num(value):
+    try:
+        value = float(value)
+    except (TypeError, ValueError):
+        return str(value)
+    if abs(value - round(value)) < 1e-9:
+        return str(int(round(value)))
+    return f"{value:.2f}".rstrip("0").rstrip(".")
+
+
+def _pert_times(nodes, acts):
+    """算 AOA 的时间参数：E(节点)、L(节点)、活动 ES/LS/总时差。"""
+    dur = {}
+    succ = {n: [] for n in nodes}
+    pred = {n: [] for n in nodes}
+    for i, a in enumerate(acts):
+        try:
+            d = float(a.get("duration") if a.get("duration") not in (None, "") else 0)
+        except (TypeError, ValueError):
+            d = 0.0
+        dur[i] = d
+        u, v = a["from"], a["to"]
+        succ.setdefault(u, [])
+        succ.setdefault(v, [])
+        pred.setdefault(u, [])
+        pred.setdefault(v, [])
+        succ[u].append((v, i))
+        pred[v].append((u, i))
+    indeg = {n: len(pred.get(n, [])) for n in nodes}
+    queue = [n for n in nodes if indeg.get(n, 0) == 0]
+    topo = []
+    while queue:
+        u = queue.pop(0)
+        topo.append(u)
+        for v, _ in succ.get(u, []):
+            indeg[v] -= 1
+            if indeg[v] == 0:
+                queue.append(v)
+    if len(topo) != len(nodes):
+        return None
+    E = {n: 0.0 for n in nodes}
+    for u in topo:
+        for v, i in succ.get(u, []):
+            E[v] = max(E[v], E[u] + dur[i])
+    end = max(E.values()) if E else 0.0
+    L = {n: end for n in nodes}
+    for u in reversed(topo):
+        if succ.get(u):
+            L[u] = min(L[v] - dur[i] for v, i in succ[u])
+    out = {}
+    for i, a in enumerate(acts):
+        es = E.get(a["from"], 0.0)
+        ls = L.get(a["to"], end) - dur[i]
+        out[i] = (es, ls, ls - es)
+    return out
+
+
+def _pert_auto_aoa(dependencies):
+    """把任务表排成最简单的双代号网络：能靠合并节点表达依赖就不用虚活动。
+
+    事件节点 = 一组“紧前任务集合”。任务 X 从 node(preds(X)) 出发，
+    终点挂在 node(preds(S))（S 是 X 的后继）；只有当一个任务同时有多个
+    后继、且这些后继的紧前集合不同时，才必须用虚活动——这种情况返回 None，
+    让调用方退回手动 activities。
+
+    返回 {"nodes": [...], "activities": [...]} 或 None。
+    """
+    deps = [d for d in dependencies or [] if isinstance(d, dict)]
+    if not deps:
+        return None
+    preds, dur = {}, {}
+    for d in deps:
+        task = str(d.get("task") or d.get("name") or "").strip()
+        if not task:
+            return None
+        preds[task] = frozenset(
+            str(x).strip()
+            for x in (d.get("preds") or d.get("predecessors") or [])
+            if str(x).strip()
+        )
+        try:
+            dur[task] = float(d.get("duration", d.get("time")))
+        except (TypeError, ValueError):
+            return None
+    tasks = set(preds)
+    if any(p not in tasks for ps in preds.values() for p in ps):
+        return None
+    succ = {t: [] for t in tasks}
+    for t, ps in preds.items():
+        for p in ps:
+            succ[p].append(t)
+
+    node_of = {}
+    nodes = []
+
+    def node_for(pset):
+        if pset not in node_of:
+            node_of[pset] = str(len(node_of) + 1)
+            nodes.append(node_of[pset])
+        return node_of[pset]
+
+    node_for(frozenset())  # 唯一源点
+    sink_pset = frozenset()  # 占位，最后再建汇点
+    pending = []
+    acts = []
+    for t in sorted(tasks):
+        succs = succ[t]
+        if not succs:
+            pending.append(t)
+            continue
+        end_psets = {preds[s] for s in succs}
+        if len(end_psets) > 1:
+            return None  # 必须用虚活动
+        end_pset = next(iter(end_psets))
+        acts.append(
+            {"name": t, "from": node_for(preds[t]), "to": node_for(end_pset), "duration": dur[t]}
+        )
+    if pending:
+        sink = str(len(nodes) + 1)
+        nodes.append(sink)
+        for t in pending:
+            acts.append({"name": t, "from": node_for(preds[t]), "to": sink, "duration": dur[t]})
+    seen = set()
+    for a in acts:
+        key = (a["from"], a["to"])
+        if key in seen:
+            return None  # 同一对节点重复，需要虚活动
+        seen.add(key)
+    return {"nodes": nodes, "activities": acts}
+
+
+def _dot_pert(data):
+    nodes, acts = _pert_parts(data)
+    if not acts:
+        return ""
+    times = _pert_times(nodes, acts)
+    crit = {str(x) for x in (data.get("critical_path") or data.get("critical") or [])}
+    lines = [
+        "digraph PERT {",
+        '  graph [rankdir=LR, bgcolor="transparent", splines=polyline, nodesep=0.5, '
+        'ranksep=1.05, pad=0.3, fontname="' + DOT_FONT + '"];',
+        '  node [shape=circle, style="filled", fillcolor="#ffffff", color="#8b8f9c", '
+        'fontcolor="#252a35", fontname="' + DOT_FONT + '", fontsize=14, penwidth=1.6, '
+        "fixedsize=true, width=0.62, height=0.62];",
+        '  edge [color="#c08a00", penwidth=1.9, arrowsize=0.85, fontcolor="#7a5b00", '
+        'fontname="' + DOT_FONT + '", fontsize=12];',
+    ]
+    for nid in nodes:
+        lines.append(f'  "{_dot_label(nid)}" [label="{_dot_label(nid)}"];')
+    for i, act in enumerate(acts):
+        if times is not None:
+            es, ls, tf = times[i]
+            # 黑板/教材常见写法：第一行「活动名(总时差)」，第二行「工期 (ES, LS)」。
+            # 工期 0 的是虚活动：模型有时顺手起名 d1/d2/d3，统一显示成「虚活动」。
+            name = "虚活动" if act["duration"] <= 1e-9 else act["name"]
+            detail = f"{_pert_num(act['duration'])} ({_pert_num(es)}, {_pert_num(ls)})"
+            label = f"{name}({_pert_num(tf)})\n{detail}" if name else detail
+        else:
+            label = act["label"]
+        attrs = {"label": _dot_label(label)}
+        if act["duration"] <= 1e-9:
+            # 虚活动用虚线箭线表示（教材惯例：只传依赖、不耗资源）
+            attrs["style"] = "dashed"
+        if act["name"] in crit:
+            attrs.update({"color": "#d64570", "fontcolor": "#a11f44", "penwidth": "2.8"})
+        lines.append(
+            f'  "{_dot_label(act["from"])}" -> "{_dot_label(act["to"])}" [{_dot_attr(attrs)}];'
+        )
+    lines.append("}")
+    return "\n".join(lines)
+
+
+def draw_pert(data, title=""):
+    """PERT/双代号网络图：圆形事件节点 + 箭线活动。"""
+    dot_src = _dot_pert(data)
+    return _dot_svg(dot_src) if dot_src else ""
+
+
+def _sw_wrap(text, limit=12):
+    text = str(text or "").strip()
+    if not text:
+        return []
+    out = []
+    while len(text) > limit:
+        out.append(text[:limit])
+        text = text[limit:]
+    if text:
+        out.append(text)
+    return out
+
+
+def _sw_parts(data):
+    raw_lanes = data.get("lanes") or []
+    lanes = []
+    for i, lane in enumerate(raw_lanes):
+        if isinstance(lane, dict):
+            key = str(lane.get("id") or lane.get("key") or lane.get("label") or i + 1)
+            label = str(lane.get("label") or lane.get("name") or key)
+        else:
+            key = label = str(lane)
+        lanes.append({"id": key, "label": label})
+    if not lanes:
+        raise ValueError("activity 需要 lanes 数组，泳道数量按题目给，不固定三条")
+    lookup = {}
+    for lane in lanes:
+        lookup[lane["id"]] = lane["id"]
+        lookup[lane["label"]] = lane["id"]
+    raw_nodes = data.get("nodes") or []
+    nodes = []
+    by_id = {}
+    for i, raw in enumerate(raw_nodes):
+        if not isinstance(raw, dict):
+            continue
+        nid = str(raw.get("id") or f"n{i + 1}")
+        lane = lookup.get(str(raw.get("lane") or raw.get("swimlane") or ""))
+        if lane is None:
+            lane = lanes[0]["id"]
+        kind = str(raw.get("kind") or "action").lower()
+        kind = {
+            "开始": "start",
+            "初始": "start",
+            "结束": "end",
+            "终止": "end",
+            "判断": "decision",
+            "条件": "decision",
+            "菱形": "decision",
+            "分叉": "fork",
+            "汇合": "join",
+        }.get(kind, kind)
+        if kind not in ("start", "end", "action", "decision", "fork", "join"):
+            kind = "action"
+        node = {
+            "id": nid,
+            "lane": lane,
+            "label": str(raw.get("label") or ""),
+            "kind": kind,
+            "row": raw.get("row"),
+            "span": max(1, int(raw.get("span") or 2)),
+        }
+        nodes.append(node)
+        by_id[nid] = node
+    if not nodes:
+        raise ValueError("activity 需要 nodes 数组")
+    edges = []
+    for raw in data.get("edges") or []:
+        if not isinstance(raw, dict):
+            continue
+        a, b = raw.get("from"), raw.get("to")
+        if a is None or b is None:
+            continue
+        if str(a) not in by_id or str(b) not in by_id:
+            continue
+        via = []
+        for point in raw.get("via") or []:
+            if isinstance(point, dict):
+                try:
+                    via.append((float(point.get("x")), float(point.get("y"))))
+                except (TypeError, ValueError):
+                    pass
+            elif isinstance(point, (list, tuple)) and len(point) >= 2:
+                try:
+                    via.append((float(point[0]), float(point[1])))
+                except (TypeError, ValueError):
+                    pass
+        edges.append(
+            {"from": str(a), "to": str(b), "label": str(raw.get("label") or ""), "via": via}
+        )
+    # 用拓扑层级自动排行；显式 row 优先
+    indeg = {n["id"]: 0 for n in nodes}
+    nxt = {n["id"]: [] for n in nodes}
+    for e in edges:
+        nxt[e["from"]].append(e["to"])
+        indeg[e["to"]] += 1
+    queue = [nid for nid, d in indeg.items() if d == 0]
+    level = {n["id"]: 0 for n in nodes}
+    order = []
+    seen = 0
+    while queue:
+        u = queue.pop(0)
+        order.append(u)
+        seen += 1
+        for v in nxt[u]:
+            level[v] = max(level[v], level[u] + 1)
+            indeg[v] -= 1
+            if indeg[v] == 0:
+                queue.append(v)
+    if seen != len(nodes):
+        level = {n["id"]: i for i, n in enumerate(nodes)}
+        order = [n["id"] for n in nodes]
+    preds = {n["id"]: [] for n in nodes}
+    for edge in edges:
+        preds[edge["to"]].append(edge["from"])
+    # 判断框的两个分支目标对齐到同一行，避免一条分支被拓扑层级推到下一行
+    for nid in order:
+        candidates = [level[p] + 1 for p in preds[nid]]
+        if not candidates:
+            continue
+        if any(by_id[p]["kind"] == "decision" for p in preds[nid]):
+            level[nid] = min(candidates)
+        else:
+            level[nid] = max(candidates)
+    for n in nodes:
+        try:
+            n["row"] = int(n["row"]) if n["row"] is not None else level[n["id"]]
+        except (TypeError, ValueError):
+            n["row"] = level[n["id"]]
+    # 同一泳道同一行不能叠两个节点：后面的分支顺序下移
+    used = {}
+    for n in nodes:
+        key = (n["lane"], n["row"])
+        if key in used:
+            used[key] += 1
+            n["row"] += used[key]
+        else:
+            used[key] = 0
+    return lanes, nodes, edges, by_id
+
+
+def _sw_svg(data, title=""):
+    lanes, nodes, edges, by_id = _sw_parts(data)
+    lane_w = 320
+    left = 28
+    header = 94
+    row_h = 118
+    max_row = max(n["row"] for n in nodes)
+    width = left * 2 + lane_w * len(lanes)
+    height = header + (max_row + 1) * row_h + 58
+    lane_x = {lane["id"]: left + i * lane_w for i, lane in enumerate(lanes)}
+    colors = [
+        ("#eef6ff", "#c9def1"),
+        ("#fff8e9", "#ecd7b8"),
+        ("#edf8f1", "#c7e2d2"),
+        ("#f6efff", "#d9c9ef"),
+        ("#fff1f2", "#ecc7d1"),
+    ]
+    parts = [
+        f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" viewBox="0 0 {width} {height}">',
+        '<defs><marker id="swarrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#3b3f4a"/></marker>',
+        '<style>text{font-family:"Noto Sans CJK SC","Microsoft YaHei","PingFang SC",sans-serif;fill:#22252b}'
+        ".swlane{stroke:#b8c3d1;stroke-width:1.4}.swbox{fill:#fff;stroke:#3f4450;stroke-width:1.9;rx:10}"
+        ".swdia{fill:#fff3cf;stroke:#d79a26;stroke-width:2}.swline{fill:none;stroke:#3b3f4a;stroke-width:2;marker-end:url(#swarrow);stroke-linejoin:round}"
+        ".swsmall{font-size:15px;fill:#555b68}</style></defs>",
+    ]
+    for i, lane in enumerate(lanes):
+        fill, stroke = colors[i % len(colors)]
+        x = lane_x[lane["id"]]
+        parts.append(
+            f'<rect x="{x}" y="{header}" width="{lane_w}" height="{height - header - 24}" fill="{fill}" class="swlane"/>'
+        )
+        parts.append(
+            f'<rect x="{x}" y="{header}" width="{lane_w}" height="38" fill="{stroke}" class="swlane"/>'
+        )
+        parts.append(
+            f'<text x="{x + lane_w / 2}" y="{header + 26}" text-anchor="middle" font-size="18" font-weight="700">{_esc(lane["label"])}</text>'
+        )
+        parts.append(f'<line x1="{x}" y1="{header}" x2="{x}" y2="{height - 24}" class="swlane"/>')
+    parts.append(
+        f'<line x1="{left}" y1="{header}" x2="{width - left}" y2="{header}" class="swlane"/>'
+    )
+    pos = {}
+    for n in nodes:
+        x = lane_x[n["lane"]] + lane_w / 2
+        y = header + 38 + 56 + n["row"] * row_h
+        w = 260 if n["kind"] == "action" else 150 if n["kind"] == "decision" else 60
+        h = 56 if n["kind"] == "action" else 88 if n["kind"] == "decision" else 60
+        if n["kind"] in ("fork", "join"):
+            # fork/join 从所在泳道左边界向右跨 span 条泳道
+            x = lane_x[n["lane"]] + lane_w * n["span"] / 2
+            w = lane_w * n["span"] - 70
+            h = 12
+        pos[n["id"]] = {"x": x, "y": y, "w": w, "h": h, "node": n}
+    for e in edges:
+        a, b = pos[e["from"]], pos[e["to"]]
+        ax = a["x"]
+        ay = a["y"] + (a["h"] / 2 if a["node"]["kind"] not in ("fork", "join") else 0)
+        bx = b["x"]
+        by = b["y"] - (b["h"] / 2 if b["node"]["kind"] not in ("fork", "join") else 0)
+        if a["node"]["row"] == b["node"]["row"]:
+            # 同一行的跨泳道/同泳道先走水平直线，不能绕右侧回环
+            sy = a["y"]
+            if bx >= ax:
+                sx = ax + a["w"] / 2
+                tx = bx - b["w"] / 2
+            else:
+                sx = ax - a["w"] / 2
+                tx = bx + b["w"] / 2
+            pts = [(sx, sy), (tx, sy)]
+        elif a["node"]["lane"] == b["node"]["lane"] and b["node"]["row"] > a["node"]["row"] + 1:
+            # 同泳道跨过中间节点：从泳道右侧绕行，避免箭头穿框/指错
+            side = lane_x[a["node"]["lane"]] + lane_w - 20
+            pts = [(ax, ay), (side, ay), (side, by), (bx, by)]
+        elif e.get("via"):
+            pts = [(ax, ay)] + e["via"] + [(bx, by)]
+        elif abs(ax - bx) < 2 and by > ay:
+            pts = [(ax, ay), (bx, by)]
+        elif by <= ay:
+            right = max(ax, bx) + 24
+            pts = [
+                (ax, ay),
+                (ax, ay + 24),
+                (right, ay + 24),
+                (right, by - 24),
+                (bx, by - 24),
+                (bx, by),
+            ]
+        else:
+            mid = (ay + by) / 2
+            pts = [(ax, ay), (ax, mid), (bx, mid), (bx, by)]
+        d = "M" + " L".join(f"{x:.1f},{y:.1f}" for x, y in pts)
+        parts.append(f'<path d="{d}" class="swline"/>')
+        if e["label"]:
+            parts.append(
+                f'<text x="{(ax + bx) / 2}" y="{(ay + by) / 2 - 6}" text-anchor="middle" class="swsmall">{_esc(e["label"])}</text>'
+            )
+    for n in nodes:
+        p = pos[n["id"]]
+        x, y, w, h = p["x"], p["y"], p["w"], p["h"]
+        if n["kind"] == "start":
+            parts.append(f'<circle cx="{x}" cy="{y}" r="18" fill="#22252b"/>')
+        elif n["kind"] == "end":
+            parts.append(
+                f'<circle cx="{x}" cy="{y}" r="21" fill="none" stroke="#22252b" stroke-width="2.6"/>'
+            )
+            parts.append(f'<circle cx="{x}" cy="{y}" r="10" fill="#22252b"/>')
+        elif n["kind"] == "decision":
+            parts.append(
+                f'<polygon points="{x},{y - h / 2} {x + w / 2},{y} {x},{y + h / 2} {x - w / 2},{y}" class="swdia"/>'
+            )
+            lines = _sw_wrap(n["label"], 9)
+            sy = y - (len(lines) - 1) * 9 + 5
+            for j, line in enumerate(lines):
+                parts.append(
+                    f'<text x="{x}" y="{sy + j * 18}" text-anchor="middle" font-size="16">{_esc(line)}</text>'
+                )
+        elif n["kind"] in ("fork", "join"):
+            parts.append(
+                f'<rect x="{x - w / 2}" y="{y - h / 2}" width="{w}" height="{h}" rx="3" fill="#222b3a"/>'
+            )
+        else:
+            parts.append(
+                f'<rect x="{x - w / 2}" y="{y - h / 2}" width="{w}" height="{h}" class="swbox"/>'
+            )
+            lines = _sw_wrap(n["label"], 12)
+            sy = y - (len(lines) - 1) * 9 + 5
+            for j, line in enumerate(lines):
+                parts.append(
+                    f'<text x="{x}" y="{sy + j * 19}" text-anchor="middle" font-size="16">{_esc(line)}</text>'
+                )
+    parts.append("</svg>")
+    return "".join(parts)
+
+
+def _uml_quote(text):
+    return str(text or "").replace("\\", "\\\\").replace('"', '\\"').replace("\n", " ")
+
+
+def _plantuml_render(code):
+    import subprocess
+
+    if not shutil.which("java"):
+        raise RuntimeError("java not found")
+    proc = subprocess.run(
+        ["java", "-jar", "/opt/plantuml.jar", "-charset", "UTF-8", "-tsvg", "-pipe"],
+        input=code,
+        text=True,
+        capture_output=True,
+        timeout=40,
+    )
+    if proc.returncode != 0 or "<svg" not in proc.stdout:
+        raise RuntimeError((proc.stderr or proc.stdout or "plantuml failed")[:500])
+    return proc.stdout
+
+
+def _mermaid_render(code):
+    import os
+    import tempfile
+
+    node = shutil.which("node")
+    if not node:
+        raise RuntimeError("node not found")
+    script = "/opt/uml-render/render_mermaid.mjs"
+    if not os.path.exists(script) or not os.path.exists("/root/mermaid.min.js"):
+        raise RuntimeError("mermaid renderer not installed")
+    with tempfile.TemporaryDirectory(prefix="mermaid-") as tmp:
+        src = os.path.join(tmp, "diagram.mmd")
+        out = os.path.join(tmp, "diagram.svg")
+        with open(src, "w", encoding="utf-8") as fh:
+            fh.write(code)
+        proc = subprocess.run([node, script, src, out], text=True, capture_output=True, timeout=40)
+        if proc.returncode != 0 or not os.path.exists(out):
+            raise RuntimeError((proc.stderr or proc.stdout or "mermaid failed")[:500])
+        with open(out, encoding="utf-8") as fh:
+            svg = fh.read()
+    if "<svg" not in svg:
+        raise RuntimeError("mermaid returned no svg")
+    return svg
+
+
+def _plantuml_usecase_svg(data, title=""):
+    raw_actors = data.get("actors") or data.get("participants") or []
+    raw_cases = data.get("usecases") or data.get("cases") or data.get("nodes") or []
+    raw_rels = data.get("relations") or data.get("edges") or []
+    actors, cases = [], []
+    for i, item in enumerate(raw_actors):
+        if isinstance(item, dict):
+            key = str(item.get("id") or item.get("name") or item.get("label") or f"a{i + 1}")
+            label = str(item.get("label") or item.get("name") or key)
+        else:
+            key = label = str(item)
+        actors.append((key, label))
+    for i, item in enumerate(raw_cases):
+        if isinstance(item, dict):
+            key = str(item.get("id") or item.get("name") or item.get("label") or f"u{i + 1}")
+            label = str(item.get("label") or item.get("name") or key)
+        else:
+            key = label = str(item)
+        cases.append((key, label))
+    if not cases:
+        raise ValueError("usecase 需要 usecases")
+    alias = {}
+    lines = [
+        "@startuml",
+        "left to right direction",
+        "skinparam backgroundColor #FFFFFF",
+        'skinparam defaultFontName "Noto Sans CJK SC"',
+        "skinparam shadowing false",
+    ]
+    if title:
+        lines.append(f"title {_uml_quote(title)}")
+    for i, (key, label) in enumerate(actors, 1):
+        aid = f"A{i}"
+        alias[key] = aid
+        alias[label] = aid
+        lines.append(f'actor "{_uml_quote(label)}" as {aid}')
+    system = str(data.get("system") or data.get("system_name") or "系统")
+    lines.append(f'rectangle "{_uml_quote(system)}" {{')
+    for i, (key, label) in enumerate(cases, 1):
+        uid = f"U{i}"
+        alias[key] = uid
+        alias[label] = uid
+        lines.append(f'  usecase "{_uml_quote(label)}" as {uid}')
+    lines.append("}")
+    for raw in raw_rels:
+        if not isinstance(raw, dict):
+            continue
+        a = alias.get(str(raw.get("from")))
+        b = alias.get(str(raw.get("to")))
+        if not a or not b:
+            continue
+        kind = str(raw.get("type") or raw.get("kind") or raw.get("label") or "").lower()
+        if "include" in kind or "包含" in kind:
+            lines.append(f"{a} ..> {b} : <<include>>")
+        elif "extend" in kind or "扩展" in kind:
+            lines.append(f"{a} ..> {b} : <<extend>>")
+        elif "general" in kind or "泛化" in kind:
+            lines.append(f"{a} --|> {b}")
+        else:
+            lines.append(f"{a} --> {b}")
+    lines.append("@enduml")
+    return _plantuml_render("\n".join(lines))
+
+
+def _fix_activity_end_dot(svg):
+    """Mermaid 的 end 是双空心圆；教材要求外圈 + 实心内点。"""
+
+    def fix(m):
+        tag = m.group(0)
+        tag = re.sub(r'r="[^"]+"', 'r="10"', tag, count=1)
+        tag = re.sub(
+            r'style="[^"]*"',
+            'style="fill:#22252b !important;stroke:#22252b !important;stroke-width:0"',
+            tag,
+            count=1,
+        )
+        return tag
+
+    return re.sub(r'<circle class="inner-circle"[^>]*>', fix, svg)
+
+
+def _mermaid_activity_svg(data, title=""):
+    lanes, nodes, edges, by_id = _sw_parts(data)
+    lane_ids = {}
+    lines = [
+        '%%{init: {"theme":"base","look":"classic","themeVariables":{'
+        '"fontFamily":"Noto Sans CJK SC","background":"#ffffff",'
+        '"primaryColor":"#ffffff","primaryBorderColor":"#333333",'
+        '"primaryTextColor":"#111111","lineColor":"#333333",'
+        '"textColor":"#111111","clusterBkg":"#ffffff","clusterBorder":"#333333"}}}%%',
+        "swimlane-beta TB",
+    ]
+    for i, lane in enumerate(lanes):
+        lane_ids[lane["id"]] = f"L{i}"
+        lines.append(f"  subgraph {lane_ids[lane['id']]} [{lane['label']}]")
+        for n in nodes:
+            if n["lane"] != lane["id"]:
+                continue
+            nid = "n" + re.sub(r"[^A-Za-z0-9_]", "_", n["id"])
+            label = str(n["label"] or "")
+            if n["kind"] in ("start",):
+                lines.append(f"    {nid}(( ))")
+            elif n["kind"] == "end":
+                lines.append(f"    {nid}((( )))")
+            elif n["kind"] == "decision":
+                lines.append(f'    {nid}{{" "}}')
+            elif n["kind"] in ("fork", "join"):
+                lines.append(f'    {nid}[" "]')
+            else:
+                lines.append(f'    {nid}(["{_uml_quote(label)}"])')
+        lines.append("  end")
+    for e in edges:
+        a = "n" + re.sub(r"[^A-Za-z0-9_]", "_", e["from"])
+        b = "n" + re.sub(r"[^A-Za-z0-9_]", "_", e["to"])
+        label = str(e.get("label") or "").replace("|", "／").replace("\n", " ")
+        lines.append(f"  {a} -->|{label}| {b}" if label else f"  {a} --> {b}")
+    lines.append("classDef act fill:#ffffff,stroke:#333333,color:#111111")
+    lines.append("classDef start fill:#333333,stroke:#333333,color:#333333")
+    lines.append("classDef finish fill:#ffffff,stroke:#333333,color:#333333,stroke-width:2px")
+    lines.append("classDef bar fill:#333333,stroke:#333333,color:#333333")
+    act_nodes = [
+        "n" + re.sub(r"[^A-Za-z0-9_]", "_", n["id"])
+        for n in nodes
+        if n["kind"] not in ("start", "end", "fork", "join")
+    ]
+    if act_nodes:
+        lines.append("class " + ",".join(act_nodes) + " act")
+    starts = ["n" + re.sub(r"[^A-Za-z0-9_]", "_", n["id"]) for n in nodes if n["kind"] == "start"]
+    if starts:
+        lines.append("class " + ",".join(starts) + " start")
+    ends = ["n" + re.sub(r"[^A-Za-z0-9_]", "_", n["id"]) for n in nodes if n["kind"] == "end"]
+    if ends:
+        lines.append("class " + ",".join(ends) + " finish")
+    bars = [
+        "n" + re.sub(r"[^A-Za-z0-9_]", "_", n["id"]) for n in nodes if n["kind"] in ("fork", "join")
+    ]
+    if bars:
+        lines.append("class " + ",".join(bars) + " bar")
+    return _fix_activity_end_dot(_mermaid_render("\n".join(lines)))
+
+
+def draw_usecase_uml(data, title=""):
+    try:
+        return _plantuml_usecase_svg(data, title)
+    except Exception:
+        return draw_usecase(data, title)
+
+
+def draw_activity_uml(data, title=""):
+    try:
+        return _mermaid_activity_svg(data, title)
+    except Exception:
+        return draw_swimlane(data, title)
+
+
+def draw_swimlane(data, title=""):
+    """UML 带泳道活动图：泳道数量由 lanes 决定，不固定三条。"""
+    return _sw_svg(data, title)
+
+
+def _uc_wrap(text, limit=11):
+    text = str(text or "").strip()
+    if not text:
+        return []
+    out = []
+    while len(text) > limit:
+        out.append(text[:limit])
+        text = text[limit:]
+    if text:
+        out.append(text)
+    return out
+
+
+def draw_usecase(data, title=""):
+    """UML 系统用例图：小人、系统边界、椭圆用例、include/extend。"""
+    raw_actors = data.get("actors") or data.get("participants") or []
+    raw_cases = data.get("usecases") or data.get("cases") or data.get("nodes") or []
+    raw_rels = data.get("relations") or data.get("edges") or []
+
+    actors = []
+    for i, a in enumerate(raw_actors):
+        if isinstance(a, dict):
+            key = str(a.get("id") or a.get("name") or a.get("label") or f"a{i + 1}")
+            label = str(a.get("label") or a.get("name") or key)
+            side = str(a.get("side") or "").lower()
+        else:
+            key = label = str(a)
+            side = ""
+        actors.append({"id": key, "label": label, "side": side})
+
+    cases = []
+    for i, c in enumerate(raw_cases):
+        if isinstance(c, dict):
+            key = str(c.get("id") or c.get("name") or c.get("label") or f"u{i + 1}")
+            label = str(c.get("label") or c.get("name") or key)
+        else:
+            key = label = str(c)
+        cases.append({"id": key, "label": label})
+    if not cases:
+        raise ValueError("usecase 需要 usecases：至少一个用例")
+
+    alias = {}
+    for item in actors + cases:
+        alias[item["id"]] = item
+        alias[item["label"]] = item
+
+    rels = []
+    for raw in raw_rels:
+        if not isinstance(raw, dict):
+            continue
+        a, b = raw.get("from"), raw.get("to")
+        if a is None or b is None:
+            continue
+        a, b = str(a), str(b)
+        if a not in alias or b not in alias:
+            continue
+        kind = str(raw.get("type") or raw.get("kind") or raw.get("label") or "association").lower()
+        if "include" in kind or "包含" in kind:
+            kind = "include"
+        elif "extend" in kind or "扩展" in kind:
+            kind = "extend"
+        elif "general" in kind or "泛化" in kind:
+            kind = "generalization"
+        else:
+            kind = "association"
+        rels.append({"from": a, "to": b, "kind": kind})
+
+    width = 1200
+    cols = 2 if len(cases) > 3 else 1
+    rows = (len(cases) + cols - 1) // cols
+    row_h = 108
+    box_w, box_h = 270, 76
+    boundary_x, boundary_w = 235, 730
+    top = 82
+    height = max(620, top + 100 + rows * row_h + 90, 200 + max(1, len(actors)) * 105)
+    boundary_h = height - top - 55
+    body = []
+    body.append(
+        f'<rect x="{boundary_x}" y="{top}" width="{boundary_w}" height="{boundary_h}" '
+        f'rx="10" fill="#fbfdff" stroke="#98a3b4" stroke-width="1.8"/>'
+    )
+    sys = str(data.get("system") or data.get("system_name") or "系统")
+    body.append(
+        f'<text x="{boundary_x + boundary_w / 2}" y="{top + 30}" text-anchor="middle" '
+        f'font-size="16" font-weight="600" fill="{INK}" font-family="system-ui, sans-serif">{_esc(sys)}</text>'
+    )
+
+    case_pos = {}
+    inner_top = top + 62
+    for i, case in enumerate(cases):
+        col = i % cols
+        row = i // cols
+        cx = boundary_x + boundary_w * (col + 0.5) / cols
+        cy = inner_top + row * row_h + 32
+        case_pos[case["id"]] = (cx, cy)
+        body.append(
+            f'<ellipse cx="{cx:.1f}" cy="{cy:.1f}" rx="{box_w / 2:.1f}" ry="{box_h / 2:.1f}" '
+            f'fill="#fff7e8" stroke="#c98a2e" stroke-width="1.6"/>'
+        )
+        lines = _uc_wrap(case["label"], 13)
+        sy = cy - (len(lines) - 1) * 9 + 5
+        for j, line in enumerate(lines):
+            body.append(
+                f'<text x="{cx:.1f}" y="{sy + j * 18:.1f}" text-anchor="middle" font-size="13" '
+                f'fill="{INK}" font-family="system-ui, sans-serif">{_esc(line)}</text>'
+            )
+
+    # actors: side 指定优先；否则左右均衡
+    sides = [a["side"] for a in actors]
+    if not any(s in ("left", "right") for s in sides):
+        left_n = (len(actors) + 1) // 2
+    else:
+        left_n = sum(1 for s in sides if s != "right")
+    left_actors = (
+        [a for a in actors if a["side"] != "right"][:left_n]
+        if any(s == "left" for s in sides)
+        else actors[:left_n]
+    )
+    right_actors = [a for a in actors if a not in left_actors]
+    actor_pos = {}
+    for group, x in ((left_actors, 100), (right_actors, width - 100)):
+        for i, actor in enumerate(group):
+            cy = top + 80 + (i + 0.5) * ((boundary_h - 100) / max(1, len(group)))
+            actor_pos[actor["id"]] = (x, cy)
+            body.append(_actor_icon(x, cy, 23))
+            body.append(
+                f'<text x="{x}" y="{cy + 42}" text-anchor="middle" font-size="13" '
+                f'fill="{INK}" font-family="system-ui, sans-serif">{_esc(actor["label"])}</text>'
+            )
+
+    def _edge(cx, cy, tx, ty):
+        """从椭圆中心指向目标方向的椭圆边界点。"""
+        dx, dy = tx - cx, ty - cy
+        if abs(dx) < 1e-6 and abs(dy) < 1e-6:
+            return cx, cy
+        scale = 1.0 / math.sqrt((dx / (box_w / 2)) ** 2 + (dy / (box_h / 2)) ** 2)
+        return cx + dx * scale, cy + dy * scale
+
+    # associations and include/extend
+    for rel in rels:
+        a, b = alias[rel["from"]], alias[rel["to"]]
+        ap = actor_pos.get(a["id"])
+        bp = actor_pos.get(b["id"])
+        if rel["kind"] == "association" and (ap or bp):
+            # actor -> usecase / usecase -> actor，线只画到椭圆边缘
+            if ap and b["id"] in case_pos:
+                ux, uy = case_pos[b["id"]]
+                ex, ey = _edge(ux, uy, ap[0], ap[1])
+                body.append(
+                    f'<line x1="{ap[0]:.1f}" y1="{ap[1]:.1f}" x2="{ex:.1f}" y2="{ey:.1f}" '
+                    f'stroke="{LINE}" stroke-width="1.3"/>'
+                )
+            elif bp and a["id"] in case_pos:
+                ux, uy = case_pos[a["id"]]
+                ex, ey = _edge(ux, uy, bp[0], bp[1])
+                body.append(
+                    f'<line x1="{ex:.1f}" y1="{ey:.1f}" x2="{bp[0]:.1f}" y2="{bp[1]:.1f}" '
+                    f'stroke="{LINE}" stroke-width="1.3"/>'
+                )
+            continue
+        if a["id"] in case_pos and b["id"] in case_pos:
+            ax, ay = case_pos[a["id"]]
+            bx, by = case_pos[b["id"]]
+            sx, sy = _edge(ax, ay, bx, by)
+            tx, ty = _edge(bx, by, ax, ay)
+            label = (
+                "«include»"
+                if rel["kind"] == "include"
+                else "«extend»"
+                if rel["kind"] == "extend"
+                else "«generalization»"
+            )
+            body.append(_arrow(sx, sy, tx, ty, label=label, dashed=rel["kind"] != "generalization"))
+    return _canvas(width, height, "".join(body), title)
+
+
 def _dot_graph_plain(data):
     nodes = _norm_nodes(data.get("nodes"))
     edges = _norm_edges(data.get("edges"))
@@ -2770,8 +4091,10 @@ def _dot_graph_plain(data):
         return ""
     lines = [_dot_graph(rankdir="LR", splines="spline", ranksep=0.7)]
     for n in nodes:
-        attrs = {"label": _dot_label(n["label"]),
-                 "shape": "ellipse" if n.get("kind") == "circle" else "box"}
+        attrs = {
+            "label": _dot_label(n["label"]),
+            "shape": "ellipse" if n.get("kind") == "circle" else "box",
+        }
         attrs.update(_dot_colors(n.get("color")))
         lines.append(f'  "n_{_dot_label(n["id"])}" [{_dot_attr(attrs)}];')
     for a, b, label in edges:
@@ -2799,32 +4122,56 @@ def _dot_dataflow(data):
     name_of = {}
     for n in nodes:
         k = _dfd_kind(n)
-        name_of[n["id"]] = (f"_store_{_dot_label(n['id'])}" if k == "store"
-                            else f"n_{_dot_label(n['id'])}")
+        name_of[n["id"]] = (
+            f"_store_{_dot_label(n['id'])}" if k == "store" else f"n_{_dot_label(n['id'])}"
+        )
         if k == "entity":
-            attrs = {"shape": "box", "style": "filled", "fillcolor": "#dbe9ff",
-                     "color": "#3c73c4", "fontcolor": "#1d4076",
-                     "label": _dot_label(n["label"])}
+            attrs = {
+                "shape": "box",
+                "style": "filled",
+                "fillcolor": "#dbe9ff",
+                "color": "#3c73c4",
+                "fontcolor": "#1d4076",
+                "label": _dot_label(n["label"]),
+            }
         elif k == "store":
             # 留点上下留白：DeMarco 那两条平行线才是上下边框，别贴着字
-            attrs = {"shape": "box", "style": "filled", "fillcolor": "#f8fafc",
-                     "color": "#4b5563", "penwidth": 1.0, "fontsize": 13,
-                     "margin": "0.26,0.17", "fontcolor": "#33333d",
-                     "label": _dot_label(n["label"])}
+            attrs = {
+                "shape": "box",
+                "style": "filled",
+                "fillcolor": "#f8fafc",
+                "color": "#4b5563",
+                "penwidth": 1.0,
+                "fontsize": 13,
+                "margin": "0.26,0.17",
+                "fontcolor": "#33333d",
+                "label": _dot_label(n["label"]),
+            }
         elif notation == "gane":
-            attrs = {"shape": "box", "style": "rounded,filled", "fillcolor": "#d8f3e0",
-                     "color": "#3f9a63", "fontcolor": "#1d5a36",
-                     "label": _dot_label(n["label"])}
+            attrs = {
+                "shape": "box",
+                "style": "rounded,filled",
+                "fillcolor": "#d8f3e0",
+                "color": "#3f9a63",
+                "fontcolor": "#1d5a36",
+                "label": _dot_label(n["label"]),
+            }
         else:
-            attrs = {"shape": "circle", "style": "filled", "fillcolor": "#d8f3e0",
-                     "color": "#3f9a63", "fontcolor": "#1d5a36",
-                     "margin": "0.12,0.10", "label": _dot_label(n["label"])}
-        lines.append(f'  {name_of[n["id"]]} [{_dot_attr(attrs)}];')
+            attrs = {
+                "shape": "circle",
+                "style": "filled",
+                "fillcolor": "#d8f3e0",
+                "color": "#3f9a63",
+                "fontcolor": "#1d5a36",
+                "margin": "0.12,0.10",
+                "label": _dot_label(n["label"]),
+            }
+        lines.append(f"  {name_of[n['id']]} [{_dot_attr(attrs)}];")
     for a, b, label in edges:
         attrs = {"label": _dot_label(label)} if label else {}
-        na = name_of.get(a, f'n_{_dot_label(a)}')
-        nb = name_of.get(b, f'n_{_dot_label(b)}')
-        lines.append(f'  {na} -> {nb} [{_dot_attr(attrs)}];')
+        na = name_of.get(a, f"n_{_dot_label(a)}")
+        nb = name_of.get(b, f"n_{_dot_label(b)}")
+        lines.append(f"  {na} -> {nb} [{_dot_attr(attrs)}];")
     lines.append("}")
     return "\n".join(lines)
 
@@ -2839,16 +4186,15 @@ _ATTR_SEP = re.compile(r"[、,，;；/／|]")
 _PAREN_TAIL = re.compile(r"^(.*?)[（(](.+)[）)]\s*$")
 _CARD_TAIL = re.compile(r"([0-9mMnN])\s*[:：]\s*([0-9mMnN])\s*$")
 
-ER_ENTITY_H = 42.0          # 实体矩形高
-ER_ATTR_H = 30.0            # 属性椭圆高
-ER_DIAMOND_RATIO = 0.62     # 菱形高 / 宽（保持是菱形，不会被拉成扁条）
-ER_ROW_GAP = 96.0           # 上下两层之间留给联系菱形的空当
+ER_ENTITY_H = 42.0  # 实体矩形高
+ER_ATTR_H = 30.0  # 属性椭圆高
+ER_DIAMOND_RATIO = 0.62  # 菱形高 / 宽（保持是菱形，不会被拉成扁条）
+ER_ROW_GAP = 96.0  # 上下两层之间留给联系菱形的空当
 
 
 def _split_names(text):
     """「学号、姓名、性别」→ 三个名字。"""
-    return [p.strip(" 　\t。.，,") for p in _ATTR_SEP.split(str(text))
-            if p.strip(" 　\t。.，,")]
+    return [p.strip(" 　\t。.，,") for p in _ATTR_SEP.split(str(text)) if p.strip(" 　\t。.，,")]
 
 
 def _er_attrs(raw):
@@ -2895,12 +4241,11 @@ def _er_parse(data):
         entities.append({"name": name, "attributes": _er_attrs(raw_attrs)})
 
     known = {e["name"]: e["name"] for e in entities}
-    for e in entities:                      # 名字多写/少写一个空格的宽松匹配
+    for e in entities:  # 名字多写/少写一个空格的宽松匹配
         known.setdefault(e["name"].replace(" ", ""), e["name"])
 
     relations = []
-    raw_rels = (data.get("relations") or data.get("links")
-                or data.get("relationships") or [])
+    raw_rels = data.get("relations") or data.get("links") or data.get("relationships") or []
     for rel in raw_rels:
         if not isinstance(rel, dict):
             continue
@@ -2923,14 +4268,17 @@ def _er_parse(data):
             m = _CARD_TAIL.search(label)
             if m:
                 card = f"{m.group(1)}:{m.group(2)}"
-                label = label[:m.start()].strip(" 　:：")
+                label = label[: m.start()].strip(" 　:：")
         card = card.replace("：", ":").upper().replace(" ", "")
-        relations.append({
-            "from": a, "to": b,
-            "label": _clip(label or "联系", 6),
-            "cardinality": card,
-            "attributes": _er_attrs(raw_attrs)[:6],
-        })
+        relations.append(
+            {
+                "from": a,
+                "to": b,
+                "label": _clip(label or "联系", 6),
+                "cardinality": card,
+                "attributes": _er_attrs(raw_attrs)[:6],
+            }
+        )
     return entities, relations
 
 
@@ -3007,48 +4355,62 @@ def _er_link(p1, s1, k1, p2, s2, k2, label="", color=LINE, width=1.35, font_size
     d2 = _er_half(k2, s2[0], s2[1], ang + math.pi)
     ax, ay = x1 + d1 * math.cos(ang), y1 + d1 * math.sin(ang)
     bx, by = x2 - d2 * math.cos(ang), y2 - d2 * math.sin(ang)
-    parts = [f'<line x1="{ax:.1f}" y1="{ay:.1f}" x2="{bx:.1f}" y2="{by:.1f}" '
-             f'stroke="{color}" stroke-width="{width}"/>']
+    parts = [
+        f'<line x1="{ax:.1f}" y1="{ay:.1f}" x2="{bx:.1f}" y2="{by:.1f}" '
+        f'stroke="{color}" stroke-width="{width}"/>'
+    ]
     if label:
         lx = ax + 24 * math.cos(ang)
         ly = ay + 24 * math.sin(ang)
         # 往垂直方向让开一点，1 / N / M 才不会压在线上
         ox, oy = -math.sin(ang) * 14, math.cos(ang) * 14
-        parts.append(f'<text x="{lx + ox:.1f}" y="{ly + oy + 4.5:.1f}" font-size="{font_size}" '
-                     f'font-weight="600" fill="#8a5a12" text-anchor="middle" '
-                     f'font-family="system-ui, sans-serif">{_esc(label)}</text>')
+        parts.append(
+            f'<text x="{lx + ox:.1f}" y="{ly + oy + 4.5:.1f}" font-size="{font_size}" '
+            f'font-weight="600" fill="#8a5a12" text-anchor="middle" '
+            f'font-family="system-ui, sans-serif">{_esc(label)}</text>'
+        )
     return "".join(parts)
 
 
 def _er_entity_node(x, y, w, h, name):
     """实体：矩形，框里只写实体名。"""
-    return (f'<rect x="{x - w / 2:.1f}" y="{y - h / 2:.1f}" width="{w:.1f}" height="{h:.1f}" '
-            f'rx="4" fill="#dbe9ff" stroke="#3c73c4" stroke-width="1.8"/>'
-            f'<text x="{x:.1f}" y="{y + 5:.1f}" font-size="13.5" font-weight="600" '
-            f'fill="#1d4076" text-anchor="middle" '
-            f'font-family="system-ui, sans-serif">{_esc(name)}</text>')
+    return (
+        f'<rect x="{x - w / 2:.1f}" y="{y - h / 2:.1f}" width="{w:.1f}" height="{h:.1f}" '
+        f'rx="4" fill="#dbe9ff" stroke="#3c73c4" stroke-width="1.8"/>'
+        f'<text x="{x:.1f}" y="{y + 5:.1f}" font-size="13.5" font-weight="600" '
+        f'fill="#1d4076" text-anchor="middle" '
+        f'font-family="system-ui, sans-serif">{_esc(name)}</text>'
+    )
 
 
 def _er_diamond_node(x, y, w, h, name):
     """联系：菱形，框里只写联系名（选课 / 任教 / 借阅）。"""
-    pts = (f"{x:.1f},{y - h / 2:.1f} {x + w / 2:.1f},{y:.1f} "
-           f"{x:.1f},{y + h / 2:.1f} {x - w / 2:.1f},{y:.1f}")
-    return (f'<polygon points="{pts}" fill="#ffefc9" stroke="#c39327" stroke-width="1.8"/>'
-            f'<text x="{x:.1f}" y="{y + 4.5:.1f}" font-size="13" fill="#6b4d08" '
-            f'text-anchor="middle" font-family="system-ui, sans-serif">{_esc(name)}</text>')
+    pts = (
+        f"{x:.1f},{y - h / 2:.1f} {x + w / 2:.1f},{y:.1f} "
+        f"{x:.1f},{y + h / 2:.1f} {x - w / 2:.1f},{y:.1f}"
+    )
+    return (
+        f'<polygon points="{pts}" fill="#ffefc9" stroke="#c39327" stroke-width="1.8"/>'
+        f'<text x="{x:.1f}" y="{y + 4.5:.1f}" font-size="13" fill="#6b4d08" '
+        f'text-anchor="middle" font-family="system-ui, sans-serif">{_esc(name)}</text>'
+    )
 
 
 def _er_attr_node(x, y, w, h, name, pk=False):
     """属性：椭圆，名字写在椭圆里；主键加下划线（教材写法）。"""
     text_w = _label_len(name)
-    parts = [f'<ellipse cx="{x:.1f}" cy="{y:.1f}" rx="{w / 2:.1f}" ry="{h / 2:.1f}" '
-             f'fill="#ffffff" stroke="#8a8fa3" stroke-width="1.3"/>',
-             f'<text x="{x:.1f}" y="{y + 4.5:.1f}" font-size="12.5" fill="#3d404a" '
-             f'text-anchor="middle" font-family="system-ui, sans-serif">{_esc(name)}</text>']
+    parts = [
+        f'<ellipse cx="{x:.1f}" cy="{y:.1f}" rx="{w / 2:.1f}" ry="{h / 2:.1f}" '
+        f'fill="#ffffff" stroke="#8a8fa3" stroke-width="1.3"/>',
+        f'<text x="{x:.1f}" y="{y + 4.5:.1f}" font-size="12.5" fill="#3d404a" '
+        f'text-anchor="middle" font-family="system-ui, sans-serif">{_esc(name)}</text>',
+    ]
     if pk:
-        parts.append(f'<line x1="{x - text_w / 2:.1f}" y1="{y + 8.5:.1f}" '
-                     f'x2="{x + text_w / 2:.1f}" y2="{y + 8.5:.1f}" '
-                     f'stroke="#3d404a" stroke-width="1"/>')
+        parts.append(
+            f'<line x1="{x - text_w / 2:.1f}" y1="{y + 8.5:.1f}" '
+            f'x2="{x + text_w / 2:.1f}" y2="{y + 8.5:.1f}" '
+            f'stroke="#3d404a" stroke-width="1"/>'
+        )
     return "".join(parts)
 
 
@@ -3090,8 +4452,7 @@ def draw_er(data, title=""):
 
     names = [e["name"] for e in entities]
     dim = {e["name"]: _er_entity_size(e["name"]) for e in entities}
-    asize = {e["name"]: [_er_attr_size(a["name"]) for a in e["attributes"]]
-             for e in entities}
+    asize = {e["name"]: [_er_attr_size(a["name"]) for a in e["attributes"]] for e in entities}
 
     adj = {n: [] for n in names}
     for rel in relations:
@@ -3111,8 +4472,7 @@ def draw_er(data, title=""):
             rad[e["name"]] = 0.0
             continue
         w, h = dim[e["name"]]
-        rad[e["name"]] = _er_ring_radius(
-            max(w, h) / 2 + max(s[0] for s in sizes) / 2 + 26, sizes)
+        rad[e["name"]] = _er_ring_radius(max(w, h) / 2 + max(s[0] for s in sizes) / 2 + 26, sizes)
 
     # 联系自己的属性也要绕菱形一圈，层间空当得按它算
     rsizes, rrad = {}, {}
@@ -3123,8 +4483,7 @@ def draw_er(data, title=""):
         rsizes[j] = sizes
         rrad[j] = 0.0
         if sizes:
-            rrad[j] = _er_ring_radius(max(dw, dh) / 2 + max(s[0] for s in sizes) / 2 + 22,
-                                      sizes)
+            rrad[j] = _er_ring_radius(max(dw, dh) / 2 + max(s[0] for s in sizes) / 2 + 22, sizes)
             row_gap = max(row_gap, 2 * (rrad[j] + 18) + dh)
 
     # 层内顺序：按上一层邻居的平均槽位排，减少连线交叉
@@ -3132,9 +4491,11 @@ def draw_er(data, title=""):
     for lv in sorted(rows):
         row = rows[lv]
         if lv and len(row) > 1:
+
             def keyf(n):
                 near = [slot[o] for o in adj[n] if o in slot]
                 return sum(near) / len(near) if near else 0.5
+
             row = sorted(row, key=keyf)
         order[lv] = row
         for i, n in enumerate(row):
@@ -3144,8 +4505,7 @@ def draw_er(data, title=""):
         """同一层里相邻实体之间的空隙：中间要放联系菱形，所以留够。"""
         if b not in adj[a]:
             return 52.0
-        label = next((r["label"] for r in relations
-                      if {r["from"], r["to"]} == {a, b}), "")
+        label = next((r["label"] for r in relations if {r["from"], r["to"]} == {a, b}), "")
         return max(52.0, _er_diamond_size(label)[0] + 88)
 
     row_w = {}
@@ -3181,16 +4541,17 @@ def draw_er(data, title=""):
         mx, my = (ax + bx) / 2, (ay if same_row else (ay + by) / 2)
         if not same_row:
             for _ in range(6):
-                if all(math.hypot(mx - px, my - py) > (dw + pw) / 2 + 34
-                       for px, py, pw in placed):
+                if all(math.hypot(mx - px, my - py) > (dw + pw) / 2 + 34 for px, py, pw in placed):
                     break
                 my += dh + 26
         placed.append((mx, my, dw))
         relgeo.append((mx, my, dw, dh))
 
     def attr_points(cx, cy, radius, sizes, occupied):
-        return [(cx + radius * math.cos(a), cy + radius * math.sin(a))
-                for a in _er_place_attrs(sizes, radius, occupied)]
+        return [
+            (cx + radius * math.cos(a), cy + radius * math.sin(a))
+            for a in _er_place_attrs(sizes, radius, occupied)
+        ]
 
     body = []
     # 先画线（节点后画，压住线头）
@@ -3204,25 +4565,59 @@ def draw_er(data, title=""):
             if n in (rel["from"], rel["to"]):
                 occupied.append(math.atan2(my - cy, mx - cx))
         for (ax, ay), s in zip(attr_points(cx, cy, rad[n], asize[n], occupied), asize[n]):
-            body.append(_er_link((cx, cy), dim[n], "rect", (ax, ay), s, "ellipse",
-                                 color="#9aa0ae", width=1.1))
+            body.append(
+                _er_link(
+                    (cx, cy), dim[n], "rect", (ax, ay), s, "ellipse", color="#9aa0ae", width=1.1
+                )
+            )
 
     for j, rel in enumerate(relations):
         mx, my, dw, dh = relgeo[j]
         tail, head = "", ""
         if ":" in rel["cardinality"]:
             tail, head = [p.strip() for p in rel["cardinality"].split(":", 1)]
-        body.append(_er_link(pos[rel["from"]], dim[rel["from"]], "rect",
-                             (mx, my), (dw, dh), "diamond", label=tail, width=1.4))
-        body.append(_er_link(pos[rel["to"]], dim[rel["to"]], "rect",
-                             (mx, my), (dw, dh), "diamond", label=head, width=1.4))
+        body.append(
+            _er_link(
+                pos[rel["from"]],
+                dim[rel["from"]],
+                "rect",
+                (mx, my),
+                (dw, dh),
+                "diamond",
+                label=tail,
+                width=1.4,
+            )
+        )
+        body.append(
+            _er_link(
+                pos[rel["to"]],
+                dim[rel["to"]],
+                "rect",
+                (mx, my),
+                (dw, dh),
+                "diamond",
+                label=head,
+                width=1.4,
+            )
+        )
         if rsizes[j]:
-            occupied = [math.atan2(pos[rel["from"]][1] - my, pos[rel["from"]][0] - mx),
-                        math.atan2(pos[rel["to"]][1] - my, pos[rel["to"]][0] - mx)]
-            for (ax, ay), s in zip(attr_points(mx, my, rrad[j], rsizes[j], occupied),
-                                   rsizes[j]):
-                body.append(_er_link((mx, my), (dw, dh), "diamond", (ax, ay), s, "ellipse",
-                                     color="#9aa0ae", width=1.1))
+            occupied = [
+                math.atan2(pos[rel["from"]][1] - my, pos[rel["from"]][0] - mx),
+                math.atan2(pos[rel["to"]][1] - my, pos[rel["to"]][0] - mx),
+            ]
+            for (ax, ay), s in zip(attr_points(mx, my, rrad[j], rsizes[j], occupied), rsizes[j]):
+                body.append(
+                    _er_link(
+                        (mx, my),
+                        (dw, dh),
+                        "diamond",
+                        (ax, ay),
+                        s,
+                        "ellipse",
+                        color="#9aa0ae",
+                        width=1.1,
+                    )
+                )
 
     for e in entities:
         n = e["name"]
@@ -3243,18 +4638,22 @@ def draw_er(data, title=""):
         for rel, (mx, my, dw, dh) in zip(relations, relgeo):
             if n in (rel["from"], rel["to"]):
                 occupied.append(math.atan2(my - cy, mx - cx))
-        for (ax, ay), s, attr in zip(attr_points(cx, cy, rad[n], asize[n], occupied),
-                                     asize[n], e["attributes"]):
+        for (ax, ay), s, attr in zip(
+            attr_points(cx, cy, rad[n], asize[n], occupied), asize[n], e["attributes"]
+        ):
             body.append(_er_attr_node(ax, ay, s[0], s[1], attr["name"], attr["pk"]))
 
     for j, rel in enumerate(relations):
         if not rsizes[j]:
             continue
         mx, my, dw, dh = relgeo[j]
-        occupied = [math.atan2(pos[rel["from"]][1] - my, pos[rel["from"]][0] - mx),
-                    math.atan2(pos[rel["to"]][1] - my, pos[rel["to"]][0] - mx)]
-        for (ax, ay), s, attr in zip(attr_points(mx, my, rrad[j], rsizes[j], occupied),
-                                     rsizes[j], rel["attributes"]):
+        occupied = [
+            math.atan2(pos[rel["from"]][1] - my, pos[rel["from"]][0] - mx),
+            math.atan2(pos[rel["to"]][1] - my, pos[rel["to"]][0] - mx),
+        ]
+        for (ax, ay), s, attr in zip(
+            attr_points(mx, my, rrad[j], rsizes[j], occupied), rsizes[j], rel["attributes"]
+        ):
             body.append(_er_attr_node(ax, ay, s[0], s[1], attr["name"], False))
 
     width = max(max_w + PAD * 2, 300.0)
@@ -3307,13 +4706,23 @@ def _dot_state(data):
             name = str(item.get("name") or item.get("label") or "").strip()
             if not name:
                 continue
-            states.append({
-                "name": name,
-                "variables": item.get("variables") or item.get("vars") or item.get("value") or "",
-                "activities": (item.get("activities") or item.get("activity")
-                               or item.get("do") or item.get("action") or ""),
-                "kind": str(item.get("kind") or "").lower(),
-            })
+            states.append(
+                {
+                    "name": name,
+                    "variables": item.get("variables")
+                    or item.get("vars")
+                    or item.get("value")
+                    or "",
+                    "activities": (
+                        item.get("activities")
+                        or item.get("activity")
+                        or item.get("do")
+                        or item.get("action")
+                        or ""
+                    ),
+                    "kind": str(item.get("kind") or "").lower(),
+                }
+            )
         else:
             name = str(item).strip()
             if name:
@@ -3326,8 +4735,11 @@ def _dot_state(data):
     final_ids = {str(f) for f in finals}
     if not final_ids:
         # 模型经常漏给终态：名字里带这些词的，按终态（同心圆）画，别让图没有终止
-        final_ids = {st["name"] for st in states
-                     if re.search(r"(断线|挂断|关闭|结束|完成|终止|销毁|已取消|已退款|关机)", st["name"])}
+        final_ids = {
+            st["name"]
+            for st in states
+            if re.search(r"(断线|挂断|关闭|结束|完成|终止|销毁|已取消|已退款|关机)", st["name"])
+        }
     initial = str(data.get("initial") or "").strip()
     if not initial:
         initial = states[0]["name"]
@@ -3343,8 +4755,10 @@ def _dot_state(data):
         ids[st["name"]] = nid
         kind = st["kind"]
         if kind in ("initial", "start", "初始", "起点") or st["name"] in ("初始", "初态", "起点"):
-            lines.append(f'  {nid} [shape=point, width=0.18, height=0.18, fixedsize=true, '
-                         f'style="filled", fillcolor="#1f2023", color="#1f2023", label=""];')
+            lines.append(
+                f"  {nid} [shape=point, width=0.18, height=0.18, fixedsize=true, "
+                f'style="filled", fillcolor="#1f2023", color="#1f2023", label=""];'
+            )
             continue
         # 终态不在这里画：统一在最下面画一个同心圆，所有终态都连到它
         # 状态框按课本/课件标准画法：上=状态名（必有），中=状态变量，下=活动表。
@@ -3361,31 +4775,44 @@ def _dot_state(data):
                 name = re.split(r"[=:：]", line, 1)[0].strip()
                 if "=" in line or ":" in line or "：" in line:
                     kept.append(line)
-                elif name and re.search(r"(?<![A-Za-z0-9_])" + re.escape(name) + r"(?![A-Za-z0-9_])",
-                                        activity_text):
+                elif name and re.search(
+                    r"(?<![A-Za-z0-9_])" + re.escape(name) + r"(?![A-Za-z0-9_])", activity_text
+                ):
                     kept.append(line)
             variable_lines = kept
         # 三栏固定：状态名 / 状态变量 / 活动表。
         # 活动表里有多条（比如 entry 一行、do 一行）时，用 <br/> 放在**同一栏**里，
         # 不能一格一行，否则就变成四五层了。
-        rows = [f'<tr><td><b>{_esc(st["name"])}</b></td></tr>']
+        rows = [f"<tr><td><b>{_esc(st['name'])}</b></td></tr>"]
         if variable_lines:
-            rows.append('<tr><td>' + "<br/>".join(_esc(line) for line in variable_lines) + '</td></tr>')
+            rows.append(
+                "<tr><td>" + "<br/>".join(_esc(line) for line in variable_lines) + "</td></tr>"
+            )
         if activity_lines:
-            rows.append('<tr><td>' + "<br/>".join(_esc(line) for line in activity_lines) + '</td></tr>')
+            rows.append(
+                "<tr><td>" + "<br/>".join(_esc(line) for line in activity_lines) + "</td></tr>"
+            )
         # 单个圆角外框 + 内部横线：table 不画边框，行与行之间用 <hr/> 画横线。
         # 之前 cellborder=1 会在圆角框里再套一个方框，成了双层边框，和课本不一致。
-        label = ('<<table border="0" cellborder="0" cellspacing="0" cellpadding="5">'
-                 + "<hr/>".join(rows) + "</table>>")
-        lines.append(f'  {nid} [shape=box, style="rounded", fillcolor="#ffffff", '
-                     f'color="#1f2023", penwidth=1.2, label={label}];')
+        label = (
+            '<<table border="0" cellborder="0" cellspacing="0" cellpadding="5">'
+            + "<hr/>".join(rows)
+            + "</table>>"
+        )
+        lines.append(
+            f'  {nid} [shape=box, style="rounded", fillcolor="#ffffff", '
+            f'color="#1f2023", penwidth=1.2, label={label}];'
+        )
     # 初始箭头：标签用题目里真实的触发事件（initial_event），没有就不标；
     # 「初始事件」只是课本符号图里的说明文字，不是图内容
     if initial in ids:
-        start_label = str(data.get("initial_event") or data.get("start_event")
-                          or data.get("initial_action") or "").strip()
-        lines.append('  __start__ [shape=point, width=0.18, height=0.18, fixedsize=true, '
-                     'style="filled", fillcolor="#1f2023", color="#1f2023", label=""];')
+        start_label = str(
+            data.get("initial_event") or data.get("start_event") or data.get("initial_action") or ""
+        ).strip()
+        lines.append(
+            "  __start__ [shape=point, width=0.18, height=0.18, fixedsize=true, "
+            'style="filled", fillcolor="#1f2023", color="#1f2023", label=""];'
+        )
         if start_label:
             lines.append(f'  __start__ -> {ids[initial]} [label="{_dot_label(start_label)}"];')
         else:
@@ -3394,8 +4821,9 @@ def _dot_state(data):
     if not raw_transitions and len(states) > 1:
         # 模型有时只给状态列表、不给转移关系。这时按列表顺序串成链，
         # 至少能画出有方向的流程图；比没有连线、所有状态挤在一排好。
-        raw_transitions = [[states[i]["name"], states[i + 1]["name"], ""]
-                           for i in range(len(states) - 1)]
+        raw_transitions = [
+            [states[i]["name"], states[i + 1]["name"], ""] for i in range(len(states) - 1)
+        ]
     for tr in raw_transitions:
         if isinstance(tr, dict):
             a = str(tr.get("from") or tr.get("source") or "")
@@ -3416,11 +4844,14 @@ def _dot_state(data):
         if a in ids and b in ids:
             lines.append(f'  {ids[a]} -> {ids[b]} [label="{_dot_label(ev)}"];')
     # 统一的终态：只画一个实心同心圆，多个终态各自连一条线过来（课本/课件都是这样）
-    terminal_states = [st["name"] for st in states
-                       if st["name"] in final_ids or st.get("kind") in ("final", "end")]
+    terminal_states = [
+        st["name"] for st in states if st["name"] in final_ids or st.get("kind") in ("final", "end")
+    ]
     if terminal_states:
-        lines.append('  __final__ [shape=doublecircle, width=0.3, height=0.3, '
-                     'style="filled", fillcolor="#ffe066", color="#1f2023", label=""];')
+        lines.append(
+            "  __final__ [shape=doublecircle, width=0.3, height=0.3, "
+            'style="filled", fillcolor="#ffe066", color="#1f2023", label=""];'
+        )
         for name in terminal_states:
             if name in ids:
                 lines.append(f'  {ids[name]} -> __final__ [label=""];')
@@ -3433,8 +4864,10 @@ def _dot_arch(data):
     if not layers:
         return ""
     lines = [_dot_graph(rankdir="TB", splines="line", nodesep=0.35, ranksep=0.55)]
-    lines.append('  node [shape=box, style="rounded,filled", fillcolor="#dbe9ff", '
-                 'color="#3c73c4", fontcolor="#1d4076"];')
+    lines.append(
+        '  node [shape=box, style="rounded,filled", fillcolor="#dbe9ff", '
+        'color="#3c73c4", fontcolor="#1d4076"];'
+    )
     prev_ids = []
     for li, layer in enumerate(layers):
         if isinstance(layer, dict):
@@ -3451,11 +4884,12 @@ def _dot_arch(data):
         if ids:
             lines.append("  {rank=same; " + "; ".join(ids) + "}")
         if lname:
-            lines.append(f'  subgraph cluster_{li} {{ label="{_dot_label(lname)}"; '
-                         f'style="rounded"; color="#d8e2f0"; fontcolor="#4d5262"; '
-                         + " ".join(ids) + " }")
+            lines.append(
+                f'  subgraph cluster_{li} {{ label="{_dot_label(lname)}"; '
+                f'style="rounded"; color="#d8e2f0"; fontcolor="#4d5262"; ' + " ".join(ids) + " }"
+            )
         for prev in prev_ids:
-            lines.append(f'  {prev} -> {ids[0]} [style=invis];')
+            lines.append(f"  {prev} -> {ids[0]} [style=invis];")
         prev_ids = ids
     lines.append("}")
     return "\n".join(lines)
@@ -3504,8 +4938,9 @@ def _dtree_normalize(data):
     incoming = {b for _, b, _ in edges}
     root = str(data.get("root") or "")
     if not root or root not in ids:
-        root = next((n["id"] for n in nodes if n["id"] not in incoming),
-                    nodes[0]["id"] if nodes else "")
+        root = next(
+            (n["id"] for n in nodes if n["id"] not in incoming), nodes[0]["id"] if nodes else ""
+        )
     return nodes, edges, root
 
 
@@ -3571,9 +5006,16 @@ def _dtree_text(data):
 def _tex_escape(text):
     """标签里可能破坏 LaTeX 的字符先转义。"""
     special = {
-        "\\": "\\textbackslash{}", "&": "\\&", "%": "\\%", "$": "\\$",
-        "#": "\\#", "_": "\\_", "{": "\\{", "}": "\\}",
-        "~": "\\textasciitilde{}", "^": "\\textasciicircum{}",
+        "\\": "\\textbackslash{}",
+        "&": "\\&",
+        "%": "\\%",
+        "$": "\\$",
+        "#": "\\#",
+        "_": "\\_",
+        "{": "\\{",
+        "}": "\\}",
+        "~": "\\textasciitilde{}",
+        "^": "\\textasciicircum{}",
     }
     return "".join(special.get(ch, ch) for ch in str(text or ""))
 
@@ -3609,28 +5051,36 @@ def _dtree_latex(data):
                 k = children[0]
                 branch = labels.get((nid, k)) or label
                 return "\\text{%s}\\ \\dashrightarrow\\ \\text{%s}" % (
-                    _tex_escape(branch), _tex_escape(by_id[k]["label"]))
+                    _tex_escape(branch),
+                    _tex_escape(by_id[k]["label"]),
+                )
             rows = []
             for k in children:
                 branch = labels.get((nid, k)) or label
-                rows.append("\\text{%s}\\ \\dashrightarrow\\ \\text{%s}"
-                            % (_tex_escape(branch), _tex_escape(by_id[k]["label"])))
+                rows.append(
+                    "\\text{%s}\\ \\dashrightarrow\\ \\text{%s}"
+                    % (_tex_escape(branch), _tex_escape(by_id[k]["label"]))
+                )
             return "\\text{%s}\\left\\{\\begin{array}{l}%s\\end{array}\\right." % (
-                label, sep.join(rows))
+                label,
+                sep.join(rows),
+            )
         rows = []
         for k in children:
             branch = labels.get((nid, k))
             if kinds.get(k) == "action":
-                rows.append("\\text{%s}\\ \\dashrightarrow\\ \\text{%s}"
-                            % (_tex_escape(branch or label),
-                               _tex_escape(by_id[k]["label"])))
+                rows.append(
+                    "\\text{%s}\\ \\dashrightarrow\\ \\text{%s}"
+                    % (_tex_escape(branch or label), _tex_escape(by_id[k]["label"]))
+                )
             elif branch:
-                rows.append("\\text{%s}\\ \\rightarrow\\ %s"
-                            % (_tex_escape(branch), cell(k, seen)))
+                rows.append("\\text{%s}\\ \\rightarrow\\ %s" % (_tex_escape(branch), cell(k, seen)))
             else:
                 rows.append(cell(k, seen))
         return "\\text{%s}\\left\\{\\begin{array}{l}%s\\end{array}\\right." % (
-            label, sep.join(rows))
+            label,
+            sep.join(rows),
+        )
 
     return cell(root, set())
 
@@ -3707,29 +5157,38 @@ def _dtree_brace_svg(data):
     parts = []
 
     def ink(x, cy, s, color="#2b2f3a", weight="400"):
-        parts.append(f'<text x="{x:.1f}" y="{cy + 5.2:.1f}" font-size="{_BT_FS}" '
-                     f'fill="{color}" font-weight="{weight}">{_esc(s)}</text>')
+        parts.append(
+            f'<text x="{x:.1f}" y="{cy + 5.2:.1f}" font-size="{_BT_FS}" '
+            f'fill="{color}" font-weight="{weight}">{_esc(s)}</text>'
+        )
 
     def arrow(x1, cy):
         x2 = x1 + _BT_ARROW
-        parts.append(f'<line x1="{x1:.1f}" y1="{cy:.1f}" x2="{x2 - 6:.1f}" y2="{cy:.1f}" '
-                     f'stroke="#6b6f80" stroke-width="1.3" stroke-dasharray="5 4"/>')
+        parts.append(
+            f'<line x1="{x1:.1f}" y1="{cy:.1f}" x2="{x2 - 6:.1f}" y2="{cy:.1f}" '
+            f'stroke="#6b6f80" stroke-width="1.3" stroke-dasharray="5 4"/>'
+        )
         parts.append(f'<path d="M {x2:.1f},{cy:.1f} l -7,-3.2 l 0,6.4 z" fill="#6b6f80"/>')
 
     def brace(bx, top, bh):
         mid = top + bh / 2.0
         parts.append(
             f'<path d="M {bx + 7:.1f},{top:.1f} Q {bx:.1f},{top:.1f} {bx:.1f},{top + 7:.1f} '
-            f'L {bx:.1f},{mid - 6:.1f} Q {bx:.1f},{mid:.1f} {bx - 6:.1f},{mid:.1f} '
-            f'Q {bx:.1f},{mid:.1f} {bx:.1f},{mid + 6:.1f} L {bx:.1f},{top + bh - 7:.1f} '
+            f"L {bx:.1f},{mid - 6:.1f} Q {bx:.1f},{mid:.1f} {bx - 6:.1f},{mid:.1f} "
+            f"Q {bx:.1f},{mid:.1f} {bx:.1f},{mid + 6:.1f} L {bx:.1f},{top + bh - 7:.1f} "
             f'Q {bx:.1f},{top + bh:.1f} {bx + 7:.1f},{top + bh:.1f}" fill="none" '
-            f'stroke="#2b2f3a" stroke-width="1.4"/>')
+            f'stroke="#2b2f3a" stroke-width="1.4"/>'
+        )
 
     def row(k, branch, action, x, ry):
         ink(x, ry, branch, "#4a4f5c")
         arrow(x + _bt_w(branch) + 3, ry)
-        ink(x + _bt_w(branch) + _BT_ARROW + _BT_TGAP, ry,
-            by_id[k]["label"], "#1f7a45" if action else "#2b2f3a")
+        ink(
+            x + _bt_w(branch) + _BT_ARROW + _BT_TGAP,
+            ry,
+            by_id[k]["label"],
+            "#1f7a45" if action else "#2b2f3a",
+        )
 
     def draw(nid, x, cy, seen):
         if nid not in by_id or nid in seen:
@@ -3744,8 +5203,7 @@ def _dtree_brace_svg(data):
                 k = rows[0][0]
                 ink(x, cy, label)
                 arrow(x + _bt_w(label) + 3, cy)
-                ink(x + _bt_w(label) + _BT_ARROW + _BT_TGAP, cy,
-                    by_id[k]["label"], "#1f7a45")
+                ink(x + _bt_w(label) + _BT_ARROW + _BT_TGAP, cy, by_id[k]["label"], "#1f7a45")
                 return
             ink(x, cy, label)
             bh = len(rows) * _BT_LH + (len(rows) - 1) * _BT_GAP
@@ -3784,11 +5242,14 @@ def _dtree_brace_svg(data):
     w, h = size(root, set())
     W = int(w + 24)
     H = int(h + 24)
-    parts.append(f'<svg xmlns="http://www.w3.org/2000/svg" width="{W}" height="{H}" '
-                 f'viewBox="0 0 {W} {H}">')
-    parts.append('<g font-family="system-ui,-apple-system,\'PingFang SC\',\'Microsoft YaHei\',sans-serif">')
+    parts.append(
+        f'<svg xmlns="http://www.w3.org/2000/svg" width="{W}" height="{H}" viewBox="0 0 {W} {H}">'
+    )
+    parts.append(
+        "<g font-family=\"system-ui,-apple-system,'PingFang SC','Microsoft YaHei',sans-serif\">"
+    )
     draw(root, 12, 12 + h / 2.0, set())
-    parts.append('</g></svg>')
+    parts.append("</g></svg>")
     return "".join(parts)
 
 
@@ -3855,27 +5316,465 @@ def draw_dtree(data, title=""):
         body.append(
             f'<polyline points="{x1:.1f},{y1:.1f} {x1:.1f},{mid:.1f} '
             f'{x2:.1f},{mid:.1f} {x2:.1f},{y2:.1f}" fill="none" '
-            f'stroke="{LINE}" stroke-width="1.5"{dash} stroke-linejoin="round"/>')
+            f'stroke="{LINE}" stroke-width="1.5"{dash} stroke-linejoin="round"/>'
+        )
         body.append(_arrow_head(x2, y2, 0, 1))
         if _label and _label != by_id[b]["label"]:
             body.append(
                 f'<text x="{(x1 + x2) / 2:.1f}" y="{mid - 5:.1f}" font-size="12" '
                 f'fill="#6b6f80" text-anchor="middle" '
-                f'font-family="system-ui, sans-serif">{_esc(_label)}</text>')
+                f'font-family="system-ui, sans-serif">{_esc(_label)}</text>'
+            )
 
     for nid in xpos:
         n, (w, h) = by_id[nid], sizes[nid]
         color = "green" if kinds.get(nid) == "action" else "white"
-        body.append(_box(xpos[nid], ypos[nid], w, h, n["label"],
-                         color=color, bold=(nid == root)))
+        body.append(_box(xpos[nid], ypos[nid], w, h, n["label"], color=color, bold=(nid == root)))
 
     width = max(xpos[nid] + sizes[nid][0] / 2 for nid in xpos) + 34
     height = max(ypos[nid] + 20 for nid in xpos) + 30
     return _canvas(width, height, "".join(body), title)
 
 
+def _bce_icon(kind, cx, cy, r, fill, stroke):
+    """BCE/鲁棒图圆圈图标：边界 |-○、控制 ○ 内带箭头、实体 ○ 下横线。"""
+    parts = [
+        f'<circle cx="{cx:.1f}" cy="{cy:.1f}" r="{r:.1f}" fill="{fill}" '
+        f'stroke="{stroke}" stroke-width="2"/>'
+    ]
+    if kind == "boundary":
+        # 用户黑板画法：左边竖线，中间横线连到圆；不是顶部横线。
+        vx = cx - r * 1.55
+        parts.append(
+            f'<line x1="{vx:.1f}" y1="{cy - r * 1.25:.1f}" x2="{vx:.1f}" y2="{cy + r * 1.25:.1f}" stroke="{stroke}" stroke-width="2"/>'
+        )
+        parts.append(
+            f'<line x1="{vx:.1f}" y1="{cy:.1f}" x2="{cx - r:.1f}" y2="{cy:.1f}" stroke="{stroke}" stroke-width="2"/>'
+        )
+    elif kind == "control":
+        # 控制类：圆周上的左向箭头 <，不画箭身，不朝上/不指圆心。
+        tip = (cx - r * 0.34, cy - r * 0.92)
+        upper = (cx + r * 0.06, cy - r * 1.10)
+        lower = (cx + r * 0.06, cy - r * 0.74)
+        parts.append(
+            f'<polyline points="{upper[0]:.1f},{upper[1]:.1f} '
+            f'{tip[0]:.1f},{tip[1]:.1f} {lower[0]:.1f},{lower[1]:.1f}" '
+            f'fill="none" stroke="{stroke}" stroke-width="2.8" '
+            f'stroke-linecap="round" stroke-linejoin="round"/>'
+        )
+    else:
+        parts.append(
+            f'<line x1="{cx - r:.1f}" y1="{cy + r + 8:.1f}" x2="{cx + r:.1f}" y2="{cy + r + 8:.1f}" stroke="{stroke}" stroke-width="2"/>'
+        )
+    return "".join(parts)
+
+
+def _vopc_lines(value):
+    if isinstance(value, str):
+        return [ln.strip() for ln in value.splitlines() if ln.strip()]
+    if isinstance(value, (list, tuple)):
+        return [str(x).strip() for x in value if str(x).strip()]
+    return []
+
+
+def _draw_vopc_details(nodes, data, title):
+    """每个类一块：BCE 图标、下划线类名、属性、横线、操作；不画外框、不画关系线。"""
+    colors = {
+        "boundary": ("#eef4ff", "#6f8cc9"),
+        "control": ("#fff3dd", "#c49a4a"),
+        "entity": ("#eaf7ef", "#6fa883"),
+    }
+    cols = data.get("columns")
+    try:
+        cols = int(cols or 0)
+    except (TypeError, ValueError):
+        cols = 0
+    cols = min(max(1, cols or min(3, len(nodes))), len(nodes), 4)
+    max_text = max(
+        [_label_len(n["label"]) for n in nodes]
+        + [_label_len(x) for n in nodes for x in n["attrs"] + n["ops"]]
+        + [100]
+    )
+    block_w = max(300, max_text + 42)
+    gap = 34
+    rows = [nodes[i : i + cols] for i in range(0, len(nodes), cols)]
+    left = 36
+    top = 42
+    row_gap = 30
+
+    def block_height(n):
+        h = 96
+        h += len(n["attrs"]) * 18
+        if n["attrs"] and n["ops"]:
+            h += 18
+        h += len(n["ops"]) * 18
+        return h + 12
+
+    heights = [max(block_height(n) for n in row) for row in rows]
+    width = left * 2 + cols * block_w + (cols - 1) * gap
+    height = top + sum(heights) + max(0, len(rows) - 1) * row_gap + 28
+    body = []
+    y = top
+    for row_i, row in enumerate(rows):
+        for col_i, n in enumerate(row):
+            x = left + col_i * (block_w + gap)
+            fill, stroke = colors[n["kind"]]
+            cx = x + block_w / 2
+            icon_cy = y + 28
+            body.append(_bce_icon(n["kind"], cx, icon_cy, 24, fill, stroke))
+            name_y = y + 72
+            body.append(
+                f'<text x="{cx:.1f}" y="{name_y:.1f}" font-size="13" font-weight="700" '
+                f'fill="{INK}" text-anchor="middle" font-family="system-ui, sans-serif">'
+                f"{_esc(n['label'])}</text>"
+            )
+            underline = max(36, _label_len(n["label"]))
+            body.append(
+                f'<line x1="{cx - underline / 2:.1f}" y1="{name_y + 5:.1f}" '
+                f'x2="{cx + underline / 2:.1f}" y2="{name_y + 5:.1f}" '
+                f'stroke="{INK}" stroke-width="1.2"/>'
+            )
+            ty = y + 96
+            for a in n["attrs"]:
+                body.append(
+                    f'<text x="{x + 6:.1f}" y="{ty:.1f}" font-size="12" fill="#4f5568" '
+                    f'font-family="system-ui, sans-serif">{_esc(_clip(a, 34))}</text>'
+                )
+                ty += 18
+            if n["attrs"] and n["ops"]:
+                sep_y = ty - 4
+                body.append(
+                    f'<line x1="{x + 6:.1f}" y1="{sep_y:.1f}" '
+                    f'x2="{x + block_w - 6:.1f}" y2="{sep_y:.1f}" '
+                    f'stroke="{stroke}" stroke-width="1"/>'
+                )
+                ty += 18
+            for o in n["ops"]:
+                body.append(
+                    f'<text x="{x + 6:.1f}" y="{ty:.1f}" font-size="12" fill="#4f5568" '
+                    f'font-family="system-ui, sans-serif">{_esc(_clip(o, 34))}</text>'
+                )
+                ty += 18
+        y += heights[row_i] + row_gap
+    return _canvas(width, height, "".join(body), title)
+
+
+def _route_edge(sx, sy, ex, ey, obstacles, radius, bounds):
+    """通用边路由：直线不撞圆就直连，撞到障碍就选一条不撞的二次曲线。
+
+    obstacles: [(id, cx, cy), ...]；bounds: (left, top, right, bottom)。
+    返回 (path_d, label_x, label_y, end_ux, end_uy)。
+    """
+    dx, dy = ex - sx, ey - sy
+    length = math.hypot(dx, dy) or 1
+    ux, uy = dx / length, dy / length
+    mx, my = (sx + ex) / 2, (sy + ey) / 2
+
+    def blocked(cx, cy, extra=0):
+        for _nid, px, py in obstacles:
+            if math.hypot(px - cx, py - cy) < radius + 10 + extra:
+                return True
+        return False
+
+    # 直线路径：只检查线段本身，不检查端点所在圆。
+    straight_ok = True
+    for _nid, px, py in obstacles:
+        t = ((px - sx) * dx + (py - sy) * dy) / (length * length)
+        if 0 < t < 1:
+            qx, qy = sx + t * dx, sy + t * dy
+            if math.hypot(px - qx, py - qy) < radius + 14:
+                straight_ok = False
+                break
+    if straight_ok:
+        return f"M {sx:.1f},{sy:.1f} L {ex:.1f},{ey:.1f}", mx, my, ux, uy
+
+    left, top, right, bottom = bounds
+    # 优先选择空间更大的一侧；再按偏移从小到大试，选不撞且不出界的方案。
+    up_first = (my - top) >= (bottom - my)
+    signs = (-1, 1) if up_first else (1, -1)
+    best = None
+    for magnitude in (2.4, 3.6, 5.0):
+        for sign in signs:
+            cx = mx - uy * radius * magnitude * sign
+            cy = my + ux * radius * magnitude * sign
+            hits = 0
+            out = 0
+            for t in (0.2, 0.4, 0.6, 0.8):
+                qx = (1 - t) ** 2 * sx + 2 * (1 - t) * t * cx + t**2 * ex
+                qy = (1 - t) ** 2 * sy + 2 * (1 - t) * t * cy + t**2 * ey
+                if blocked(qx, qy):
+                    hits += 1
+                if qx < left or qx > right or qy < top or qy > bottom:
+                    out += 1
+            score = (hits, out, magnitude)
+            if best is None or score < best[0]:
+                best = (score, cx, cy)
+    _score, cx, cy = best
+    lx = (sx + 2 * cx + ex) / 4
+    ly = (sy + 2 * cy + ey) / 4
+    tx, ty = ex - cx, ey - cy
+    tl = math.hypot(tx, ty) or 1
+    return f"M {sx:.1f},{sy:.1f} Q {cx:.1f},{cy:.1f} {ex:.1f},{ey:.1f}", lx, ly, tx / tl, ty / tl
+
+
+def draw_vopc(data, title=""):
+    """VOPC / 鲁棒图：边界、控制、实体圆圈 + 类名/属性/操作。
+
+    nodes: [{id,label,kind,attributes?,operations?,row?,col?}]
+    edges: [{from,to,label?,from_card?,to_card?,arrow?}]
+    """
+    raw_nodes = data.get("nodes") or data.get("items") or []
+    raw_edges = data.get("edges") or data.get("relations") or []
+    if not isinstance(raw_nodes, list) or not raw_nodes:
+        raise ValueError("VOPC 需要 nodes：每个节点给 id、label、kind（boundary/control/entity）")
+    kind_alias = {
+        "boundary": "boundary",
+        "边界": "boundary",
+        "边界类": "boundary",
+        "control": "control",
+        "控制": "control",
+        "控制类": "control",
+        "entity": "entity",
+        "实体": "entity",
+        "实体类": "entity",
+    }
+    nodes = []
+    for i, item in enumerate(raw_nodes):
+        if not isinstance(item, dict):
+            continue
+        kind = kind_alias.get(str(item.get("kind") or item.get("stereotype") or "").strip().lower())
+        if not kind:
+            kind = "entity"
+        nid = str(item.get("id") or item.get("name") or f"n{i + 1}")
+        label = str(item.get("label") or item.get("name") or nid)
+        attrs = _vopc_lines(item.get("attributes") or item.get("attrs"))
+        ops = _vopc_lines(item.get("operations") or item.get("methods"))
+        nodes.append(
+            {
+                "id": nid,
+                "label": label,
+                "kind": kind,
+                "attrs": attrs,
+                "ops": ops,
+                "row": item.get("row"),
+                "col": item.get("col"),
+                "x": item.get("x"),
+                "y": item.get("y"),
+            }
+        )
+    if not nodes:
+        raise ValueError("VOPC 的 nodes 都是空对象，至少给一个边界/控制/实体类")
+    style = str(data.get("style") or data.get("layout") or "").strip().lower()
+    has_detail = any(n["attrs"] or n["ops"] for n in nodes)
+    if style in ("details", "detail", "classes", "class-details", "class_details"):
+        return _draw_vopc_details(nodes, data, title)
+    if not style:
+        style = "details" if has_detail and not raw_edges else "structure"
+    # structure 模式只画圆圈/关系，不把属性操作塞进关系图
+    if style in ("structure", "relations", "relation", "graph"):
+        for n in nodes:
+            n["attrs"] = []
+            n["ops"] = []
+    kind_row = {"boundary": 0, "control": 1, "entity": 2}
+    kind_of = {n["id"]: n["kind"] for n in nodes}
+    rows = {}
+    for n in nodes:
+        row = n.get("row")
+        if row is None:
+            row = kind_row.get(n["kind"], 1)
+        try:
+            row = int(row)
+        except (TypeError, ValueError):
+            row = kind_row.get(n["kind"], 1)
+        n["_row"] = row
+        rows.setdefault(row, []).append(n)
+    for row, items in rows.items():
+        items.sort(key=lambda n: n.get("col") if isinstance(n.get("col"), (int, float)) else 10**9)
+    max_row = max(rows)
+    detail_lines = max((len(n["attrs"]) + len(n["ops"]) for n in nodes), default=0)
+    has_detail = detail_lines > 0
+    row_h = max(220, 125 + detail_lines * 18 + 26) if has_detail else 190
+    max_cols = max(len(v) for v in rows.values())
+    max_text = max(
+        [_label_len(n["label"]) for n in nodes]
+        + [_label_len(x) for n in nodes for x in n["attrs"] + n["ops"]]
+        + [80]
+    )
+    col_gap = max(250, max_text + 80)
+    width = max(720, max_cols * col_gap + 100)
+    top = 95
+    pos = {}
+    for row, items in rows.items():
+        y = top + row * row_h
+        total = len(items)
+        start = (width - (total - 1) * col_gap) / 2 if total > 1 else width / 2
+        for i, n in enumerate(items):
+            x = n.get("x") if isinstance(n.get("x"), (int, float)) else start + i * col_gap
+            yy = n.get("y") if isinstance(n.get("y"), (int, float)) else y
+            pos[n["id"]] = (float(x), float(yy))
+    height = top + max_row * row_h + (145 if data.get("legend", True) else 70)
+    radius = 38
+    colors = {
+        "boundary": ("#eef4ff", "#6f8cc9"),
+        "control": ("#fff3dd", "#c49a4a"),
+        "entity": ("#eaf7ef", "#6fa883"),
+    }
+    body = []
+
+    def edge_seg(a, b):
+        if a not in pos or b not in pos:
+            return None
+        x1, y1 = pos[a]
+        x2, y2 = pos[b]
+        dx, dy = x2 - x1, y2 - y1
+        dist = math.hypot(dx, dy)
+        if dist < 1:
+            return None
+        ux, uy = dx / dist, dy / dist
+        return (
+            x1 + ux * (radius + 5),
+            y1 + uy * (radius + 5),
+            x2 - ux * (radius + 5),
+            y2 - uy * (radius + 5),
+            ux,
+            uy,
+        )
+
+    mult_cards = []  # 多重性文字最后画，否则会被后画的圆圈盖住
+    for edge in raw_edges or []:
+        if isinstance(edge, (list, tuple)) and len(edge) >= 2:
+            a, b = str(edge[0]), str(edge[1])
+            label = str(edge[2]) if len(edge) > 2 else ""
+            extra = {}
+        elif isinstance(edge, dict):
+            a = str(edge.get("from") or edge.get("source") or "")
+            b = str(edge.get("to") or edge.get("target") or "")
+            label = str(edge.get("label") or "")
+            extra = edge
+        else:
+            continue
+        seg = edge_seg(a, b)
+        if not seg:
+            continue
+        sx, sy, ex, ey, ux, uy = seg
+        obstacles = [(n["id"], *pos[n["id"]]) for n in nodes if n["id"] not in (a, b)]
+        path_d, lx, ly, ux, uy = _route_edge(
+            sx, sy, ex, ey, obstacles, radius, (0, 0, width, height)
+        )
+        arrow = bool(extra.get("arrow") or data.get("directed"))
+        dash = ' stroke-dasharray="6 5"' if extra.get("dashed") else ""
+        body.append(f'<path d="{path_d}" fill="none" stroke="{LINE}" stroke-width="1.6"{dash}/>')
+        if arrow:
+            bx, by = ex - ux * 10, ey - uy * 10
+            px, py = -uy * 5, ux * 5
+            body.append(
+                f'<polygon points="{ex:.1f},{ey:.1f} {bx + px:.1f},{by + py:.1f} '
+                f'{bx - px:.1f},{by - py:.1f}" fill="{LINE}"/>'
+            )
+        if label:
+            body.append(
+                f'<text x="{lx:.1f}" y="{ly - 6:.1f}" font-size="12" fill="#6b6f80" '
+                f'text-anchor="middle" font-family="system-ui, sans-serif">{_esc(label)}</text>'
+            )
+        # 多重性只画在实体—实体关系两端：1 表示一，* 表示 m/n。
+        if kind_of.get(a) == "entity" and kind_of.get(b) == "entity":
+            for card, at_start in (
+                (extra.get("from_card") or extra.get("from_multiplicity"), True),
+                (extra.get("to_card") or extra.get("to_multiplicity"), False),
+            ):
+                if not card:
+                    continue
+                card = str(card).strip()
+                if card.casefold() in ("m", "n", "many", "多", "0..*", "1..*"):
+                    card = "*"
+                cx = sx if at_start else ex
+                cy = sy if at_start else ey
+                mult_cards.append(
+                    f'<text x="{cx + (15 if at_start else -15):.1f}" y="{cy - 9:.1f}" '
+                    f'font-size="13" font-weight="600" fill="#5f6475" text-anchor="middle" '
+                    f'font-family="system-ui, sans-serif">{_esc(card)}</text>'
+                )
+
+    for n in nodes:
+        cx, cy = pos[n["id"]]
+        fill, stroke = colors[n["kind"]]
+        body.append(_bce_icon(n["kind"], cx, cy, radius, fill, stroke))
+        if n["attrs"] or n["ops"]:
+            box_w = max(
+                180,
+                _label_len(n["label"]) + 30,
+                *([_label_len(x) + 26 for x in n["attrs"] + n["ops"]] or [0]),
+            )
+            left = cx - box_w / 2
+            name_y = cy + radius + 22
+            box_top = name_y + 8
+            section = 24
+            box_h = (
+                section
+                + (len(n["attrs"]) + len(n["ops"])) * 18
+                + (8 if n["attrs"] and n["ops"] else 0)
+                + 8
+            )
+            body.append(
+                f'<rect x="{left:.1f}" y="{box_top:.1f}" width="{box_w:.1f}" '
+                f'height="{box_h:.1f}" rx="6" fill="#ffffff" stroke="{stroke}" stroke-width="1.5"/>'
+            )
+            body.append(
+                f'<text x="{cx:.1f}" y="{box_top + 17:.1f}" font-size="13" font-weight="700" '
+                f'fill="{INK}" text-anchor="middle" font-family="system-ui, sans-serif">'
+                f"{_esc(n['label'])}</text>"
+            )
+            body.append(
+                f'<line x1="{left:.1f}" y1="{box_top + section:.1f}" '
+                f'x2="{left + box_w:.1f}" y2="{box_top + section:.1f}" stroke="{stroke}" stroke-width="1"/>'
+            )
+            y = box_top + section + 16
+            for a in n["attrs"]:
+                body.append(
+                    f'<text x="{left + 10:.1f}" y="{y:.1f}" font-size="12" fill="#4f5568" '
+                    f'font-family="system-ui, sans-serif">{_esc(_clip(a, 32))}</text>'
+                )
+                y += 18
+            if n["attrs"] and n["ops"]:
+                body.append(
+                    f'<line x1="{left:.1f}" y1="{y - 8:.1f}" '
+                    f'x2="{left + box_w:.1f}" y2="{y - 8:.1f}" stroke="{stroke}" stroke-width="1"/>'
+                )
+            for o in n["ops"]:
+                body.append(
+                    f'<text x="{left + 10:.1f}" y="{y:.1f}" font-size="12" fill="#4f5568" '
+                    f'font-family="system-ui, sans-serif">{_esc(_clip(o, 32))}</text>'
+                )
+                y += 18
+        else:
+            body.append(
+                f'<text x="{cx:.1f}" y="{cy + radius + 26:.1f}" font-size="13" font-weight="600" '
+                f'fill="{INK}" text-anchor="middle" font-family="system-ui, sans-serif">'
+                f"{_esc(n['label'])}</text>"
+            )
+    if mult_cards:
+        body.extend(mult_cards)
+    if data.get("legend", True):
+        ly = height - 48
+        lx = 55
+        for kind, text in (("boundary", "边界类"), ("control", "控制类"), ("entity", "实体类")):
+            fill, stroke = colors[kind]
+            body.append(_bce_icon(kind, lx, ly - 4, 11, fill, stroke))
+            body.append(
+                f'<text x="{lx + 20:.1f}" y="{ly:.1f}" font-size="12" fill="#6b6f80" '
+                f'font-family="system-ui, sans-serif">{text}</text>'
+            )
+            lx += 130
+        body.append(
+            f'<text x="{lx:.1f}" y="{ly:.1f}" font-size="11" fill="#8a8fa3" '
+            f'font-family="system-ui, sans-serif">实线=关联，箭头=方向</text>'
+        )
+    return _canvas(width, height, "".join(body), title)
+
+
 GRAPHVIZ_BUILDERS = {
     "tree": _dot_tree,
+    "pert": _dot_pert,
     "flow": _dot_flow,
     "graph": _dot_graph_plain,
     "dataflow": _dot_dataflow,
@@ -3886,6 +5785,11 @@ GRAPHVIZ_BUILDERS = {
 
 DRAWERS = {
     "tree": draw_tree,
+    "usecase": draw_usecase_uml,
+    "use-case": draw_usecase,
+    "activity": draw_activity_uml,
+    "swimlane": draw_swimlane,
+    "pert": draw_pert,
     "flow": draw_flow,
     "flowchart": draw_flow,
     "ns": draw_ns,
@@ -3907,30 +5811,139 @@ DRAWERS = {
     "er": draw_er,
     "state": draw_flow,
     "erd": draw_er,
+    "vopc": draw_vopc,
+    "robustness": draw_vopc,
 }
 
 KIND_ALIAS = {
-    "树": "tree", "树形": "tree", "tree": "tree",
-    "流程图": "flow", "流程": "flow", "flowchart": "flow", "flow": "flow",
-    "盒图": "ns", "ns图": "ns", "n-s图": "ns", "n-s": "ns", "ns": "ns",
-    "nassi": "ns", "nassi-shneiderman": "ns", "nsd": "ns",
-    "pad": "pad", "pad图": "pad", "问题分析图": "pad", "问题分析": "pad",
-    "图": "graph", "关系图": "graph", "graph": "graph",
-    "dtree": "dtree", "decision_tree": "dtree", "decisiontree": "dtree",
-    "decision tree": "dtree", "判定树": "dtree", "决策树": "dtree",
-    "判定树图": "dtree", "决策树图": "dtree", "dt": "dtree",
-    "数据流图": "dataflow", "数据流": "dataflow", "dfd": "dataflow", "dataflow": "dataflow",
-    "架构图": "arch", "架构": "arch", "arch": "arch", "architecture": "arch",
-    "时序图": "sequence", "时序": "sequence", "sequence": "sequence",
-    "图表": "chart", "chart": "chart", "柱状图": "chart", "折线图": "chart", "饼图": "chart",
-    "时间线": "timeline", "timeline": "timeline",
-    "er图": "er", "er": "er", "erd": "er", "实体关系图": "er", "ER图": "er",
-    "状态图": "state", "状态转换图": "state", "状态机": "state", "state": "state",
-    "statechart": "state", "stm": "state", "fsm": "state",
+    "树": "tree",
+    "树形": "tree",
+    "tree": "tree",
+    "流程图": "flow",
+    "流程": "flow",
+    "flowchart": "flow",
+    "flow": "flow",
+    "盒图": "ns",
+    "ns图": "ns",
+    "n-s图": "ns",
+    "n-s": "ns",
+    "ns": "ns",
+    "nassi": "ns",
+    "nassi-shneiderman": "ns",
+    "nsd": "ns",
+    "pad": "pad",
+    "pad图": "pad",
+    "问题分析图": "pad",
+    "问题分析": "pad",
+    "图": "graph",
+    "关系图": "graph",
+    "graph": "graph",
+    "dtree": "dtree",
+    "decision_tree": "dtree",
+    "decisiontree": "dtree",
+    "decision tree": "dtree",
+    "判定树": "dtree",
+    "决策树": "dtree",
+    "判定树图": "dtree",
+    "决策树图": "dtree",
+    "dt": "dtree",
+    "数据流图": "dataflow",
+    "数据流": "dataflow",
+    "dfd": "dataflow",
+    "dataflow": "dataflow",
+    "架构图": "arch",
+    "架构": "arch",
+    "arch": "arch",
+    "architecture": "arch",
+    "时序图": "sequence",
+    "时序": "sequence",
+    "sequence": "sequence",
+    "顺序图": "sequence",
+    "序列图": "sequence",
+    "sequence diagram": "sequence",
+    "图表": "chart",
+    "chart": "chart",
+    "柱状图": "chart",
+    "折线图": "chart",
+    "饼图": "chart",
+    "时间线": "timeline",
+    "timeline": "timeline",
+    "er图": "er",
+    "er": "er",
+    "erd": "er",
+    "实体关系图": "er",
+    "ER图": "er",
+    "状态图": "state",
+    "状态转换图": "state",
+    "状态机": "state",
+    "state": "state",
+    "statechart": "state",
+    "stm": "state",
+    "fsm": "state",
+    "vopc": "vopc",
+    "vopc类图": "vopc",
+    "类图": "vopc",
+    "类结构图": "vopc",
+    "分析类图": "vopc",
+    "分析类结构图": "vopc",
+    "分析类模型图": "vopc",
+    "class diagram": "vopc",
+    "鲁棒图": "vopc",
+    "robustness": "vopc",
+    "structure": "vopc",
+    "静态结构图": "vopc",
+    "bce": "vopc",
+    "usecase": "usecase",
+    "用例图": "usecase",
+    "系统用例图": "usecase",
+    "use-case": "usecase",
+    "usecase diagram": "usecase",
+    "用例模型": "usecase",
+    "activity": "activity",
+    "活动图": "activity",
+    "泳道图": "activity",
+    "带泳道活动图": "activity",
+    "泳道活动图": "activity",
+    "activity diagram": "activity",
+    "swimlane": "activity",
+    "pert": "pert",
+    "pert图": "pert",
+    "网络图": "pert",
+    "网络计划图": "pert",
+    "双代号网络图": "pert",
+    "双代号": "pert",
+    "网络计划": "pert",
+    "pert diagram": "pert",
+    "pert网络图": "pert",
+    "aoa": "pert",
+    "arrow diagram": "pert",
+    "activity-on-arrow": "pert",
+    "边界类图": "vopc",
+    "圆圈类图": "vopc",
 }
 
 
-def draw_diagram(kind=None, data=None, title="", **kwargs) -> str:
+def _has_decision_nodes(data):
+    nodes = data.get("nodes") if isinstance(data, dict) else None
+    if not isinstance(nodes, list):
+        return False
+    return any(
+        isinstance(n, dict)
+        and str(n.get("kind") or "").strip().lower() in ("decision", "判断", "条件")
+        for n in nodes
+    )
+
+
+def draw_diagram(
+    kind=None,
+    data=None,
+    title="",
+    save_path="",
+    deliverable=False,
+    spec=None,
+    deliverable_key="",
+    **kwargs,
+) -> str:
     """结构化画图入口：返回和 render_html 一样的 JSON 回执（带 artifact_id）。
 
     兼容模型几种常见给法：
@@ -3940,16 +5953,151 @@ def draw_diagram(kind=None, data=None, title="", **kwargs) -> str:
     （以前只认 kind 这个参数名，模型按 schema 传 type 就 TypeError，然后它退回
       render_html 白等十几秒——所以这里必须宽容。）
     """
-    raw_kind = str(kind or kwargs.get("type") or kwargs.get("diagram")
-                   or kwargs.get("diagram_type") or "").strip().lower()
-    key = KIND_ALIAS.get(raw_kind) or raw_kind
+    raw_kind = (
+        str(kind or kwargs.get("type") or kwargs.get("diagram") or kwargs.get("diagram_type") or "")
+        .strip()
+        .lower()
+    )
+    # 自动路由归一化：容忍 "UML 活动图"、英文大小写、前后空白
+    normalized = re.sub(r"^uml[\s_\-]*", "", raw_kind, flags=re.I).strip()
+    compact = re.sub(r"\s+", "", normalized)
+    key = (
+        KIND_ALIAS.get(normalized)
+        or KIND_ALIAS.get(normalized.lower())
+        or KIND_ALIAS.get(compact)
+        or KIND_ALIAS.get(compact.lower())
+        or KIND_ALIAS.get(raw_kind)
+        or raw_kind
+    )
     drawer = DRAWERS.get(key)
     if drawer is None:
-        return json.dumps({
-            "error": f"不认识的图类型「{kind}」。可选：tree（树）/ flow（流程图）/ ns（盒图）/ dtable（判定表）/ pad（问题分析图）/ graph（关系图）/ "
-                     f"dataflow（数据流图）/ arch（架构图）/ sequence（时序图）/ chart（图表）/ "
-                     f"timeline（时间线）/ er（ER 图）/ state（状态转换图）。要自由创意排版就用 render_html。"
-        }, ensure_ascii=False)
+        return json.dumps(
+            {
+                "error": f"不认识的图类型「{kind}」。可选：tree（树）/ flow（流程图）/ ns（盒图）/ dtable（判定表）/ pad（问题分析图）/ graph（关系图）/ "
+                f"dataflow（数据流图）/ arch（架构图）/ sequence（时序图）/ chart（图表）/ "
+                f"timeline（时间线）/ er（ER 图）/ state（状态转换图）/ vopc（VOPC 边界-控制-实体圆圈类图）/ pert（PERT/双代号网络图）/ activity（泳道活动图）。要自由创意排版就用 render_html。"
+            },
+            ensure_ascii=False,
+        )
+    # 统一入口：spec 在同一个调用里编译（source 锁 + Python + C + 判断表），
+    # 通过后直接把编译出的 diagram 交给渲染；失败不画。
+    raw_data_given = data is not None or any(
+        kwargs.get(k) is not None
+        for k in (
+            "nodes",
+            "edges",
+            "layers",
+            "entities",
+            "relations",
+            "items",
+            "actors",
+            "messages",
+            "classes",
+            "activities",
+            "lanes",
+            "usecases",
+        )
+    )
+    # spec 只对这几类图有编译器；其它类型（pert/flow/graph/er…）没有 spec 概念
+    _SPEC_KINDS = {"usecase", "sequence", "structure", "activity"}
+    _SPEC_BODY_KEYS = {
+        "activity": ("lanes", "nodes", "edges", "decisions"),
+        "usecase": ("actors", "use_cases", "usecases", "relations", "system", "system_name"),
+        "structure": ("classes", "nodes", "edges", "relations"),
+        "sequence": ("participants", "actors", "messages"),
+    }
+    spec_notes = []  # 给模型的非阻断提醒（合并 / 忽略 spec 等）
+    spec_merged_fields = []  # 本次从 data 合并进 spec 的图形体字段
+    spec_compiled = False
+
+    def _spec_hint():
+        if spec_merged_fields:
+            return (
+                "\n（已自动合并：图形体字段 "
+                + "、".join(spec_merged_fields)
+                + " 取自 data，goal/source/coverage 等校验信息取自 spec。）"
+            )
+        if spec is not None and raw_data_given:
+            return (
+                "\n（提醒：spec 里已经有图形体，data 被忽略；要么只传 spec 走覆盖校验，"
+                "要么只传 data 直接画。）"
+            )
+        return ""
+
+    if spec is not None:
+        if isinstance(spec, str):
+            try:
+                spec = json.loads(spec)
+            except Exception:
+                spec = None
+        if not isinstance(spec, dict):
+            return json.dumps({"error": "spec 必须是对象"}, ensure_ascii=False)
+        compile_kind = "structure" if key == "vopc" else key
+        if compile_kind not in _SPEC_KINDS:
+            if raw_data_given and isinstance(data, dict) and data:
+                spec = None
+                spec_notes.append(
+                    f"「{key}」这类图没有 spec 编译器（spec 只适用于 usecase/sequence/structure/activity），"
+                    "已忽略 spec，直接用 data 渲染"
+                )
+            else:
+                return json.dumps(
+                    {
+                        "error": f"「{key}」这类图没有 spec 编译器：spec 只适用于 "
+                        "usecase/sequence/structure/activity。请把图数据放进 data 直接传，"
+                        '例如 draw_diagram(type="pert", data={...})，不要传 spec。'
+                    },
+                    ensure_ascii=False,
+                )
+        if spec is not None:
+            # 通用契约：同时给 data + spec 时，图形体字段 spec 缺哪个就用 data 补哪个；
+            # goal/source/coverage 等校验信息始终以 spec 为准，合并后仍走完整编译校验。
+            if raw_data_given and isinstance(data, dict):
+                merged = dict(spec)
+                for field in _SPEC_BODY_KEYS.get(compile_kind, ()):
+                    if not merged.get(field) and data.get(field) is not None:
+                        merged[field] = data[field]
+                        spec_merged_fields.append(field)
+                spec = merged
+            if (
+                key == "usecase"
+                and not spec.get("actors")
+                and not (spec.get("use_cases") or spec.get("usecases"))
+            ):
+                return json.dumps(
+                    {
+                        "error": "spec 里没有 actors/use_cases：用例模型必须把参与者和用例写进 spec"
+                        + _spec_hint()
+                    },
+                    ensure_ascii=False,
+                )
+            compiled = diagram_model_compiler.compile_diagram(compile_kind, spec)
+            if compiled.get("error"):
+                return json.dumps(
+                    {
+                        "error": str(compiled["error"]) + _spec_hint(),
+                        "diagnostics": compiled.get("diagnostics") or [],
+                    },
+                    ensure_ascii=False,
+                )
+            if not compiled.get("ok"):
+                msgs = [
+                    d.get("message", "")
+                    for d in compiled.get("diagnostics", [])
+                    if d.get("severity") == "error"
+                ]
+                return json.dumps(
+                    {
+                        "error": "模型编译不通过，先修 spec：\n- "
+                        + "\n- ".join(msgs[:12])
+                        + _spec_hint(),
+                        "diagnostics": compiled.get("diagnostics") or [],
+                        "summary": compiled.get("summary"),
+                    },
+                    ensure_ascii=False,
+                )
+            data = compiled.get("diagram")
+            spec_compiled = True
     if isinstance(data, str):
         try:
             data = json.loads(data)
@@ -3957,16 +6105,96 @@ def draw_diagram(kind=None, data=None, title="", **kwargs) -> str:
             data = None
     if not isinstance(data, dict) or not data:
         # 顶层直接给 nodes / edges / layers / entities 也认
-        data = {k: kwargs[k] for k in
-                ("nodes", "edges", "layers", "entities", "relations", "items",
-                 "actors", "messages", "labels", "values", "kind", "root", "start",
-                 "notation", "dfd_style", "draw_style", "style", "method", "symbol")
-                if k in kwargs and kwargs[k] is not None}
+        data = {
+            k: kwargs[k]
+            for k in (
+                "nodes",
+                "edges",
+                "layers",
+                "entities",
+                "relations",
+                "items",
+                "actors",
+                "messages",
+                "labels",
+                "values",
+                "kind",
+                "root",
+                "start",
+                "activities",
+                "critical_path",
+                "critical",
+                "lanes",
+                "usecases",
+                "cases",
+                "relations",
+                "system",
+                "system_name",
+                "notation",
+                "dfd_style",
+                "draw_style",
+                "style",
+                "method",
+                "symbol",
+            )
+            if k in kwargs and kwargs[k] is not None
+        }
     if not isinstance(data, dict) or not data:
         return json.dumps({"error": "data 是空的，至少要给节点/层/条目"}, ensure_ascii=False)
+    # PERT 默认用最简单画法：给了任务表（dependencies）就自动排双代号网络，
+    # 能合并节点就不用虚活动（考试题绝大多数都可以这么画）。
+    if key == "pert" and data.get("dependencies"):
+        auto = _pert_auto_aoa(data["dependencies"])
+        if auto:
+            data = {k: v for k, v in data.items() if k != "activities"}
+            data.update(auto)
+    # 带判断的活动图/流程图必须有判断表；这一步内置在 draw_diagram 里，不用单独再多调一个工具：
+    #   1) 传了 plan_id → 用那张表校验；
+    #   2) data.decisions 直接内联判断表 → 现场登记并校验；
+    #   3) 都没给 → 自动复用本会话同 kind、同决策节点 id 的最近一张表。
+    if not spec_compiled and key in ("activity", "flow") and _has_decision_nodes(data):
+        plan_id = str(kwargs.get("plan_id") or kwargs.get("plan") or "").strip()
+        plan_error = ""
+        if plan_id:
+            plan_error = diagram_plan_tool.validate_for_draw(plan_id, key, data)
+        else:
+            inline = data.get("decisions")
+            if inline is None and isinstance(data.get("plan"), dict):
+                inline = data["plan"].get("decisions")
+            if isinstance(inline, list) and inline:
+                try:
+                    plan = diagram_plan_tool._canonical(
+                        key, str(data.get("goal") or title or ""), inline
+                    )
+                except ValueError as exc:
+                    return json.dumps(
+                        {"error": "判断表校验不通过：" + str(exc)}, ensure_ascii=False
+                    )
+                plan_error = diagram_plan_tool.validate_plan(plan, key, data)
+            else:
+                matched = diagram_plan_tool.find_matching_plan(key, data)
+                plan_error = diagram_plan_tool.validate_for_draw(matched, key, data)
+        if plan_error:
+            return json.dumps(
+                {
+                    "error": "判断表校验不通过：" + plan_error,
+                },
+                ensure_ascii=False,
+            )
+    # 先过图语义校验：格式合法但流程/关系不合法时，直接让模型修数据，别先画出一张错图
+    semantic_errors, _semantic_warnings = validate_diagram(key, data)
+    if semantic_errors:
+        return json.dumps(
+            {
+                "error": "图语义校验不通过，请修正数据后重新调用 draw_diagram：\n- "
+                + "\n- ".join(semantic_errors[:12])
+                + _spec_hint(),
+            },
+            ensure_ascii=False,
+        )
     if key == "dataflow" and not any(
-            data.get(k) for k in ("notation", "dfd_style", "draw_style", "style",
-                                  "method", "symbol")):
+        data.get(k) for k in ("notation", "dfd_style", "draw_style", "style", "method", "symbol")
+    ):
         # 模型有时把画法放在顶层参数上（draw_diagram(type=..., notation="gane")）
         for k in ("notation", "dfd_style", "draw_style", "style", "method", "symbol"):
             if kwargs.get(k):
@@ -3978,14 +6206,17 @@ def draw_diagram(kind=None, data=None, title="", **kwargs) -> str:
         # 统一自绘：解析 sequence / if-else / do-until，全部用同一套画法
         try:
             svg = _flow_custom_svg(data, bool(title))
-        except Exception as exc:         # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001
             print(f"[diagram] flow 结构化排版失败：{type(exc).__name__}: {exc}", flush=True)
             svg = ""
         if not svg:
-            return json.dumps({
-                "error": "流程图结构无法自动排版。请检查数据：单一入口、单一出口、"
-                         "分支最终汇合到同一个点、循环只有一条回边且回边指向循环头。修正后重新调用 draw_diagram。",
-            }, ensure_ascii=False)
+            return json.dumps(
+                {
+                    "error": "流程图结构无法自动排版。请检查数据：单一入口、单一出口、"
+                    "分支最终汇合到同一个点、循环只有一条回边且回边指向循环头。修正后重新调用 draw_diagram。",
+                },
+                ensure_ascii=False,
+            )
     builder = GRAPHVIZ_BUILDERS.get(key) if not svg else None
     if builder:
         try:
@@ -4004,7 +6235,7 @@ def draw_diagram(kind=None, data=None, title="", **kwargs) -> str:
                     svg = _fix_hr_lines(svg)
                 if svg and key == "dataflow":
                     svg = _inject_open_rects(svg, dot_src, notation=dfd_notation)
-        except Exception as exc:         # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001
             print(f"[diagram] {key} 构建 DOT 失败：{type(exc).__name__}: {exc}", flush=True)
             svg = ""
     # er 不走 graphviz（属性绕实体一圈的教材画法 graphviz 排不出来），直接用内置布局
@@ -4013,45 +6244,116 @@ def draw_diagram(kind=None, data=None, title="", **kwargs) -> str:
             svg = drawer(data, "")
         except ValueError as exc:
             return json.dumps({"error": str(exc)}, ensure_ascii=False)
-        except Exception as exc:                 # noqa: BLE001
-            return json.dumps({"error": f"画图失败：{type(exc).__name__}: {exc}"},
-                              ensure_ascii=False)
-    if not svg and key in ("state", "dataflow"):
+        except Exception as exc:  # noqa: BLE001
+            return json.dumps(
+                {"error": f"画图失败：{type(exc).__name__}: {exc}"}, ensure_ascii=False
+            )
+    if not svg and key in ("state", "dataflow", "pert"):
         # 这几类退回旧画法会画成完全不同的样式（比如 ER 变成表格），不如直接报错让模型重画
-        return json.dumps({
-            "error": "graphviz 渲染失败（可能超时），请重新调用一次 draw_diagram；"
-                     "如果连续失败，把数据精简一点再试。",
-        }, ensure_ascii=False)
+        return json.dumps(
+            {
+                "error": "graphviz 渲染失败（可能超时），请重新调用一次 draw_diagram；"
+                "如果连续失败，把数据精简一点再试。",
+            },
+            ensure_ascii=False,
+        )
     if not svg:
         # 其它类型退回内置简易布局，功能不丢
         try:
-            svg = drawer(data, "")      # 图名由卡片标题显示，SVG 里不再重复画
+            svg = drawer(data, "")  # 图名由卡片标题显示，SVG 里不再重复画
         except ValueError as exc:
             return json.dumps({"error": str(exc)}, ensure_ascii=False)
-        except Exception as exc:                 # noqa: BLE001
-            return json.dumps({"error": f"画图失败：{type(exc).__name__}: {exc}"},
-                              ensure_ascii=False)
+        except Exception as exc:  # noqa: BLE001
+            return json.dumps(
+                {"error": f"画图失败：{type(exc).__name__}: {exc}"}, ensure_ascii=False
+            )
 
     doc = (
         '<!doctype html><html><head><meta charset="utf-8">'
-        '<style>'
-        'html,body{margin:0;padding:0;background:transparent;}'
+        "<style>"
+        "html,body{margin:0;padding:0;background:transparent;}"
         'body{font-family:system-ui,-apple-system,"Segoe UI","PingFang SC",'
         '"Microsoft YaHei",sans-serif;overflow-x:auto;}'
-        'svg{display:block;margin:0 auto;max-width:100%;height:auto;}'
-        '</style></head><body>' + svg + '</body></html>'
+        "svg{display:block;margin:0 auto;max-width:100%;height:auto;}"
+        "</style></head><body>" + svg + "</body></html>"
     )
     script = getattr(render, "_RESIZE_SCRIPT", "")
     if script:
         doc = doc.replace("</body>", f"<script>{script}</script></body>", 1)
     aid = render._store(doc, str(title or ""))
     _remember_svg(aid, svg)
+    note = "已经画成卡片给用户看了，正文里一两句话说明画的是什么就行，别再贴任何 SVG/HTML。"
+    if key == "vopc":
+        note += (
+            " 属性/操作/关系已经在图里，正文不要再逐条列出属性和操作清单；"
+            "如果卡片已经包含，就不要再写一遍文字版。"
+        )
     payload = {
         "ok": True,
         "artifact_id": aid,
         "title": str(title or ""),
-        "note": "已经画成卡片给用户看了，正文里一两句话说明画的是什么就行，别再贴任何 SVG/HTML。",
+        "note": note,
+        "deliverable": bool(deliverable),
+        "deliverable_key": str(deliverable_key or kwargs.get("deliverable_key") or "").strip(),
     }
+    # 把“忽略 spec / 合并 data+spec”这类非阻断提醒带回去，模型能知道发生了什么
+    _extra_warnings = list(spec_notes)
+    if spec_merged_fields:
+        _extra_warnings.append(
+            "已把 data 里的图形体字段并入 spec 一起校验：" + "、".join(spec_merged_fields)
+        )
+    if _extra_warnings:
+        payload["warnings"] = _extra_warnings
+    save_path = str(save_path or kwargs.get("save_path") or "").strip()
+    if save_path:
+        try:
+            payload.update(render.save_artifact(aid, save_path))
+            payload["note"] += f" 同时已保存到 workspace/{payload['saved_path']}。"
+        except Exception as exc:  # noqa: BLE001
+            payload["save_error"] = str(exc)
+    if key == "vopc":
+        _kind = {}
+        for _n in data.get("nodes") or []:
+            if isinstance(_n, dict):
+                _kind[str(_n.get("id") or _n.get("label") or "")] = (
+                    str(_n.get("kind") or "").strip().lower()
+                )
+        _missing = []
+        for _e in data.get("edges") or []:
+            if not isinstance(_e, dict):
+                continue
+            _a = str(_e.get("from") or _e.get("source") or "")
+            _b = str(_e.get("to") or _e.get("target") or "")
+            if _kind.get(_a) == "entity" and _kind.get(_b) == "entity":
+                if not str(_e.get("label") or "").strip():
+                    _missing.append(f"{_a}—{_b}")
+        _missing_mult = []
+        for _e in data.get("edges") or []:
+            if not isinstance(_e, dict):
+                continue
+            _a = str(_e.get("from") or _e.get("source") or "")
+            _b = str(_e.get("to") or _e.get("target") or "")
+            if _kind.get(_a) == "entity" and _kind.get(_b) == "entity":
+                if not (
+                    str(_e.get("from_card") or "").strip() and str(_e.get("to_card") or "").strip()
+                ):
+                    _missing_mult.append(f"{_a}—{_b}")
+        _warns = []
+        if _missing:
+            _warns.append(
+                "实体—实体关系缺少中间的关系名（只有 1/* 不够）："
+                + "、".join(_missing[:4])
+                + "。请根据用例文档补真实的 label（如 拥有/包含/属于/对应），"
+                "重新调用 draw_diagram，不要自己编不存在的业务关系。"
+            )
+        if _missing_mult:
+            _warns.append(
+                "实体—实体关系缺少多重性（两端要用 from_card / to_card 标 1、*）："
+                + "、".join(_missing_mult[:6])
+                + "。每条实体关系都要标清几对几，重新调用 draw_diagram 补上。"
+            )
+        if _warns:
+            payload["warning"] = " ".join(_warns)
     if key in ("flow", "flowchart"):
         _fn = _norm_nodes(data.get("nodes"))
         _fe = _norm_edges(data.get("edges"))
@@ -4070,39 +6372,49 @@ def draw_diagram(kind=None, data=None, title="", **kwargs) -> str:
         _dups = sorted({x for x in _dec_labels if x and _dec_labels.count(x) > 1})
         if _dups:
             payload["warning"] = (
-                "同一个判断出现了多次（" + "、".join(_dups[:3]) + "）：分支汇合后的公共部分只画一次，"
-                "两条线并回来再往下，不要给每条分支复制一份相同的后续流程。")
+                "同一个判断出现了多次（"
+                + "、".join(_dups[:3])
+                + "）：分支汇合后的公共部分只画一次，"
+                "两条线并回来再往下，不要给每条分支复制一份相同的后续流程。"
+            )
         if _bad:
             payload["warning"] = (
                 "判断框必须有两条出边（T/F 直接标在判断框的两条出边上），"
                 "不要把公共节点塞在判断和分支之间，也别让下一层再分 T/F。问题判断框："
-                + "、".join(_bad[:3]))
+                + "、".join(_bad[:3])
+            )
     if key == "dtree":
         try:
             payload["book_format_latex"] = _dtree_latex(data)
-        except Exception as exc:                 # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001
             payload["book_format_latex"] = ""
             payload["warning"] = f"判定树 LaTeX 生成失败：{type(exc).__name__}: {exc}"
         try:
             brace = _dtree_brace_svg(data)
             if brace:
-                head = ('<!doctype html><html><head><meta charset="utf-8"><style>'
-                        'html,body{margin:0;padding:0;background:transparent;}'
-                        'svg{display:block;margin:0 auto;max-width:100%;height:auto;}'
-                        '</style></head><body>')
+                head = (
+                    '<!doctype html><html><head><meta charset="utf-8"><style>'
+                    "html,body{margin:0;padding:0;background:transparent;}"
+                    "svg{display:block;margin:0 auto;max-width:100%;height:auto;}"
+                    "</style></head><body>"
+                )
                 bid = render._store(head + brace + "</body></html>", "教材大括号格式")
                 _remember_svg(bid, brace)
                 payload["book_artifact_id"] = bid
                 payload["book_title"] = "教材大括号格式（参照吴俊杰、张淼《软件工程》）"
-        except Exception:                    # noqa: BLE001
+        except Exception:  # noqa: BLE001
             payload["book_artifact_id"] = ""
-        _bad = [n["label"] for n in _dtree_normalize(data)[0]
-                if ("?" in n["label"] or "？" in n["label"] or "是否" in n["label"])]
+        _bad = [
+            n["label"]
+            for n in _dtree_normalize(data)[0]
+            if ("?" in n["label"] or "？" in n["label"] or "是否" in n["label"])
+        ]
         if _bad:
             payload["warning"] = (
                 "节点标签尽量写实体/属性名词，不要写问句（如「会员?」→「会员」），"
                 "判断结果放到 edges[].label（如「是会员 / 不是会员」）。问题节点："
-                + "、".join(_bad[:3]))
+                + "、".join(_bad[:3])
+            )
         payload["note"] = (
             "已经画好两张卡片：通用树形图 + 教材大括号格式（都是图片，网页和 App 都能正常显示）。"
             "正文顺序：① 先说明「上面这张卡片是通用树形图（判定树/决策树的图形表示）」；"
@@ -4111,7 +6423,7 @@ def draw_diagram(kind=None, data=None, title="", **kwargs) -> str:
             "教材只提供格式，不要说「教材原文」。"
         )
     if key == "state":
-        transitions = (data.get("transitions") or data.get("edges") or [])
+        transitions = data.get("transitions") or data.get("edges") or []
         if not transitions:
             payload["warning"] = (
                 "你没给 transitions，图里的状态转移是按 states 顺序自动连的（所以箭头没有事件表达式）。"
@@ -4128,9 +6440,12 @@ SPECS = [
             "description": (
                 "结构化画图：给节点/连线/层级这些数据，服务端生成规范的 SVG 图。"
                 "画**数据结构图（二叉树/红黑树/堆）、流程图、盒图（N-S 图）、PAD（问题分析图）、关系图、数据流图(DFD)、"
-                "架构图、时序图、柱状/折线/饼图、时间线**优先用它——只要几十个 token，"
+                "架构图、时序图、柱状/折线/饼图、时间线、VOPC/鲁棒图**优先用它——只要几十个 token，"
                 "比 render_html 快一个数量级，而且配色统一。"
                 "别自己手写 SVG！创意海报、界面草图、动画、自由排版才用 render_html。\n"
+                "如果同时传 data 和 spec：校验信息（goal/source/coverage）以 spec 为准，"
+                "图形体字段 spec 缺哪个就用 data 补哪个（合并后仍走完整覆盖校验）；"
+                "pert/flow/graph/er 这类没有 spec 编译器的图会忽略 spec、直接用 data 画。\n"
                 "type 取值与 data 结构：\n"
                 "  tree: {nodes:[{id,label,color?}], edges:[{from,to}], root?}  "
                 "color: red/black/green/blue/gold/gray/white（红黑树就用 red / black）\n"
@@ -4177,8 +6492,31 @@ SPECS = [
                 "不要画成 if**；do...while / 当型循环用 kind=while；嵌套简化用 ref 椭圆。\n"
                 "  pad: 问题分析图（PAD）：{steps:[...]}，节点结构和 ns 一样；"
                 "程序从左边竖线开始从上往下排，分支/循环体画在右侧\n"
+                "  pert: PERT/双代号网络图：**优先直接给 dependencies:[{task,preds,duration}]（任务表）**，"
+                "工具会自动排成最简单的双代号网络：能合并节点表达依赖就不用虚活动（考试题绝大多数都不需要虚活动）。"
+                "也可以给 activities:[{name,from,to,duration}] 手动画，只有依赖确实无法合并节点时才用 duration 0 的虚活动；"
+                'critical_path?:["A",...]\n'
+                "    活动在箭线上：节点画圆圈编号；箭线自动标「活动名(总时差)」和「工期 (ES, LS)」（教材/黑板写法）；"
+                "ES/LS/总时差由活动表自动算，不要自己编；"
+                "题目给活动表（起始节点/终止节点/估计时间）时用它，不要用 flow 画方框。\n"
+                "    画之前会做双代号网络校验：唯一源点/汇点、不能有环、同一对节点之间只能有一条活动"
+                "（两条以上必须插入虚活动 duration=0 拆开）；"
+                "critical_path 里的活动必须总时差为 0、工期之和等于总工期；"
+                "如果给了 dependencies（任务表），还会校验 AOA 反推的直接前驱和工期与任务表完全一致。\n"
                 "  graph: {nodes:[{id,label,color?,x?,y?,kind?:circle}], edges:[{from,to,label?}]}"
                 "（不给坐标就自动环形布局）\n"
+                '  usecase: UML 系统用例图：{actors:["普通用户","管理员" 或 {id,label,side?}], '
+                'usecases:["查看","注册" 或 {id,label}], '
+                'relations:[{from,to,type?:association|include|extend|generalization}], system?:"系统名"}。'
+                "参与者画成小人，不要用 graph 的圆节点代替；include/extend 用虚线箭头。\n"
+                '  activity: 带泳道 UML 活动图：{lanes:["泳道1","泳道2",...], '
+                "nodes:[{id,label,lane,kind?:start|end|action|decision|fork|join,row?,span?}], "
+                "edges:[{from,to,label?}]}。**泳道数量按题目给，lanes 多长就画几条，不固定三条**；"
+                "泳道纵向列，流程从上到下；判断用 decision，fork/join 用 kind=fork/join、span 控跨度；"
+                "**带判断节点的图把判断表直接写进 data.decisions**："
+                "[{id,question,branches:[{condition,next}]}]，draw_diagram 会自动登记并校验，"
+                "不用单独调用 diagram_plan（也支持先调 diagram_plan 再传 plan_id）。"
+                "不要再手写 HTML/SVG。\n"
                 "  dtree: 判定树/决策树：{nodes:[{id,label,kind?:condition|action}], "
                 "edges:[{from,to,label?}], root?}；节点省略 kind，动作/结果节点标 action（绿框），"
                 "叶子没写 kind 也会自动当动作。**节点写实体/属性名词，不要写问句**（「会员?」写成「会员」）；"
@@ -4202,10 +6540,23 @@ SPECS = [
                 "    数据流图一次只画一层：要画多层就分多次调用 draw_diagram，title 写清"
                 "「0 层/1 层/2 层」；2 层加工编号用父号前缀（1 层 1、2、3…，2 层 1.1、1.2…），"
                 "子图的输入输出要和父图里对应加工的输入输出一致。\n"
-                "  arch: {layers:[{name, items:[\"模块\", ...]}]}（从上到下的分层架构）\n"
-                "  sequence: {actors:[\"客户端\",\"服务端\"], messages:[{from,to,text,dashed?}]}\n"
+                '  arch: {layers:[{name, items:["模块", ...]}]}（从上到下的分层架构）\n'
+                "  sequence: {actors:[{id?,label,kind:actor|boundary|control|entity,is_actor?}], "
+                "    actors 必须是对象，kind 必填：人/部门/角色写 actor（也可 is_actor:true），界面/控制/实体写 boundary|control|entity；\n"
+                "    不允许传字符串，也不允许省略 kind；actor 画小人，BCE 画圆圈图标。\n"
+                "messages:[{from,to,text,dashed?}], activations?:[{actor,from,to}]}\n"
+                "    activations 的 from/to 是 messages 的 0-based 下标，用来在生命线上画矩形激活条。\n"
+                "    顶部参与者给 kind 后画成 BCE 圆圈图标，不再画方框；边界/控制/实体记号同 vopc。\n"
                 "  chart: {kind:bar|line|pie, labels:[...], values:[...]}\n"
                 "  timeline: {items:[{time,text}]}\n"
+                "  vopc: VOPC/鲁棒图（圆圈图标）：{style?:structure|details, "
+                "nodes:[{id,label,kind:boundary|control|entity,"
+                "attributes?:[...],operations?:[...],row?,col?}], "
+                "edges:[{from,to,label?,from_card?,to_card?,arrow?}], legend?}\n    圆圈下不写类型文字；实体—实体关系用 from_card/to_card 标 1 或 *（m/n 显示为 *）。\n"
+                "    style=structure：只画圆圈、类名和关系，不画属性/操作；"
+                "style=details：每个类单独一块，画 BCE 圆圈 → 类名 → 属性 → 横线 → 操作，不画关系线。\n"
+                "    边界类=左侧竖线+中间横线连圆；控制类=箭头沿圆周线画、不指向圆心；实体类=圆+下方横线。"
+                "默认按 boundary 上、control 中、entity 下三行自动排版；有关系才画线，不要手写 SVG。\n"
                 "  er: （教材陈氏画法：实体=矩形、联系=菱形、属性=椭圆）"
                 "{entities:[{name, attributes:[{name, pk?}]}], "
                 "relations:[{from,to,label,cardinality?,attributes?}]}\n"
@@ -4222,20 +6573,45 @@ SPECS = [
                     "type": {
                         "type": "string",
                         "description": "图类型：tree / flow / graph / dataflow / arch / "
-                                       "sequence / chart / timeline / er / state（状态转换图）",
+                        "sequence / chart / timeline / er / state（状态转换图）/ vopc（VOPC 圆圈类图）/ pert（PERT/双代号网络图）",
+                    },
+                    "spec": {
+                        "type": "object",
+                        "description": "统一入口：kind + spec 一次完成 source 锁、Python 校验、C 编译和渲染；"
+                        "spec 需含 goal、source_text（原题全文）、source_clauses；coverage 必须是 "
+                        "[{clause: 原题短句, targets: [节点id]}] 或 {原题短句: [节点id]}；"
+                        "活动图还需 decisions 判断表。",
+                    },
+                    "plan_id": {
+                        "type": "string",
+                        "description": "旧兼容参数；新链路优先用 spec 编译，不需要单独 plan_id",
                     },
                     "title": {"type": "string", "description": "图名，可选"},
+                    "save_path": {
+                        "type": "string",
+                        "description": "可选：把图保存到 workspace 的相对路径，支持 .png/.svg/.html/.pdf；不传则只在聊天里显示",
+                    },
+                    "deliverable": {
+                        "type": "boolean",
+                        "description": "这张图是最终交付给用户的结果时传 true，前端会把图留在聊天里直接显示；"
+                        "过程草图/试画传 false 或不传，收进执行过程组。",
+                    },
+                    "deliverable_key": {
+                        "type": "string",
+                        "description": "最终交付槽位 id（如 Q3/Q4）。同一 key 的新最终图会替换旧图；"
+                        "只有 deliverable=true 时生效。",
+                    },
                     "notation": {
                         "type": "string",
                         "description": "只对数据流图有效：demarco（加工画圆，默认）/ "
-                                       "gane（加工画圆角矩形）。也可以写在 data 里。",
+                        "gane（加工画圆角矩形）。也可以写在 data 里。",
                     },
                     "data": {
                         "type": "object",
                         "description": "图的数据（节点 / 边 / 层 / 消息等，见 description）",
                     },
                 },
-                "required": ["type", "data"],
+                "required": ["type"],
             },
         },
     },

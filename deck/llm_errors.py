@@ -109,6 +109,10 @@ def _retry_after(body, exc):
     return 0.0
 
 
+_IMAGE_FILTER_RE = re.compile(
+    r"data_inspection_failed|inappropriate\s+content|内容审核|图片.*审核", re.I)
+
+
 _TRANSIENT_429_RES = (
     re.compile(r"上游负载|分组[^。\n]{0,8}饱和|负载已饱和|请稍后再试", re.I),
     re.compile(r"overloaded|saturated|temporarily\s+unavailable|try\s+again\s+later", re.I),
@@ -145,6 +149,10 @@ def _looks_like_context_overflow(detail):
 def friendly(code, detail, retry_after=0.0):
     """给用户看的话。别再把限流/额度说成「网络抖了一下」。"""
     short = " ".join(str(detail or "").split())[:220]
+    if _IMAGE_FILTER_RE.search(str(detail or "")):
+        return ("上游图片内容审核把这张图拦了（常见是误判，不是你的账号问题）。"
+                "把题目裁剪成只有文字区域、换个角度重拍，或稍后再试一次。"
+                f"【上游原话】{short}")
     wait = f"（服务端建议等 {retry_after:g} 秒）" if retry_after else ""
     if code == QUOTA:
         return ("模型额度不够了：这个 key 的配额/余额已用尽或被限流"

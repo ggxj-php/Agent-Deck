@@ -39,7 +39,8 @@ SPECS = [
             "description": (
                 "联网搜索资料，返回标题、链接、摘要，并**自动附上最相关两条的正文摘录**。"
                 "拿到这些一般就够回答了，不用再 open_url 打开同样的链接；"
-                "一个提问最多搜 1~2 次，关键词不合适就换词，别反复搜同一串。"
+                "一个提问最多搜 1~2 次，关键词不合适就换词，别反复搜同一串；"
+                "如果结果明显跑题或质量差，不要再重复 web_search，改用 ultra_search 兜底。"
             ),
             "parameters": {
                 "type": "object",
@@ -1038,5 +1039,5 @@ def open_url(url: str, max_chars: int = MAX_CHARS, budget: float = FETCH_DEADLIN
                              hop_timeout=hop_timeout) or "").strip()
     if not text.startswith(_OPEN_URL_FAIL_HEADS):
         return text
-    return (text + "\n\n（还没结束：继续试 browser_open → ultra_fetch；"
-            "不要只因为 open_url 失败就告诉用户打不开。）")
+    return (text + "\n\n（还没结束：按兜底链路继续试 browser_open → remote_fetch → "
+            "remote_browser → ultra_fetch；不要只因为 open_url 失败就告诉用户打不开。）")

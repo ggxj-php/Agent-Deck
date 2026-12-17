@@ -164,6 +164,15 @@ SPECS = [
                         "type": "string",
                         "description": "这张图画的是什么，一句话，会显示在卡片标题上",
                     },
+                    "save_path": {
+                        "type": "string",
+                        "description": "可选：把图保存到 workspace 的相对路径，支持 .png/.svg/.html/.pdf；不传则只在聊天里显示",
+                    },
+                    "deliverable": {
+                        "type": "boolean",
+                        "description": "这张图是最终交付给用户的结果时传 true，前端会把图留在聊天里直接显示；"
+                                       "过程草图/试画传 false 或不传，收进执行过程组。",
+                    },
                 },
                 "required": ["html"],
             },
@@ -285,26 +294,54 @@ def _png_prune():
         pass
 
 
+def _png_ok(path: str) -> bool:
+    """缓存能不能直接用。
+
+    除了「存在且非空」，还要看像素宽度：早先的截图会被产物自带的自适应脚本
+    整体缩放，留下一批只有几十像素宽的糊图。这种缓存必须当无效，重新渲染。
+    """
+    try:
+        if not os.path.exists(path) or os.path.getsize(path) < 1024:
+            return False
+        with open(path, "rb") as fp:
+            head = fp.read(24)
+        if len(head) < 24 or head[:8] != b"\x89PNG\r\n\x1a\n":
+            return False
+        width = int.from_bytes(head[16:20], "big")
+        return width >= 700
+    except OSError:
+        return False
+
+
 def artifact_png(aid: str, html_text: str):
     """把产物里的 <svg> 栅格化成 PNG，返回文件路径；失败/不是矢量图返回 None。
 
     第一次请求时渲染并落盘，之后直接读缓存（产物是不可变的，同一个 id 内容不会变）。
+
+    两个坑（都踩过）：
+    1. 产物 HTML 里塞了 `_RESIZE_SCRIPT`，它会按 iframe 的可用高度把 body 整体
+       `scale()` 缩小——网页端靠这个自适应卡片，但 PNG 渲染器也会执行它，结果
+       一张 620×1460 的流程图被缩到 70px 宽，导出的图糊到看不清字。所以这里
+       **关掉 JS** 再截图。
+    2. 关掉 JS 之后，截图尺寸就是 SVG 的 CSS 尺寸（模型一般写死 560px），
+       直接截只有 560px 宽。所以先用 1:1 量一次实际尺寸，再按需要的清晰度
+       用 deviceScaleFactor 重开一页截，保证输出接近 PNG_MAX_WIDTH。
     """
     if not aid or not html_text:
         return None
     path = os.path.join(PNG_DIR, f"{aid}.png")
-    if os.path.exists(path) and os.path.getsize(path) > 1024:
+    if _png_ok(path):
         return path
     box = _svg_box(html_text)
     if not box:
         return None
     width, height = box
-    scale = min(4.0, max(1.5, PNG_MAX_WIDTH / width))
-    view_w = int(min(PNG_MAX_WIDTH, max(600, round(width * scale))))
-    view_h = int(round(height * view_w / width)) + 8
+    # 视口按图自身比例给足：JS 关掉后 body 不会被缩放，宽度够就不会横向溢出
+    view_w = int(min(1200, max(560, width)))
+    view_h = int(min(9000, max(600, view_w * height / max(width, 1) + 16)))
 
     with _PNG_LOCK:
-        if os.path.exists(path) and os.path.getsize(path) > 1024:
+        if _png_ok(path):
             return path
         os.makedirs(PNG_DIR, exist_ok=True)
         # 临时文件名也必须以 .png 结尾：Playwright 靠扩展名决定截图格式
@@ -312,21 +349,47 @@ def artifact_png(aid: str, html_text: str):
         try:
             from playwright.sync_api import sync_playwright
 
+            out_w = 0
             with sync_playwright() as pw:
                 browser = pw.chromium.launch(args=["--no-sandbox", "--disable-dev-shm-usage"])
                 try:
-                    page = browser.new_page(
+                    # 第一遍：关 JS、1 倍缩放，量出 SVG 真正落在屏幕上的像素宽度
+                    probe_ctx = browser.new_context(
                         viewport={"width": view_w, "height": view_h},
                         device_scale_factor=1,
+                        java_script_enabled=False,
                     )
+                    probe = probe_ctx.new_page()
+                    probe.set_content(html_text, wait_until="load")
+                    probe.wait_for_timeout(80)
+                    rect = probe.locator("svg").first.bounding_box()
+                    probe_ctx.close()
+                    css_w = float(rect["width"]) if rect else 0.0
+                    css_h = float(rect["height"]) if rect else 0.0
+                    # 第二遍：按「够 2600px 宽」的倍率重开一页截图。
+                    # 同时压住总高度：长图 ×4 会超 Chromium 单张截图的尺寸上限。
+                    scale = PNG_MAX_WIDTH / css_w if css_w > 1 else 2.0
+                    if css_h > 1:
+                        scale = min(scale, 12000.0 / css_h)
+                    scale = max(1.0, min(4.0, scale))
+                    ctx = browser.new_context(
+                        viewport={"width": view_w, "height": view_h},
+                        device_scale_factor=scale,
+                        java_script_enabled=False,
+                    )
+                    page = ctx.new_page()
                     page.set_content(html_text, wait_until="load")
-                    page.wait_for_timeout(160)          # 等字体/布局稳定
+                    page.wait_for_timeout(160)      # 等字体/布局稳定
                     page.locator("svg").first.screenshot(path=tmp)
+                    out_w = int(round(css_w * scale))
+                    ctx.close()
                 finally:
                     browser.close()
             if not os.path.exists(tmp) or os.path.getsize(tmp) < 1024:
                 raise RuntimeError("截图是空的")
             os.replace(tmp, path)
+            print(f"[artifact-png] {aid} 已生成 {out_w}px 宽（CSS {int(css_w)}px × {scale:.2f}）",
+                  flush=True)
         except Exception as exc:                    # noqa: BLE001
             print(f"[artifact-png] {aid} 渲染失败：{type(exc).__name__}: {exc}", flush=True)
             if os.path.exists(tmp):
@@ -336,21 +399,122 @@ def artifact_png(aid: str, html_text: str):
                     pass
             return None
     _png_prune()
-    print(f"[artifact-png] {aid} 已生成 {view_w}x{view_h}", flush=True)
     return path
 
 
+def artifact_screenshot(aid: str, html_text: str):
+    """HTML/CSS 图没有 SVG 时的截图兜底，返回 PNG 路径。"""
+    if not aid or not html_text:
+        return None
+    path = os.path.join(PNG_DIR, f"{aid}.html.png")
+    if _png_ok(path):
+        return path
+    try:
+        from playwright.sync_api import sync_playwright
+
+        os.makedirs(PNG_DIR, exist_ok=True)
+        tmp = f"{path}.{os.getpid()}.{threading.get_ident()}.tmp.png"
+        with sync_playwright() as pw:
+            browser = pw.chromium.launch(args=["--no-sandbox", "--disable-dev-shm-usage"])
+            try:
+                ctx = browser.new_context(
+                    viewport={"width": 1400, "height": 900},
+                    device_scale_factor=2,
+                    java_script_enabled=False,
+                )
+                page = ctx.new_page()
+                page.set_content(html_text, wait_until="load")
+                page.wait_for_timeout(150)
+                page.screenshot(path=tmp, full_page=True)
+                ctx.close()
+            finally:
+                browser.close()
+        if not os.path.exists(tmp) or os.path.getsize(tmp) < 1024:
+            raise RuntimeError("HTML 截图为空")
+        os.replace(tmp, path)
+        return path
+    except Exception as exc:  # noqa: BLE001
+        print(f"[artifact-png] HTML {aid} 截图失败：{type(exc).__name__}: {exc}", flush=True)
+        return None
+
+
+def save_artifact(aid: str, save_path: str, owner=None):
+    """把已渲染的产物复制/转换成 workspace 文件。
+
+    支持 .png / .svg / .html / .pdf；路径必须是 workspace 内相对路径。
+    PDF 用 PNG 栅格图生成，保证和聊天卡片视觉一致（文字不会因缺字体断行）。
+    """
+    from ..sandbox import safe_path, user_workspace
+
+    path = str(save_path or "").strip()
+    if not path:
+        raise ValueError("save_path 不能为空")
+    ext = os.path.splitext(path)[1].lower()
+    if not ext:
+        ext = ".png"
+        path += ext
+    if ext not in (".png", ".svg", ".html", ".pdf"):
+        raise ValueError("save_path 只支持 .png / .svg / .html / .pdf")
+    full = safe_path(path, owner=owner)
+    os.makedirs(os.path.dirname(full), exist_ok=True)
+    item = get_artifact(aid)
+    if not item:
+        raise ValueError("产物已经过期，重新画一次再保存")
+    html_text = item.get("html") or ""
+    if ext == ".html":
+        with open(full, "w", encoding="utf-8") as fh:
+            fh.write(html_text)
+    elif ext == ".svg":
+        m = re.search(r"<svg\b.*?</svg>", html_text, re.S | re.I)
+        if not m:
+            raise ValueError("这张卡片不是 SVG，不能保存为 .svg；请用 .png 或 .pdf")
+        with open(full, "w", encoding="utf-8") as fh:
+            fh.write(m.group(0))
+    else:
+        png = artifact_png(aid, html_text)
+        if not png or not os.path.exists(png):
+            png = artifact_screenshot(aid, html_text)
+        if not png or not os.path.exists(png):
+            raise ValueError("PNG 渲染失败，换 .svg 或 .html 试试")
+        if ext == ".png":
+            import shutil
+            shutil.copyfile(png, full)
+        else:  # PDF：白底合成，避免透明 PNG 在 PDF 里变黑
+            from PIL import Image
+            img = Image.open(png).convert("RGBA")
+            bg = Image.new("RGB", img.size, "white")
+            bg.paste(img, mask=img.getchannel("A"))
+            bg.save(full, "PDF", resolution=150.0)
+    try:
+        rel = os.path.relpath(full, user_workspace(owner))
+    except Exception:  # noqa: BLE001
+        rel = path
+    return {"saved_path": rel, "saved_bytes": os.path.getsize(full),
+            "saved_format": ext.lstrip(".")}
+
+
 # 存进消息正文里的产物标记：[[artifact:16位id|标题]]
-_ARTIFACT_MARK_STRIP = re.compile(r"\n*\[\[artifact:[0-9a-f]{16}\|[^\]\n]*\]\]\n*")
+_ARTIFACT_MARK_STRIP = re.compile(r"\n*\[\[artifact:[0-9a-f]{16}\|[^\]\n]*(?:\|[^\]\n]*)?\]\]\n*")
 
 
 def append_marks(text: str, items) -> str:
-    """把这一轮产生的产物标记拼到消息末尾。"""
-    marks = "".join(
-        "\n\n[[artifact:%s|%s]]" % (aid, (title or "").replace("|", "/")[:40])
-        for aid, title in (items or [])
-    )
-    return (text or "") + marks
+    """把这一轮产生的产物标记拼到消息末尾。
+
+    deliverable=True 的产物写成 [[artifact:id|title|deliverable]]，
+    这样历史/APP 只读正文也能知道它是最终交付物，不靠前端猜。
+    """
+    marks = []
+    for item in (items or []):
+        if len(item) >= 3:
+            aid, title, deliverable = item[0], item[1], item[2]
+        else:
+            aid, title, deliverable = item[0], item[1], False
+        mark = "\n\n[[artifact:%s|%s" % (aid, (title or "").replace("|", "/")[:40])
+        if deliverable:
+            mark += "|deliverable"
+        mark += "]]"
+        marks.append(mark)
+    return (text or "") + "".join(marks)
 
 
 def strip_marks(text: str):
@@ -438,7 +602,7 @@ def _audit(entry: dict):
 
 # ---------------- 工具本体 ----------------
 
-def render_html(html: str, title: str = "") -> str:
+def render_html(html: str, title: str = "", save_path: str = "", deliverable: bool = False) -> str:
     """把 HTML 渲染成聊天里的一张卡片。返回给模型的回执是 JSON。"""
     raw = (html or "").strip()
     if not raw:
@@ -482,10 +646,18 @@ def render_html(html: str, title: str = "") -> str:
         "findings": findings,
     })
 
-    return json.dumps({
+    payload = {
         "ok": True,
         "artifact_id": aid,
         "title": title or "",
         "note": "已经渲染成卡片给用户看了，正文里不用再把 HTML 贴一遍，"
                 "用一两句话说明你画了什么就行。",
-    }, ensure_ascii=False)
+        "deliverable": bool(deliverable),
+    }
+    if save_path:
+        try:
+            payload.update(save_artifact(aid, save_path))
+            payload["note"] += f" 同时已保存到 workspace/{payload['saved_path']}。"
+        except Exception as exc:  # noqa: BLE001
+            payload["save_error"] = str(exc)
+    return json.dumps(payload, ensure_ascii=False)

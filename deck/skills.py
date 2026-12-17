@@ -10,6 +10,7 @@ name / description，正文是给模型看的工作流说明；同目录下还�
   <项目>/skills/<name>/            —— 管理员手工装的
   <项目>/workspace/skills/<name>/  —— 从网上下载的、或用户会话里装的
 """
+
 import json
 import os
 import re
@@ -17,6 +18,7 @@ import shutil
 import subprocess
 import tempfile
 import time
+import tarfile
 
 from .config import PROJECT_ROOT
 
@@ -25,8 +27,8 @@ SKILL_DIRS = (
     os.path.join(PROJECT_ROOT, "workspace", "skills"),
 )
 SKILL_FILE = "SKILL.md"
-MAX_TEXT = 200_000          # 单个文件最多读这么多字符，别把上下文撑爆
-MAX_FILES = 300             # 列目录最多列这么多条
+MAX_TEXT = 200_000  # 单个文件最多读这么多字符，别把上下文撑爆
+MAX_FILES = 300  # 列目录最多列这么多条
 _NAME_OK = re.compile(r"^[A-Za-z0-9._\-\u4e00-\u9fff]+$")
 
 
@@ -153,9 +155,10 @@ def read_file(name, path):
         raise ValueError("这个文件超过 5MB，别整个读，挑需要的部分")
     return _read_text(full)
 
+
 # ---------------- 启用/禁用 与 安装 ----------------
 
-STATE_FILE = "skills.json"          # 放在技能目录里，记哪些被后台关掉了
+STATE_FILE = "skills.json"  # 放在技能目录里，记哪些被后台关掉了
 
 
 def _state_path():
@@ -196,7 +199,7 @@ def enabled_skills():
     return [item for item in discover() if item["name"] not in off]
 
 
-def set_enabled(name, enabled):
+def set_enabled(name, enabled, actor=""):
     name = _safe_name(name)
     if not find(name):
         raise ValueError(f"没有这个技能：{name}")
@@ -208,6 +211,7 @@ def set_enabled(name, enabled):
         off.add(name)
     state["disabled"] = sorted(off)
     _save_state(state)
+    _audit("toggle", name, "enabled" if enabled else "disabled", actor)
     return name not in off
 
 
@@ -229,15 +233,17 @@ def describe():
     out = []
     for item in discover():
         folder = item["path"]
-        out.append({
-            "name": item["name"],
-            "description": item["description"],
-            "source": item["source"],
-            "enabled": item["name"] not in off,
-            "size_mb": round(_dir_size(folder) / 1024 / 1024, 1),
-            "installed_at": installed.get(item["name"], {}).get("at", 0),
-            "repo": installed.get(item["name"], {}).get("repo", ""),
-        })
+        out.append(
+            {
+                "name": item["name"],
+                "description": item["description"],
+                "source": item["source"],
+                "enabled": item["name"] not in off,
+                "size_mb": round(_dir_size(folder) / 1024 / 1024, 1),
+                "installed_at": installed.get(item["name"], {}).get("at", 0),
+                "repo": installed.get(item["name"], {}).get("repo", ""),
+            }
+        )
     return sorted(out, key=lambda x: x["name"])
 
 
@@ -248,7 +254,9 @@ def normalize_repo(url, subdir=""):
     """校验 GitHub/Gitee 仓库地址和子目录（防止命令注入 / 路径穿越）。"""
     url = str(url or "").strip().rstrip("/")
     if not _REPO_OK.match(url + "/" if not url.endswith("/") else url):
-        raise ValueError("只支持 https://github.com/owner/repo 或 https://gitee.com/owner/repo 这种地址")
+        raise ValueError(
+            "只支持 https://github.com/owner/repo 或 https://gitee.com/owner/repo 这种地址"
+        )
     if url.endswith(".git"):
         url = url[:-4]
     raw_sub = str(subdir or "").strip()
@@ -262,7 +270,7 @@ def normalize_repo(url, subdir=""):
     return url, sub
 
 
-def install_from_git(url, subdir=""):
+def install_from_git(url, subdir="", actor=""):
     """从 GitHub/Gitee 拉一个技能仓库（可只取子目录），装到 workspace/skills/。
 
     返回安装好的技能名列表。整个过程在临时目录里做，失败不会弄脏现有技能。
@@ -281,8 +289,11 @@ def install_from_git(url, subdir=""):
             raise ValueError(f"仓库拉不下来：{err or 'git 出错'}")
         root = clone_dir
         if sub:
-            proc = subprocess.run(["git", "-C", clone_dir, "sparse-checkout", "set", sub],
-                                  capture_output=True, timeout=300)
+            proc = subprocess.run(
+                ["git", "-C", clone_dir, "sparse-checkout", "set", sub],
+                capture_output=True,
+                timeout=300,
+            )
             if proc.returncode != 0:
                 raise ValueError("子目录拉不下来：" + proc.stderr.decode("utf-8", "ignore")[-200:])
             root = os.path.join(clone_dir, sub)
@@ -314,10 +325,12 @@ def install_from_git(url, subdir=""):
         if not names:
             raise ValueError("找到的技能没有合法的 name")
         _save_state(state)
+        _audit("install", ",".join(names), url + ("/" + sub if sub else ""), actor)
+        snapshot("after-install")
         return names
 
 
-def uninstall(name):
+def uninstall(name, actor=""):
     name = _safe_name(name)
     folder = find(name)
     if not folder:
@@ -326,6 +339,7 @@ def uninstall(name):
     real = os.path.realpath(folder)
     if not real.startswith(root + os.sep):
         raise ValueError("这个技能不是装在 workspace/skills 里的，不能在这里删")
+    snapshot("before-uninstall", name)
     shutil.rmtree(real)
     state = _load_state()
     state.get("installed", {}).pop(name, None)
@@ -333,4 +347,93 @@ def uninstall(name):
     off.discard(name)
     state["disabled"] = sorted(off)
     _save_state(state)
+    _audit("uninstall", name, "", actor)
     return name
+
+
+# ---------------- 技能审计与备份（防误删） ----------------
+
+BACKUP_DIR = os.path.join(PROJECT_ROOT, "backups", "skills")
+AUDIT_FILE = os.path.join(PROJECT_ROOT, "backups", "skills-audit.jsonl")
+SNAPSHOT_KEEP = 30
+
+
+def _audit(action, name="", detail="", actor="", ok=True):
+    """把技能安装/卸载/启停写进审计日志，出问题能查是谁、什么时候干的。"""
+    try:
+        os.makedirs(os.path.dirname(AUDIT_FILE), exist_ok=True)
+        rec = {
+            "ts": int(time.time()),
+            "time": time.strftime("%Y-%m-%d %H:%M:%S"),
+            "action": action,
+            "name": name,
+            "detail": detail,
+            "actor": actor,
+            "ok": bool(ok),
+        }
+        with open(AUDIT_FILE, "a", encoding="utf-8") as fp:
+            fp.write(json.dumps(rec, ensure_ascii=False) + "\n")
+    except OSError:
+        pass
+
+
+def snapshot(reason="manual", name=""):
+    """把 workspace/skills 打包到 backups/skills/，保留最近 SNAPSHOT_KEEP 份。"""
+    try:
+        os.makedirs(BACKUP_DIR, exist_ok=True)
+        stamp = time.strftime("%Y%m%d-%H%M%S")
+        suffix = f"-{name}" if name else ""
+        dest = os.path.join(BACKUP_DIR, f"skills-{stamp}-{reason}{suffix}.tar.gz")
+        with tarfile.open(dest, "w:gz") as tf:
+            tf.add(SKILL_DIRS[-1], arcname="skills")
+        files = [
+            os.path.join(BACKUP_DIR, f) for f in os.listdir(BACKUP_DIR) if f.endswith(".tar.gz")
+        ]
+        files.sort(key=os.path.getmtime, reverse=True)
+        for old in files[SNAPSHOT_KEEP:]:
+            try:
+                os.remove(old)
+            except OSError:
+                pass
+        return dest
+    except OSError:
+        return ""
+
+
+def read_audit(limit=50):
+    """读最近 limit 条技能审计记录（给后台看）。"""
+    try:
+        with open(AUDIT_FILE, encoding="utf-8") as fp:
+            lines = fp.readlines()[-int(limit) :]
+    except OSError:
+        return []
+    out = []
+    for line in lines:
+        try:
+            out.append(json.loads(line))
+        except ValueError:
+            continue
+    return out
+
+
+def list_snapshots(limit=20):
+    """列出最近的技能备份。"""
+    try:
+        names = [f for f in os.listdir(BACKUP_DIR) if f.endswith(".tar.gz")]
+    except OSError:
+        return []
+    items = []
+    for fname in names:
+        path = os.path.join(BACKUP_DIR, fname)
+        try:
+            items.append(
+                {
+                    "file": fname,
+                    "size_kb": round(os.path.getsize(path) / 1024),
+                    "mtime": int(os.path.getmtime(path)),
+                }
+            )
+        except OSError:
+            continue
+    items.sort(key=lambda x: x["mtime"], reverse=True)
+    return items[: int(limit)]

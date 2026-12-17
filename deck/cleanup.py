@@ -1,7 +1,7 @@
 """生成文件自动清理：workspace 里生成的 PPT 等成品，超过 TTL 自动删。
 
-跟上传附件分开：附件（uploads/）是 20 分钟 TTL，这里管的是「生成给他下载的成品」，
-默认保留 12 小时（可在 config.py 里用 GENERATED_TTL_HOURS 改）。
+跟上传附件分开：附件（uploads/）是 72 小时 TTL，这里管的是「生成给他下载的成品」，
+默认保留 72 小时（可在 config.py 里用 GENERATED_TTL_HOURS 改）。
 """
 import os
 import time

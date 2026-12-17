@@ -4,6 +4,7 @@
 有变化自动重建（没变的文件走解析缓存，只重新解析改过的文件）。
 建索引期间 search() 不阻塞，直接返回「正在建索引」。
 """
+
 import hashlib
 import os
 import threading
@@ -13,11 +14,17 @@ from ..config import KB_TOP_K, KNOWLEDGE_DIR
 from .index import KnowledgeBase
 
 _kb = None
-_kb_fp = ""                       # 当前索引对应的 knowledge/ 指纹
-_lock = threading.Lock()          # 护 _stats 用
-_lock_build = threading.Lock()    # 护「建库」用
-_stats = {"building": False, "chunks": 0, "vectors": 0, "error": "",
-          "max_tokens": 0, "embed_note": ""}
+_kb_fp = ""  # 当前索引对应的 knowledge/ 指纹
+_lock = threading.Lock()  # 护 _stats 用
+_lock_build = threading.Lock()  # 护「建库」用
+_stats = {
+    "building": False,
+    "chunks": 0,
+    "vectors": 0,
+    "error": "",
+    "max_tokens": 0,
+    "embed_note": "",
+}
 _watch_started = False
 
 
@@ -32,7 +39,9 @@ def _fingerprint():
                     st = os.stat(full)
                 except OSError:
                     continue
-                items.append(f"{os.path.relpath(full, KNOWLEDGE_DIR)}|{st.st_size}|{int(st.st_mtime)}")
+                items.append(
+                    f"{os.path.relpath(full, KNOWLEDGE_DIR)}|{st.st_size}|{int(st.st_mtime)}"
+                )
         items.sort()
         return hashlib.sha1("\n".join(items).encode()).hexdigest()
     except OSError:
@@ -53,7 +62,10 @@ def _get():
             kb.build()
             _kb = kb
             _kb_fp = fp
-            print(f"[kb] 索引构建完成：{len(kb.chunks)} 块，用时 {time.time() - started:.1f}s", flush=True)
+            print(
+                f"[kb] 索引构建完成：{len(kb.chunks)} 块，用时 {time.time() - started:.1f}s",
+                flush=True,
+            )
     return _kb
 
 
@@ -64,17 +76,19 @@ def _build_bg(reason=""):
             return
         _stats["building"] = True
         _stats["error"] = ""
+
     def run():
         try:
             print(f"[kb] 开始建索引（{reason or '启动预热'}）", flush=True)
             _get()
-        except Exception as exc:              # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001
             with _lock:
                 _stats["error"] = f"{type(exc).__name__}: {exc}"
             print(f"[kb] 建索引失败：{type(exc).__name__}: {exc}", flush=True)
         finally:
             with _lock:
                 _stats["building"] = False
+
     threading.Thread(target=run, daemon=True, name="kb-build").start()
 
 
@@ -93,7 +107,7 @@ def _watch():
                 _build_bg("知识库有更新")
             elif fp != last:
                 last = fp
-        except Exception:                     # noqa: BLE001
+        except Exception:  # noqa: BLE001
             pass
 
 
@@ -116,11 +130,26 @@ def stats():
     if kb is not None:
         try:
             data["progress"] = kb.progress_snapshot()
-        except Exception:                     # noqa: BLE001
+        except Exception:  # noqa: BLE001
             pass
         if getattr(kb, "vector_error", ""):
             data["error"] = kb.vector_error
     return data
+
+
+def relevant(query, top_k=3):
+    """知识库里是否真的有相关内容（给路由 / 预注入判断用）。
+
+    索引还没就绪时返回 None（不确定），调用方别据此强行判「有」或「没有」。
+    """
+    kb = _kb
+    if kb is None or not kb.chunks:
+        return None
+    try:
+        return bool(kb.search(query, top_k))
+    except Exception as exc:  # noqa: BLE001
+        print(f"[kb] relevant check failed: {type(exc).__name__}: {exc}", flush=True)
+        return None
 
 
 def search_scored(query, top_k=KB_TOP_K):
@@ -137,8 +166,10 @@ def search(query, top_k=KB_TOP_K):
     kb = _kb
     if kb is None or not kb.chunks:
         _build_bg("首次检索")
-        return ("知识库索引正在后台构建（首次启动或知识库刚更新），大约 1 分钟后可用，"
-                "现在先别重复调用 search_knowledge。")
+        return (
+            "知识库索引正在后台构建（首次启动或知识库刚更新），大约 1 分钟后可用，"
+            "现在先别重复调用 search_knowledge。"
+        )
 
     hits = kb.search(query, top_k)
     if not hits:

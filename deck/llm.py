@@ -1,11 +1,12 @@
 """模型接入层：只负责发请求，不掺业务逻辑。"""
+import os
 import random
 import threading
 import time
 
 from openai import OpenAI
 
-from . import ratelimit, settings
+from . import image_safe, ratelimit, settings
 from . import usage as usage_mod
 from .config import (
     LLM_MAX_RETRIES,
@@ -19,6 +20,7 @@ from .llm_errors import INVALID, RETRYABLE, LLMError, QuotaExceeded, classify
 
 _clients = {}
 _clients_lock = threading.Lock()
+LLM_TIMEOUT_SECONDS = float(os.environ.get("LLM_TIMEOUT_SECONDS", "180"))
 
 # 没读到 key 时统一报这一句：光靠 OpenAI 客户端自己抛的错，用户看不出要去哪配。
 _NO_KEY = ("没读到聊天用的 API Key：请在本项目的 .env 里配 DEEPSEEK_API_KEY，"
@@ -43,7 +45,7 @@ def _client(api_key, base_url):
             # 这里给每段数据一个 60 秒的空闲上限，兜住卡死的连接。
             client = OpenAI(
                 api_key=api_key, base_url=base_url,
-                timeout=45.0,       # 流式下等价于「45 秒收不到新数据就报错」（前端 60 秒才判超时，要抢在前面）
+                timeout=LLM_TIMEOUT_SECONDS,  # 长任务/慢上游：180 秒收不到新数据才断
                 max_retries=0,
             )
             _clients[slot] = client
@@ -61,6 +63,29 @@ def _think_extra(thinking):
     return {THINKING_PARAM: False}
 
 
+
+def _input_token_estimate(messages):
+    """给本地 TPM 桶估算输入 tokens；图片按一张 800 算，绝不把 base64 当文本。"""
+    try:
+        from . import context
+        return max(1, int(context.estimate(messages)))
+    except Exception:
+        total = 0
+        for message in messages:
+            content = message.get("content")
+            if isinstance(content, str):
+                total += len(content) // 2
+            elif isinstance(content, list):
+                for part in content:
+                    if not isinstance(part, dict):
+                        continue
+                    if part.get("type") == "text":
+                        total += len(str(part.get("text") or "")) // 2
+                    elif part.get("type") == "image_url":
+                        total += 800
+        return max(1, total)
+
+
 def complete(messages: list, model: str = "", api_key: str = "", base_url: str = "",
              max_tokens: int = 1024, thinking: bool = True):
     """一次性把回答收完，给内部的小任务用（比如检索前把问题翻成英文关键词）。
@@ -75,7 +100,7 @@ def complete(messages: list, model: str = "", api_key: str = "", base_url: str =
         raise RuntimeError(_NO_KEY)
     extra = _think_extra(thinking)
     try:
-        ratelimit.acquire(sum(len(str(m.get("content") or "")) // 2 for m in messages))
+        ratelimit.acquire(_input_token_estimate(messages))
     except Exception:                         # noqa: BLE001
         pass
     # 先按要求的带参数发；要是不认这个参数（400），去掉它再试一次——
@@ -135,6 +160,34 @@ def _record_usage(usage_obj, model):
         pass
 
 
+def _has_image_content(messages):
+    """消息里有没有多模态图片；用于空流/内容审核后的重试判断。"""
+    for message in messages:
+        content = message.get("content")
+        if isinstance(content, list):
+            for part in content:
+                if isinstance(part, dict) and part.get("type") == "image_url":
+                    return True
+    return False
+
+
+def _usage_field(obj, name):
+    """从对象或字典里取一个字段；取不到返回 None。"""
+    if isinstance(obj, dict):
+        return obj.get(name)
+    return getattr(obj, name, None)
+
+
+def _cached_tokens(usage_obj):
+    """缓存命中的 prompt tokens：DeepSeek 在 prompt_cache_hit_tokens，
+    OpenAI 在 prompt_tokens_details.cached_tokens。没上报返回 None，显式 0 原样保留。"""
+    hit = _usage_field(usage_obj, "prompt_cache_hit_tokens")
+    if hit is None:
+        details = _usage_field(usage_obj, "prompt_tokens_details")
+        hit = _usage_field(details, "cached_tokens")
+    return hit
+
+
 def _consume_stream(stream, model):
     """把一次流的增量翻译成事件；顺带把 usage 记下来。"""
     text_parts = []
@@ -151,8 +204,9 @@ def _consume_stream(stream, model):
         usage_obj = getattr(chunk, "usage", None)
         if usage_obj is not None:
             yield "usage", {
-                "prompt_tokens": getattr(usage_obj, "prompt_tokens", 0) or 0,
-                "completion_tokens": getattr(usage_obj, "completion_tokens", 0) or 0,
+                "prompt_tokens": _usage_field(usage_obj, "prompt_tokens"),
+                "completion_tokens": _usage_field(usage_obj, "completion_tokens"),
+                "cached_tokens": _cached_tokens(usage_obj),
             }
         if not chunk.choices:
             continue
@@ -240,6 +294,7 @@ def stream_chat(messages: list, tools: list, model: str = "",
     attempt = 0
     dropped_extra = False
     dropped_tool_choice = False
+    image_sanitized = False
     while True:
         emitted = False
         try:
@@ -260,6 +315,19 @@ def stream_chat(messages: list, tools: list, model: str = "",
             if isinstance(exc, QuotaExceeded):
                 usage_mod.record(ok=False)
             err = classify(exc)
+            # 图片审核误判/空流：先降级成黑白高对比图再重试，避免原图一直被拦。
+            image_problem = (_has_image_content(messages) and not emitted
+                             and attempt < LLM_MAX_RETRIES
+                             and (err.code == "EMPTY_RESPONSE"
+                                  or image_safe.looks_like_image_filter(err.detail)))
+            if image_problem:
+                if not image_sanitized:
+                    image_sanitized = image_safe.sanitize_messages(messages) or image_sanitized
+                delay = min(2.0, 0.6 * (attempt + 1))
+                attempt += 1
+                yield "notice", f"图片审核/空流，等 {delay:.1f} 秒换黑白图重试（第 {attempt} 次）…"
+                time.sleep(delay)
+                continue
             # 有些代理不认 extra_body：参数不合法就把它去掉再试一次（只试一次）
             if (err.code == INVALID and extra and not dropped_extra and not emitted):
                 dropped_extra = True
@@ -270,6 +338,14 @@ def stream_chat(messages: list, tools: list, model: str = "",
                 dropped_tool_choice = True
                 tool_choice = None
                 kwargs.pop("tool_choice", None)
+                continue
+            # 图片请求被上游审核/空流掐断：同图换一次请求可能就过了（审核误判有随机性）。
+            if (err.code == "EMPTY_RESPONSE" and _has_image_content(messages)
+                    and not emitted and attempt < LLM_MAX_RETRIES):
+                delay = min(2.0, 0.6 * (attempt + 1))
+                attempt += 1
+                yield "notice", f"图片请求返回空流，等 {delay:.1f} 秒自动重试（第 {attempt} 次）…"
+                time.sleep(delay)
                 continue
             if err.code in RETRYABLE and not emitted and attempt < LLM_MAX_RETRIES:
                 delay = _backoff_seconds(attempt, err.retry_after)
@@ -285,4 +361,12 @@ def stream_chat(messages: list, tools: list, model: str = "",
                     if remaining > 0:
                         yield "notice", f"还在等额度恢复，剩余 {remaining:.0f} 秒…"
                 continue
+            if (_has_image_content(messages)
+                    and (err.code == "EMPTY_RESPONSE"
+                         or image_safe.looks_like_image_filter(err.detail))):
+                raise LLMError(
+                    "EMPTY_RESPONSE",
+                    "图片请求被上游审核拦了（常见于内容审核误判）。"
+                    "已自动换黑白图重试仍未通过；把题目裁剪成只有文字区域、换个角度重拍，或稍后再试一次。",
+                )
             raise err

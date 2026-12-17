@@ -9,7 +9,7 @@
 4. **最近 1~2 轮自动 rehydrate**：发请求前把最近的图重新塞回多模态，
    模型「看得见」，不用它自己判断要不要看；
 5. **更久远的**：只有摘要，需要细节时人格会让它 `read_img uploads/<id>.jpg` 回看原图；
-6. **20 分钟 TTL**：过期文件自动清掉（后台每 5 分钟扫一次），不在服务器上无限堆积。
+6. **72 小时 TTL**：过期文件自动清掉（后台每 5 分钟扫一次），不在服务器上无限堆积。
 
 校验仍然只认魔术字节 + 解码重编码（洗 polyglot、剥 EXIF）。
 """
@@ -20,6 +20,7 @@ import os
 import re
 import secrets
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 from . import sandbox
 from .config import PROJECT_ROOT
@@ -34,7 +35,7 @@ MAX_BYTES = 4 * 1024 * 1024
 MAX_COUNT = 6
 MAX_SIDE = 8000
 MAX_AFTER_ENCODE = 10 * 1024 * 1024
-TTL_SECONDS = 20 * 60          # 上传的图片只留 20 分钟，过期自动清掉
+TTL_SECONDS = 72 * 3600        # 上传文件保留 72 小时，过期自动清掉
 SUMMARY_MAX_TOKENS = 500
 
 _SIGNATURES = (
@@ -181,14 +182,21 @@ FILE_EXTS = (".pdf", ".docx", ".doc", ".txt", ".md", ".csv", ".json", ".py",
              # 音频：给视频配背景音乐用（上传后模型会拿 make_public_link 做成直链）
              ".mp3", ".wav", ".m4a", ".aac", ".ogg", ".flac", ".opus")
 
+# 声明式：扩展名 -> 读取工具；app.py 只按这张表生成提示，不写具体类型分支。
+FILE_READERS = {".pdf": "read_pdf", ".docx": "read_doc", ".doc": "read_doc"}
+AUDIO_EXTS = frozenset((".mp3", ".wav", ".m4a", ".aac", ".ogg", ".flac", ".opus"))
+
 _SAFE_NAME = re.compile(r"[^\w.\-\u4e00-\u9fff]+")
 
 
 def _clean_filename(name):
-    """只留文件名本身：去掉目录、控制字符、把危险符号换成 _。"""
+    """只留文件名本身：去掉目录、控制字符、把危险符号换成 _；截断时保留扩展名。"""
     name = os.path.basename(str(name or "")).strip()
-    name = _SAFE_NAME.sub("_", name).strip("._") or "file"
-    return name[:80]
+    stem, ext = os.path.splitext(name)
+    ext = _SAFE_NAME.sub("", ext)[:12]
+    stem = _SAFE_NAME.sub("_", stem).strip("._") or "file"
+    keep = max(1, 80 - len(ext))
+    return (stem[:keep] + ext) or "file"
 
 
 def save_file(name, data_url, owner=None):
@@ -197,13 +205,17 @@ def save_file(name, data_url, owner=None):
     clean = _clean_filename(raw_name)
     ext = os.path.splitext(clean)[1].lower()
     if ext not in FILE_EXTS:
+        print(f"[upload] rejected ext: name={raw_name!r} clean={clean!r} ext={ext!r}", flush=True)
         return None, f"不支持这种文件类型（{ext or '无扩展名'}），能传：{' '.join(FILE_EXTS)}"
     match = _ANY_DATA_URL.match(str(data_url or ""))
     if not match:
         return None, "文件内容不是合法的 data URL"
     try:
-        data = base64.b64decode(match.group(1), validate=True)
+        # Android 端可能用带换行的 Base64.DEFAULT；先去空白再严格校验。
+        b64 = re.sub(r"\s+", "", match.group(1))
+        data = base64.b64decode(b64, validate=True)
     except (binascii.Error, ValueError):
+        print(f"[upload] base64 decode failed: name={clean!r} ext={ext!r}", flush=True)
         return None, "文件内容解码失败"
     if len(data) > FILE_MAX_BYTES:
         return None, f"文件太大（{len(data) // 1024 // 1024}MB，上限 {FILE_MAX_BYTES // 1024 // 1024}MB）"
@@ -311,46 +323,47 @@ def data_url(aid, owner=None):
 # ---------------- 摘要 ----------------
 
 def summarize(refs):
-    """给这一批图各写一句 40 字以内的摘要（一次视觉调用，逐行返回）。
+    """给这一批图各写一句 60 字以内的摘要（每张一个视觉调用，最多 3 路并行）。
 
-    拿不到就返回空字典，标记里只留路径，不影响主流程。
+    拿不到就跳过那张，标记里只留路径，不影响主流程。
     """
     if not refs:
         return {}
     try:
         from . import llm, settings
-
-        parts = [{
-            "type": "text",
-            "text": ("下面有 %d 张图。请用中文给每张写一句 40 字以内的摘要，"
-                     "按顺序一行一张，格式：1. xxx\n不要客套，不要多余说明。" % len(refs)),
-        }]
-        for ref in refs:
-            url = data_url(ref["id"])
-            if url:
-                parts.append({"type": "image_url", "image_url": {"url": url}})
-        if len(parts) == 1:
-            return {}
-        text = llm.complete(
-            [{"role": "user", "content": parts}],
-            model=settings.vision_model(),
-            api_key=settings.key_for(vision=True),
-            base_url=settings.base_url_for(vision=True),
-            max_tokens=SUMMARY_MAX_TOKENS,
-            thinking=False,
-        )
     except Exception:              # noqa: BLE001
         return {}
 
-    lines = [ln.strip() for ln in (text or "").split("\n") if ln.strip()]
-    out = {}
-    for index, ref in enumerate(refs):
-        if index >= len(lines):
-            break
-        line = re.sub(r"^\d+[.、)）]\s*", "", lines[index]).strip()
-        if line:
-            out[ref["id"]] = line[:80]
-    return out
+    prompt = ("请用中文给这张图写一句 60 字以内的摘要，只写图里实际出现的内容；"
+              "不要写“未涉及/没有出现/无关”这类否定说明，也不要列出图中不存在的类型。"
+              "如果图中确实出现 BCE / B-C-E / 边界类 / 控制类 / 实体类 / 时序图 / "
+              "分析类 / 架构图 / 用例图 / VOPC / 鲁棒图 这些任务类型词，才原样保留。"
+              "只输出这一句摘要，不要序号、不要客套。")
+
+    def _one(ref):
+        url = data_url(ref["id"])
+        if not url:
+            return ""
+        try:
+            text = llm.complete(
+                [{"role": "user", "content": [
+                    {"type": "text", "text": prompt},
+                    {"type": "image_url", "image_url": {"url": url}},
+                ]}],
+                model=settings.vision_model(),
+                api_key=settings.key_for(vision=True),
+                base_url=settings.base_url_for(vision=True),
+                max_tokens=SUMMARY_MAX_TOKENS,
+                thinking=False,
+            )
+            line = (text or "").strip().split("\n")[0].strip()
+            return re.sub(r"^\d+[.、)）]\s*", "", line)[:80]
+        except Exception:          # noqa: BLE001
+            return ""
+
+    with ThreadPoolExecutor(max_workers=min(3, len(refs))) as pool:
+        lines = list(pool.map(_one, refs))
+    return {ref["id"]: line for ref, line in zip(refs, lines) if line}
 
 
 def marker_text(refs, summaries=None, notes=None):

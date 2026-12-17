@@ -109,7 +109,7 @@ _ITEMS = [
     dict(group="运行参数", key="upload_ttl", label="上传图片保留时长",
          source="uploads.py TTL_SECONDS",
          get=lambda: f"{__import__('deck.uploads', fromlist=['TTL_SECONDS']).TTL_SECONDS // 60} 分钟",
-         default="20 分钟", restart=True, desc="过期自动清（后台每 5 分钟扫一次）"),
+         default="72 小时", restart=True, desc="过期自动清（后台每 5 分钟扫一次）"),
 ]
 
 

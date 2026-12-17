@@ -11,7 +11,22 @@
 import os
 import random
 
-MOODS = ("happy", "think", "confused", "proud", "cry", "angry", "sleepy", "love")
+MOODS = ("happy", "think", "confused", "proud", "cry", "angry", "sleepy", "love", "immunity")
+IMMUNITY_MOOD = "immunity"
+# 免死鲸牌是稀有牌，不按普通情绪发；只有用户明显很失落/崩溃，或明确索要时才放行。
+IMMUNITY_DISTRESS = (
+    "难过", "失落", "崩溃", "绝望", "撑不住", "想哭", "委屈", "伤心", "抑郁",
+    "焦虑", "难受", "孤独", "不开心", "很累", "活不下去", "考砸", "失败",
+    "分手", "被甩", "没希望", "自闭", "emo",
+)
+IMMUNITY_REQUEST = ("免死鲸牌", "免死牌", "鲸牌", "免死", "给我牌", "求牌", "想要牌", "想要免死")
+
+
+def immunity_allowed(text):
+    """免死鲸牌服务端门控：默认绝不发，只允许用户明显失落或明确索要。"""
+    low = str(text or "").casefold()
+    return any(word in low for word in IMMUNITY_DISTRESS + IMMUNITY_REQUEST)
+
 
 
 def pick_sticker(mood):

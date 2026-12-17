@@ -151,6 +151,14 @@ let me = null;             // 当前登录用户
 let sessions = [];         // 侧边栏的会话列表
 let busy = false;
 let pendingImages = []; // 已经选好、还没发出去的多张图片（data URL 列表）
+
+/* 历史分页：只影响聊天区展示，不影响服务端模型上下文。 */
+const HISTORY_PAGE_SIZE = 30;
+let historyCursor = 0;
+let historyTodoEl = null;
+let historyHasMore = false;
+let historyLoading = false;
+let historyMoreEl = null;
 const IMAGE_MAX_COUNT = 6;  // 一轮最多几张，和后端 uploads.MAX_COUNT 对齐
 
 marked.setOptions({ gfm: true, breaks: true });
@@ -553,6 +561,27 @@ function looksMathTex(tex) {
     || (/^[\s0-9a-zA-Z()+\-*/.,|]+$/.test(tex) && /[0-9]/.test(tex));
 }
 
+/* 模型偶尔会写 \⟕/\⟖/\⟗ 这类「反斜杠 + Unicode 符号」：
+   MathJax 会把它们当未定义命令，局部渲染成红字。这里统一转成 mathrel/Unicode。 */
+function fixMathTex(tex) {
+  return String(tex || '')
+    .replace(/\\⟕/g, '\\mathrel{⟕}')
+    .replace(/\\⟖/g, '\\mathrel{⟖}')
+    .replace(/\\⟗/g, '\\mathrel{⟗}')
+    .replace(/\\([^\x00-\x7F])/g, '$1')
+    .replace(/(?<!\\)#/g, '\\#');
+}
+
+/* 模型有时把公式包在反引号里（代码样式），看起来就是原始 LaTeX。
+   如果反引号里的内容明显是数学（带 LaTeX 命令 / 上下标），按行内公式渲染。 */
+function looksLikeTexInline(s) {
+  s = String(s || '');
+  if (/\\[#%&_{}$]/.test(s)) return true;                     // \# \_ \{ …
+  if (/[_^]\{[^{}]*\}/.test(s)) return true;                  // x_{...} / x^{...}
+  if (/\\[A-Za-z]+/.test(s) && /[{}_^]/.test(s)) return true; // \pi_{...}
+  return false;
+}
+
 function mathify(text) {
   if (!window.MathJax || !window.MathJax.typesetPromise) {
     return mathifyLegacy(text);          // MathJax 没加载成功就退回老办法
@@ -563,15 +592,23 @@ function mathify(text) {
     .map((part) => {
       const isFence = part.startsWith('```') || part.startsWith('~~~');
       const isInline = !isFence && part.startsWith('`') && part.endsWith('`') && part.length > 1;
-      if (isFence || isInline) return part;   // 代码块原样保留
+      if (isFence) return part;               // 代码块原样保留
+      if (isInline) {
+        const inner = part.slice(1, -1);
+        if (looksLikeTexInline(inner)) {
+          bag.push({ tex: fixMathTex(inner), display: false });
+          return `@@math:${bag.length - 1}@@`;
+        }
+        return part;                          // 普通行内代码保持原样
+      }
       return part
         .replace(/\$\$([\s\S]+?)\$\$/g, (m, tex) => {
-          bag.push({ tex, display: true });
+          bag.push({ tex: fixMathTex(tex), display: true });
           return `@@math:${bag.length - 1}@@`;
         })
         .replace(/\$([^$\n]+?)\$/g, (m, tex) => {
           if (!looksMathTex(tex)) return m;
-          bag.push({ tex, display: false });
+          bag.push({ tex: fixMathTex(tex), display: false });
           return `@@math:${bag.length - 1}@@`;
         });
     })
@@ -907,7 +944,7 @@ function fileChips(files) {
   return wrap;
 }
 
-function addUser(text, images, files, plain) {
+function addUser(text, images, files, plain, parent = messagesEl, scroll = true) {
   const row = el('div', 'msg user');
   const col = el('div', 'msg-col');
   const bubble = el('div', 'bubble');
@@ -942,9 +979,9 @@ function addUser(text, images, files, plain) {
   }
 
   row.appendChild(col);
-  messagesEl.appendChild(row);
-  scrollToBottom();
-  updateEmptyHero(true);
+  parent.appendChild(row);
+  if (scroll) scrollToBottom();
+  if (parent === messagesEl) updateEmptyHero(true);
 }
 
 /* 用户消息下面的小按钮：复制全文 / 重新发送。样式克制一点，别抢气泡的戏。 */
@@ -991,7 +1028,7 @@ function resendUser(payload) {
 const HISTORY_IMG_MARK = /\[图片 #([0-9a-f]{6,32})[^\]]*\]/g;
 
 /* 产物标记：后端在 assistant 正文里留的 [[artifact:16位id|标题]] */
-const ARTIFACT_MARK = /\[\[artifact:([0-9a-f]{16})\|([^\]\n]*)\]\]/g;
+const ARTIFACT_MARK = /\[\[artifact:([0-9a-f]{16})\|([^\]\n]*?)(?:\|([^\]\n]*))?\]\]/g;
 
 function updateEmptyHero(hasMessages, welcome) {
   if (!emptyHeroEl) return;
@@ -1007,13 +1044,27 @@ document.addEventListener('click', (ev) => {
   inputEl.focus();
 });
 
-function renderHistory(items) {
+function _cleanHistoryUserText(text) {
+  const raw = String(text || '');
+  // 兼容旧数据：继续时把 checkpoint 工具日志拼进了用户正文，页面只显示“继续”。
+  const mark = raw.indexOf('【上一轮中断检查点】');
+  return (mark >= 0 ? raw.slice(0, mark) : raw).trim();
+}
+
+function _isInternalHistoryItem(item) {
+  if (item && item.internal) return true;
+  const text = String((item && item.text) || '');
+  return text.startsWith('[系统自动附加图片]');
+}
+
+function renderHistory(items, parent = messagesEl, opts = {}) {
   // 先合并：工具循环在库里会留好几条连续的 assistant，
   // 不合并的话刷新后一条回复会被切成好几个气泡
   const blocks = [];
   (items || []).forEach((item) => {
+    if (_isInternalHistoryItem(item)) return;
     const role = item.role === 'user' ? 'user' : 'assistant';
-    const text = String(item.text || '');
+    const text = role === 'user' ? _cleanHistoryUserText(item.text) : String(item.text || '');
     const last = blocks[blocks.length - 1];
     if (role === 'assistant' && last && last.role === 'assistant') {
       last.text += (last.text ? '\n' : '') + text;
@@ -1022,6 +1073,7 @@ function renderHistory(items) {
     }
   });
 
+  const scroll = opts.scroll !== false;
   blocks.forEach((block) => {
     if (block.role === 'user') {
       const ids = [];
@@ -1034,17 +1086,17 @@ function renderHistory(items) {
       addUser(body || (ids.length || parsed.files.length ? '' : '（空消息）'),
               ids.map((id) => `/api/uploads/${id}`),
               parsed.files,
-              body);          // 第 4 个参数是「复制 / 重发」用的正文，别把「（空消息）」这种占位符带上
+              body, parent, scroll);   // 第 4 个参数是「复制 / 重发」用的正文，别把「（空消息）」这种占位符带上
       return;
     }
-    renderAssistantBlock(block.text);
+    renderAssistantBlock(block.text, parent, scroll);
   });
-  updateEmptyHero(blocks.length > 0);
+  if (parent === messagesEl) updateEmptyHero(blocks.length > 0);
 }
 
 /* 渲染一条 assistant 正文：按 [[artifact:...]] 切成几段，段内再处理表情包标记 */
-function renderAssistantBlock(text) {
-  const turn = addAgent();
+function renderAssistantBlock(text, parent = messagesEl, scroll = true) {
+  const turn = addAgent(parent, scroll);
   ARTIFACT_MARK.lastIndex = 0;
   let last = 0;
   let hit;
@@ -1053,11 +1105,14 @@ function renderAssistantBlock(text) {
     // 关键：把当前正文块「封口」，卡片后面的文字会另起一块排到卡片下方，
     // 不然它们还会往同一个 .content 里追加，DOM 上就都跑到卡片前面去了
     turn.content = null;
-    turn.bubble.appendChild(buildArtifactCard(hit[1], hit[2] || ''));
+    turn.bubble.appendChild(buildArtifactCard(hit[1], hit[2] || '', String(hit[3] || '').toLowerCase() === 'deliverable'));
     last = hit.index + hit[0].length;
   }
   renderAssistantText(turn, text.slice(last));
   if (turn.content) scheduleRender(turn.content);
+  // 历史消息里也可能残留“画完图又接着写正文”的中间位置标记：渲染完统一把交付图沉到底部
+  const deliverables = Array.from(turn.bubble.querySelectorAll('.artifact.deliverable'));
+  deliverables.forEach((node) => turn.bubble.appendChild(node));
 }
 
 /* 段内：正文 + 表情包标记 */
@@ -1077,16 +1132,16 @@ function renderAssistantText(turn, text) {
   if (tail) contentChunk(turn, tail);
 }
 
-function addAgent() {
+function addAgent(parent = messagesEl, scroll = true) {
   const row = el('div', 'msg agent');
   const avatar = el('img', 'avatar');
   avatar.src = AVATAR;
   avatar.alt = '助手';
   const bubble = el('div', 'bubble');
   row.append(avatar, bubble);
-  messagesEl.appendChild(row);
-  scrollToBottom();
-  return { row, bubble, thinking: null, content: null, loading: null, tools: [], stickers: [] };
+  parent.appendChild(row);
+  if (scroll) scrollToBottom();
+  return { row, bubble, thinking: null, content: null, loading: null, tools: [], stickers: [], process: null, failed: false, interrupted: false, finalSeen: false, todoEl: null, todoData: null };
 }
 
 function thinkingChunk(turn, text) {
@@ -1104,7 +1159,7 @@ function thinkingChunk(turn, text) {
     box.addEventListener('toggle', () => {
       if (box.open) body.scrollTop = body.scrollHeight;
     });
-    turn.bubble.appendChild(box);
+    ensureProcess(turn).body.appendChild(box);
     turn.thinking = { box, body };
   }
   const body = turn.thinking.body;
@@ -1165,7 +1220,8 @@ function contentChunk(turn, text) {
   settleThinking(turn);
   if (!turn.content) {
     const box = el('div', 'content');
-    turn.bubble.appendChild(box);
+    // 已有执行过程组时，正文先放组里；收尾再把最后一段移到组外当最终答案
+    (turn.process ? turn.process.body : turn.bubble).appendChild(box);
     turn.content = { el: box, raw: '', pending: false, turn };
   }
   turn.content.raw += text;
@@ -1199,7 +1255,10 @@ function toolStart(turn, name, args) {
   body.append(argsLabel, argsPre, resultLabel, resultPre);
 
   card.append(summary, body);
-  turn.bubble.appendChild(card);
+  const process = ensureProcess(turn);
+  process.body.appendChild(card);
+  process.tools += 1;
+  process.meta.textContent = `执行中 · ${process.tools} 个工具调用`;
   // 按出现顺序存：一轮里同名工具可能调两次，用 name 当 key 后面那张会把前面顶掉
   turn.tools.push({ name, card, done: false });
   updateToBottom();
@@ -1216,6 +1275,78 @@ function toolEnd(turn, name, result) {
   state.textContent = '完成';
   state.classList.add('ok');
   updateToBottom();
+}
+
+/* 第一个思考/工具事件出现时，建一个总的“执行过程”组；运行中展开。 */
+function ensureProcess(turn) {
+  if (turn.process) return turn.process;
+  const box = el('details', 'process');
+  box.open = true;
+  const summary = el('summary');
+  const name = el('span', 'pname');
+  name.textContent = '执行过程';
+  const meta = el('span', 'pmeta');
+  meta.textContent = '执行中…';
+  summary.append(name, meta);
+  const body = el('div', 'process-body');
+  box.append(summary, body);
+  turn.bubble.appendChild(box);
+  // 建组之前已经冒出来的正文/表情也算过程，一并收进来
+  Array.from(turn.bubble.children).forEach((child) => {
+    if (child !== box && child.classList && child.classList.contains('content')) {
+      body.appendChild(child);
+    }
+  });
+  turn.process = { box, body, meta, name, tools: 0, artifacts: 0 };
+  return turn.process;
+}
+
+/* 一轮结束后，只折这一个“执行过程”总组；最终正文/产物留在组外。 */
+function collapseProcess(turn) {
+  if (!turn || !turn.process) return;
+  const process = turn.process;
+  const allContents = Array.from(turn.bubble.querySelectorAll('.content'));
+  let finalContent = null;
+  if (allContents.length && (turn.finalSeen || (!turn.failed && !turn.interrupted))) {
+    finalContent = allContents[allContents.length - 1];
+  }
+  if (finalContent) {
+    allContents.slice(0, -1).forEach((node) => process.body.appendChild(node));
+    // 最终正文必须在组外，哪怕它是在工具之后生成、刚才落在组里
+    if (finalContent.closest('.process')) {
+      finalContent.remove();
+      turn.bubble.appendChild(finalContent);
+    }
+  }
+  // 交付物由 event.deliverable 明确标记，前端不再猜“最后一张图”
+  // 交付图一律沉到正文最下面：模型可能画完图又接着写正文/表格，
+  // 卡片如果留在原位置就会卡在正文中间（历史刷新后也一样）。
+  const deliverableNodes = Array.from(turn.bubble.querySelectorAll('.artifact.deliverable'));
+  // 兜底：运行中漏在组外的中间内容，收尾时一并扫进总组
+  Array.from(turn.bubble.children).forEach((child) => {
+    if (child === process.box || child === finalContent) return;
+    if (child.classList && child.classList.contains('deliverable')) return;
+    if (!child.classList) return;
+    if (child.classList.contains('content') || child.classList.contains('sticker') ||
+        child.classList.contains('artifact') || child.classList.contains('thinking') ||
+        child.classList.contains('tool')) {
+      process.body.appendChild(child);
+    }
+  });
+  deliverableNodes.forEach((node) => turn.bubble.appendChild(node));
+  if (turn.failed || turn.interrupted) {
+    process.box.open = true;
+    process.name.textContent = '执行过程';
+    process.meta.textContent = turn.failed ? '处理失败' : '已中断';
+    return;
+  }
+  process.box.open = false;
+  process.name.textContent = '执行过程';
+  const bits = [];
+  if (process.tools) bits.push(`${process.tools} 个工具调用`);
+  if (process.artifacts) bits.push(`${process.artifacts} 个产物`);
+  process.meta.textContent = bits.length ? `已完成 · ${bits.join(' · ')}` : '已完成';
+  process.body.querySelectorAll('details').forEach((card) => { card.open = false; });
 }
 
 /* 表情包在正文里放一个占位符（@@sticker:0@@），markdown 渲染完再把占位符换成 <img>。
@@ -1362,6 +1493,104 @@ function flushQueuedStickers(turn, force) {
 }
 
 // 助手画的图：用沙箱 iframe 渲染，脚本能跑但摸不到父页面
+function _todoCounts(items, counts) {
+  if (counts && typeof counts === 'object') {
+    return {
+      pending: Number(counts.pending || 0),
+      inProgress: Number(counts.inProgress || 0),
+      completed: Number(counts.completed || 0),
+    };
+  }
+  const out = { pending: 0, inProgress: 0, completed: 0 };
+  (items || []).forEach((x) => {
+    if (x && x.status === 'completed') out.completed += 1;
+    else if (x && x.status === 'in_progress') out.inProgress += 1;
+    else out.pending += 1;
+  });
+  return out;
+}
+
+function _renderTodoCard(card, items, counts, state) {
+  const list = (items || []).filter((x) => x && x.content);
+  const c = _todoCounts(list, counts);
+  const total = list.length;
+  const done = c.completed;
+  const wasToggled = card.dataset.userToggled === '1';
+  const defaultExpanded = state === 'done' ? false : true;
+  const expanded = wasToggled ? card.dataset.expanded !== '0' : defaultExpanded;
+  card.className = 'todo-card' + (expanded ? '' : ' collapsed');
+  card.dataset.todoState = state;
+  const head = el('div', 'todo-head');
+  const title = el('span', 'todo-title');
+  if (state === 'failed') title.textContent = `任务未完成 ${done}/${total}`;
+  else if (state === 'done') title.textContent = `任务完成 ${done}/${total}`;
+  else title.textContent = `任务进度 ${done}/${total}`;
+  const chip = el('span', 'todo-chip');
+  chip.textContent = `已完成 ${done}/${total}`;
+  const chevron = el('span', 'todo-chevron');
+  chevron.textContent = expanded ? '▾' : '▸';
+  head.append(title, chip, chevron);
+  const bar = el('div', 'todo-bar');
+  const fill = el('div', 'todo-fill');
+  fill.style.width = total ? `${Math.round(done * 100 / total)}%` : '0%';
+  bar.appendChild(fill);
+  const body = el('div', 'todo-list');
+  list.forEach((item) => {
+    const row = el('div', `todo-item ${item.status || 'pending'}`);
+    const mark = el('span', 'todo-mark');
+    mark.textContent = item.status === 'completed' ? '✓'
+      : item.status === 'in_progress' ? '◐' : '○';
+    const text = el('span', 'todo-text');
+    text.textContent = item.content;
+    row.append(mark, text);
+    body.appendChild(row);
+  });
+  card.replaceChildren(head, bar, body);
+  if (card.dataset.todoBound !== '1') {
+    card.dataset.todoBound = '1';
+    card.addEventListener('click', (event) => {
+      if (!event.target.closest('.todo-head')) return;
+      card.dataset.userToggled = '1';
+      card.dataset.expanded = card.classList.contains('collapsed') ? '1' : '0';
+      _renderTodoCard(card, card._todoItems || [], card._todoCounts || {},
+                      card.dataset.todoState || 'running');
+    });
+  }
+  card._todoItems = list;
+  card._todoCounts = counts || {};
+  card.dataset.expanded = expanded ? '1' : '0';
+}
+function upsertTodo(turn, event) {
+  if (!event || !Array.isArray(event.todos) || !event.todos.length) return;
+  // 历史快照卡和实时卡只能留一个：实时事件到了就撤掉顶部快照
+  if (historyTodoEl) { historyTodoEl.remove(); historyTodoEl = null; }
+  turn.todoData = { todos: event.todos, counts: event.counts || {} };
+  if (!turn.todoEl) {
+    turn.todoEl = el('div', 'todo-card');
+    turn.todoEl.dataset.todoState = 'running';
+    turn.bubble.insertBefore(turn.todoEl, turn.bubble.firstChild);
+  }
+  _renderTodoCard(turn.todoEl, event.todos, event.counts, 'running');
+  updateToBottom();
+}
+
+function finishTodo(turn) {
+  if (!turn || !turn.todoEl || !turn.todoData) return;
+  const state = turn.failed ? 'failed' : turn.interrupted ? 'failed' : 'done';
+  _renderTodoCard(turn.todoEl, turn.todoData.todos, turn.todoData.counts, state);
+}
+
+function removeArtifactCard(turn, event) {
+  const id = String(event.id || '').replace(/[^0-9a-f]/gi, '');
+  if (!id) return;
+  [turn.bubble, turn.process && turn.process.body].forEach((root) => {
+    if (!root || !root.querySelectorAll) return;
+    root.querySelectorAll('.artifact').forEach((card) => {
+      if (card.dataset && card.dataset.artifactId === id) card.remove();
+    });
+  });
+}
+
 function addArtifact(turn, event) {
   settleThinking(turn);
   flushQueuedStickers(turn, true);
@@ -1372,10 +1601,17 @@ function addArtifact(turn, event) {
 
   // 结构化图（draw_diagram）直接内联 SVG：iframe 那套要算高度、还会留大片空白，
   // 手机上看着像「什么都没画」。内联后高度天然自适应，点「放大」还是走产物页。
-  if (event.svg) {
-    turn.bubble.appendChild(buildInlineSvgCard(id, event.title, event.svg));
+  const card = event.svg
+    ? buildInlineSvgCard(id, event.title, event.svg)
+    : buildArtifactCard(id, event.title);
+  if (event.deliverable === true) {
+    card.classList.add('deliverable');
+    turn.bubble.appendChild(card);
   } else {
-    turn.bubble.appendChild(buildArtifactCard(id, event.title));
+    const process = ensureProcess(turn);
+    process.body.appendChild(card);
+    process.artifacts += 1;
+    process.meta.textContent = `执行中 · ${process.tools} 个工具 · ${process.artifacts} 个产物`;
   }
   updateToBottom();
 }
@@ -1384,6 +1620,7 @@ function addArtifact(turn, event) {
 /* 内联 SVG 卡片：标题栏 + 直接塞进气泡的 SVG（可点放大看原图） */
 function buildInlineSvgCard(id, titleText, svg) {
   const wrap = el('div', 'artifact artifact-inline');
+  wrap.dataset.artifactId = id;
   const bar = el('div', 'artifact-bar');
   const title = el('span', 'artifact-title');
   title.textContent = titleText || '画的图';
@@ -1406,8 +1643,10 @@ function buildInlineSvgCard(id, titleText, svg) {
   return wrap;
 }
 
-function buildArtifactCard(id, titleText) {
+function buildArtifactCard(id, titleText, deliverable = false) {
   const wrap = el('div', 'artifact');
+  wrap.dataset.artifactId = id;
+  if (deliverable) wrap.classList.add('deliverable');
   const bar = el('div', 'artifact-bar');
   const title = el('span', 'artifact-title');
   title.textContent = titleText || '画的图';
@@ -1731,6 +1970,116 @@ async function maybeAttachLive(id) {
   }
 }
 
+function resetHistoryPager() {
+  historyCursor = 0;
+  historyHasMore = false;
+  historyLoading = false;
+  if (historyMoreEl) {
+    historyMoreEl.remove();
+    historyMoreEl = null;
+  }
+}
+
+function renderHistoryMore() {
+  if (historyMoreEl) {
+    historyMoreEl.remove();
+    historyMoreEl = null;
+  }
+  if (!historyHasMore || !sessionId) return;
+  const btn = el('button', 'history-more');
+  btn.type = 'button';
+  btn.textContent = '加载更早';
+  btn.addEventListener('click', loadOlderHistory);
+  messagesEl.insertBefore(btn, messagesEl.firstChild);
+  historyMoreEl = btn;
+}
+
+async function loadOlderHistory() {
+  if (!sessionId || !historyCursor || historyLoading || !historyHasMore) return;
+  historyLoading = true;
+  if (historyMoreEl) {
+    historyMoreEl.disabled = true;
+    historyMoreEl.textContent = '加载中…';
+  }
+  try {
+    const resp = await fetch(
+      `/api/sessions/${sessionId}/messages?limit=${HISTORY_PAGE_SIZE}&before=${historyCursor}`,
+      { cache: 'no-store' });
+    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+    const data = await resp.json();
+    const items = (data && data.history) || [];
+    const holder = document.createElement('div');
+    renderHistory(items, holder, { scroll: false });
+    const beforeHeight = messagesEl.scrollHeight;
+    const anchor = historyMoreEl ? historyMoreEl.nextSibling : messagesEl.firstChild;
+    while (holder.firstChild) messagesEl.insertBefore(holder.firstChild, anchor);
+    messagesEl.scrollTop += messagesEl.scrollHeight - beforeHeight;
+    historyCursor = data.oldest_id || historyCursor;
+    historyHasMore = !!data.has_more;
+  } catch (err) {
+    statusEl.textContent = `加载更早失败：${(err && err.message) || '未知错误'}`;
+  } finally {
+    historyLoading = false;
+    renderHistoryMore();
+  }
+}
+
+async function fetchHistoryPage(id, before = 0) {
+  try {
+    const q = before
+      ? `?limit=${HISTORY_PAGE_SIZE}&before=${before}&with_context=0`
+      : `?limit=${HISTORY_PAGE_SIZE}`;
+    const resp = await fetch(`/api/sessions/${id}/messages${q}`, { cache: 'no-store' });
+    if (!resp.ok) return null;
+    return await resp.json();
+  } catch (err) {
+    return null;
+  }
+}
+
+async function loadTodoSnapshot(id) {
+  try {
+    const resp = await fetch(`/api/sessions/${id}/todo`, { cache: 'no-store' });
+    if (!resp.ok) return;
+    const data = await resp.json();
+    const todos = (data && data.todos) || [];
+    if (!todos.length || sessionId !== id) return;
+    // 实时流已经画出 Todo 卡时，不要再插历史快照，避免上下各一张
+    if (messagesEl.querySelector('.todo-card')) return;
+    const card = el('div', 'todo-card');
+    const counts = (data && data.counts) || {};
+    const active = Number(counts.pending || 0) + Number(counts.inProgress || 0);
+    _renderTodoCard(card, todos, counts, active > 0 ? 'running' : 'done');
+    historyTodoEl = card;
+    messagesEl.insertBefore(card, messagesEl.firstChild);
+  } catch (err) {
+    /* Todo 是增强信息，拉不到不影响聊天 */
+  }
+}
+
+function applyHistorySession(id, data) {
+  sessionId = id;
+  sessionStorage.setItem(STORAGE_KEY, sessionId);
+  messagesEl.innerHTML = '';
+  historyTodoEl = null;
+  loadTodoSnapshot(id);
+  resetHistoryPager();
+  historyCursor = data.oldest_id || 0;
+  historyHasMore = !!data.has_more;
+  const items = (data && data.history) || [];
+  if (items.length) {
+    renderHistory(items, messagesEl, { scroll: false });
+    renderHistoryMore();
+  } else {
+    welcome();            // 空会话也得有开场白，不然一片空白
+  }
+  paintContext(data.context);
+  renderSessionList();
+  pinToBottom();            // 切会话后稳稳吸底
+  statusEl.textContent = onlineText();
+  maybeAttachLive(id);      // 这一轮要是还在后台跑，把直播流接回来
+}
+
 async function switchSession(id) {
   // 助手正在回话的时候切会话会让两段流搅在一起，先拦一下并说明原因
   if (busy) {
@@ -1741,7 +2090,7 @@ async function switchSession(id) {
   // 就算点的是当前会话也要重画一次：万一页面被某次失败清空了，点一下能救回来
   closeSidebar();
   try {
-    const resp = await fetch(`/api/sessions/${id}/messages`, { cache: 'no-store' });
+    const resp = await fetch(`/api/sessions/${id}/messages?limit=${HISTORY_PAGE_SIZE}`, { cache: 'no-store' });
     if (!resp.ok) {
       if (resp.status === 404) {
         // 这条会话已经没了（别的设备删过 / 本地列表过期）：
@@ -1771,20 +2120,7 @@ async function switchSession(id) {
       return;
     }
     const data = await resp.json();
-    sessionId = id;
-    sessionStorage.setItem(STORAGE_KEY, sessionId);
-    messagesEl.innerHTML = '';
-    const items = (data && data.history) || [];
-    if (items.length) {
-      renderHistory(items);
-    } else {
-      welcome();            // 空会话也得有开场白，不然一片空白
-    }
-    paintContext(data.context);
-    renderSessionList();
-    pinToBottom();            // 切会话后稳稳吸底
-    statusEl.textContent = onlineText();
-    maybeAttachLive(id);      // 这一轮要是还在后台跑，把直播流接回来
+    applyHistorySession(id, data);
   } catch (err) {
     statusEl.textContent = t('switchFailedReason', { reason: (err && err.message) || t('unknownReason') });
   }
@@ -1796,6 +2132,7 @@ sideScrimEl.addEventListener('click', closeSidebar);
 sideNewEl.addEventListener('click', async () => {
   if (busy) return;
   messagesEl.innerHTML = '';
+  resetHistoryPager();
   sessionId = null;
   paintContext(null);
   try {
@@ -2266,7 +2603,7 @@ async function refreshContext() {
    服务端那一轮本来就在后台线程里跑，断线只是少一个订阅者。所以这里不急着报错——
    先把断点（progress.since = 第几个事件）记下来，挂起；回前台/联网后调
    /api/chat/live/stream?since= 从断点接着收，画面就能接上。 */
-const STREAM_IDLE_MS = 60000;
+const STREAM_IDLE_MS = 180000;
 
 /* 解析一条 SSE 流；progress.since 记录「已处理到第几个事件」，重连时用它续传。
    touch 每读到一块数据就调一次，用来喂外面的静默看门狗。 */
@@ -2416,6 +2753,12 @@ function handleEvent(turn, event) {
     case 'artifact':
       addArtifact(turn, event);
       break;
+    case 'artifact_superseded':
+      removeArtifactCard(turn, event);
+      break;
+    case 'todo':
+      upsertTodo(turn, event);
+      break;
     case 'await_user':
       showAskCard(turn, event);
       break;
@@ -2424,6 +2767,7 @@ function handleEvent(turn, event) {
       noticeBubble(turn, event.text || '');
       break;
     case 'cut':
+      turn.interrupted = true;
       noticeBubble(turn, t('cutNotice', { reason: event.reason || '网络中断' }), true);
       break;
     case 'compressed':
@@ -2433,10 +2777,14 @@ function handleEvent(turn, event) {
         after: Math.round(event.after_tokens / 1000),
       }));
       break;
+    case 'answer':
+      turn.finalSeen = true;
+      break;
     case 'done':
       if (event.context) paintContext(event.context);
       break;
     case 'error':
+      turn.failed = true;
       errorBubble(turn, event.message, true);
       break;
     default:
@@ -2557,6 +2905,8 @@ function finishTurnCleanup(turn) {
   clearLoading(turn);
   flushQueuedStickers(turn, true);
   settleThinking(turn);
+  collapseProcess(turn);
+  finishTodo(turn);
   if (turn.content) scheduleRender(turn.content);
   busy = false;
   sendEl.disabled = false;
@@ -2572,6 +2922,7 @@ async function send(text, images, options) {
   // 「重新发送」不带 options：它自己带附件 id，也不该清掉输入框里正在写的东西
   const opts = options || {};
   busy = true;
+  if (historyTodoEl) { historyTodoEl.remove(); historyTodoEl = null; }
   sendEl.disabled = true;
   pickPlusEl.disabled = true;
   if (!opts.keepDraft) {
@@ -2831,6 +3182,7 @@ newChatEl.addEventListener('click', async () => {
   if (busy) return;
   clearImage();
   messagesEl.innerHTML = '';
+  resetHistoryPager();
   sessionId = null;
   paintContext(null);      // 新会话，占用归零
   updateToBottom();
@@ -2944,28 +3296,26 @@ document.addEventListener('keydown', (event) => {
 armLeaveGuard();
 
 (async function init() {
+  // 这些接口互不依赖，先并行发出去，别让首屏一个个等 RTT。
   loadStickerLib();   // 不等它，表情包清单到了就用新的，没到就用兜底那份
   loadPersona();      // 同理：名字/头像/欢迎语拿到了就换，没到先用内置文案
+  // 如果本机还记着上次会话，历史可以和 sessions 同时预取，少等一个 RTT。
+  const cachedSid = sessionStorage.getItem(STORAGE_KEY);
+  const prefetched = cachedSid ? fetchHistoryPage(cachedSid) : null;
   try {
-    await loadMe();                 // 没登录会直接跳 /login
-    await loadSessions();
+    await Promise.all([loadMe(), loadSessions(), prefetched || Promise.resolve(null)]);
     if (sessions.length) {
-      // 接着最近聊的那条会话
       const latest = sessions[0].id;
-      const resp = await fetch(`/api/sessions/${latest}/messages`, { cache: 'no-store' });
-      if (resp.ok) {
-        const data = await resp.json();
-        sessionId = latest;
-        messagesEl.innerHTML = '';
-        const items = data.history || [];
-        if (items.length) {
-          renderHistory(items);
+      if (cachedSid === latest && prefetched) {
+        const data = await prefetched;
+        if (data) {
+          applyHistorySession(latest, data);
         } else {
-          welcome();          // 空会话给个开场白，别对着空白页发呆
+          await switchSession(latest);
         }
-        paintContext(data.context);
-        pinToBottom();          // 历史渲染完稳稳吸底
-        maybeAttachLive(latest); // 这一轮要是还在后台跑，把直播流接回来（刷新页面不丢任务）
+      } else {
+        // 没有本地缓存或最近会话变了，走普通分页加载。
+        await switchSession(latest);
       }
     }
     if (!sessionId) {

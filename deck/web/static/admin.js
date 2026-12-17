@@ -12,7 +12,7 @@ window.addEventListener('error', () => {
    用户、系统（检查更新）。
    口令是按天算的，所以这里不存任何东西，cookie 交给浏览器自己管。 */
 
-const MOODS = ['happy', 'think', 'confused', 'proud', 'cry', 'angry', 'sleepy', 'love'];
+const MOODS = ['happy', 'think', 'confused', 'proud', 'cry', 'angry', 'sleepy', 'love', 'immunity'];
 const IMG_EXTS = ['.png', '.jpg', '.jpeg', '.gif', '.webp'];
 const NAV_KEY = 'taffy_admin_nav_closed';   // 哪几个分组收起来了
 const NAV_HIDDEN_KEY = 'taffy_admin_nav_hidden'; // 整条侧边栏收起来了吗
@@ -55,6 +55,9 @@ const translateStateEl = document.getElementById('translate-state');
 const premiumBaseEl = document.getElementById('premium-base');
 const premiumKeyEl = document.getElementById('premium-key');
 const premiumStateEl = document.getElementById('premium-state');
+const videoBaseEl = document.getElementById('video-base');
+const videoKeyEl = document.getElementById('video-key');
+const videoStateEl = document.getElementById('video-state');
 const saveKeysEl = document.getElementById('save-keys');
 
 const embedModelEl = document.getElementById('embed-model');
@@ -303,8 +306,10 @@ const VIEW_HOOKS = {
   tools: loadTools,
   personas: loadPersonas,
   users: loadUsers,
+  videos: loadVideos,
   issues: loadIssues,
   dashboard: refreshSysinfo,
+  observability: loadObservability,
   traffic: loadTraffic,
   prompt: loadPrompt,
   stickers: loadStickers,
@@ -367,7 +372,8 @@ async function loadDbBackups() {
       dl.href = `/api/admin/db-backups/${encodeURIComponent(item.name)}`;
       dl.textContent = '下载';
       ops.appendChild(dl);
-      ops.appendChild(document.createTextNode(' '));
+      const space = document.createTextNode(' ');
+      ops.appendChild(space);
       const del = document.createElement('button');
       del.type = 'button';
       del.textContent = '删除';
@@ -417,6 +423,18 @@ function render(state) {
     premiumStateEl.textContent = state.premium_key_set
       ? '已配置 Key（不回显），留空提交表示不改动'
       : '还没配 Key，填一个后点保存';
+  }
+  if (videoBaseEl) videoBaseEl.value = state.video_base_url || '';
+  if (videoStateEl) {
+    if (!state.video_base_url) {
+      videoStateEl.textContent = '还没配：填这台渲染服务的地址和令牌，对话里就能做视频了';
+    } else if (!state.video_token_set) {
+      videoStateEl.textContent = '地址有了，还缺令牌';
+    } else {
+      videoStateEl.textContent = (state.video_token_source === 'admin'
+        ? '已配置（后台设的令牌，不回显）' : '已配置（令牌来自 .env）') +
+        (state.video_ready ? '' : ' —— 但地址还没填');
+    }
   }
   visionBaseEl.value = state.vision_base_url;
   translateBaseEl.value = state.translate_base_url;
@@ -1724,6 +1742,8 @@ saveKeysEl.addEventListener('click', async () => {
     translate_base_url: changed(translateBaseEl, lastState.translate_base_url),
     premium_base_url: changed(premiumBaseEl, lastState.premium_base_url),
     premium_key: (premiumKeyEl && premiumKeyEl.value.trim()) || '', 
+    video_base_url: videoBaseEl ? changed(videoBaseEl, lastState.video_base_url) : '',
+    video_key: (videoKeyEl && videoKeyEl.value.trim()) || '',
   };
   if (!Object.values(body).some((value) => value)) {
     flash('什么都没改', false);
@@ -1897,6 +1917,187 @@ setInterval(() => {
   const fn = POLLED[activeView];
   if (fn) fn();
 }, 5000);
+
+/* ---------------- 调用观测 ----------------
+   只读面板：/api/admin/observability 给最近 100 轮的内存汇总。
+   动态文字一律走 textContent / escapeHtml，别把工具名、技能名当 HTML。 */
+
+const OBS_STATUS = {
+  ok: ['accepted', '正常'],
+  error: ['rejected', '出错'],
+  cancelled: ['pending', '取消'],
+};
+let obsWired = false;
+
+/* 观测快照里的空值 = 未知，不是 0，显示成「—」 */
+function obsText(value, suffix) {
+  if (value === null || value === undefined) return '—';
+  return `${Number(value).toLocaleString()}${suffix || ''}`;
+}
+
+function obsMs(value) {
+  if (value === null || value === undefined) return '—';
+  const num = Number(value);
+  if (!isFinite(num)) return '—';
+  return num >= 10000 ? `${(num / 1000).toFixed(1)} s` : `${Math.round(num)} ms`;
+}
+
+function obsPercent(value) {
+  return (value === null || value === undefined) ? '—' : `${Math.round(Number(value) * 100)}%`;
+}
+
+function obsTime(seconds) {
+  if (!seconds) return '—';
+  const date = new Date(Number(seconds) * 1000);
+  const pad = (num) => String(num).padStart(2, '0');
+  return `${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`;
+}
+
+function obsStat(label, value, note) {
+  const box = el('div', 'stat');
+  const name = el('div', 'stat-label');
+  name.textContent = label;
+  const val = el('div', 'stat-value');
+  val.textContent = value;
+  box.appendChild(name);
+  box.appendChild(val);
+  if (note) {
+    const tip = el('div', 'stat-note');
+    tip.textContent = note;
+    box.appendChild(tip);
+  }
+  return box;
+}
+
+function obsBarRows(rows) {
+  if (!rows.length) return '<div class="hint">还没有记录</div>';
+  const max = Math.max(1, ...rows.map((row) => row.value));
+  return rows.map((row) => {
+    const width = Math.max(2, Math.round((row.value / max) * 100));
+    return '<div class="hbar">' +
+      `<div class="hbar-label" title="${escapeHtml(row.label)}">${escapeHtml(row.label)}</div>` +
+      `<div class="hbar-track"><span style="width:${width}%"></span></div>` +
+      `<div class="hbar-value">${escapeHtml(row.text)}</div></div>`;
+  }).join('');
+}
+
+function obsCell(tr, text) {
+  const td = document.createElement('td');
+  td.textContent = text;
+  tr.appendChild(td);
+}
+
+function renderObservability(data) {
+  const scope = data.scope || {};
+  const status = data.status || {};
+  const latency = data.latency_ms || {};
+  const elapsed = latency.elapsed || {};
+  const first = latency.first_token || {};
+  const tokens = data.tokens || {};
+  const promptTokens = tokens.prompt || {};
+  const completionTokens = tokens.completion || {};
+  const totalTokens = tokens.total || {};
+  const rounds = data.rounds || {};
+  const chars = data.prompt_chars || {};
+  const toolInfo = data.tools || {};
+  const skillInfo = data.skills || {};
+
+  const statsEl = document.getElementById('obs-stats');
+  statsEl.innerHTML = '';
+  statsEl.appendChild(obsStat('轮次', obsText(scope.turns),
+    `上限 ${scope.capacity || 0} 轮 · 进程内存`));
+  statsEl.appendChild(obsStat('成功率', obsPercent(status.success_rate),
+    `出错 ${status.error || 0} · 取消 ${status.cancelled || 0}`));
+  statsEl.appendChild(obsStat('平均耗时', obsMs(elapsed.avg),
+    `p95 ${obsMs(elapsed.p95)}`));
+  statsEl.appendChild(obsStat('平均首字', obsMs(first.avg),
+    first.unknown ? `${first.unknown} 轮未知` : '流式首字'));
+  statsEl.appendChild(obsStat('token 合计', obsText(totalTokens.sum),
+    totalTokens.unknown
+      ? `${totalTokens.unknown} 轮未知`
+      : `提示 ${obsText(promptTokens.sum)} / 生成 ${obsText(completionTokens.sum)}`));
+  statsEl.appendChild(obsStat('主模型请求', obsText(rounds.sum),
+    `平均 ${obsText(rounds.avg)} 次/轮`));
+  statsEl.appendChild(obsStat('工具调用', obsText(toolInfo.total_calls),
+    `${toolInfo.turns_with_tools || 0} 轮用过工具`));
+  statsEl.appendChild(obsStat('系统提示字符', obsText(chars.avg),
+    '首次主模型请求 · 平均'));
+
+  document.getElementById('obs-scope').textContent =
+    `统计口径：最近 ${scope.turns || 0} 轮（上限 ${scope.capacity || 0}）· 进程内存 · ` +
+    `生成于 ${obsTime(data.generated_at)} · 只统计主模型调用，不是真实账单`;
+
+  const tools = toolInfo.counts || [];
+  document.getElementById('obs-tools').innerHTML = obsBarRows(
+    tools.map((row) => ({ label: row.tool, value: row.calls, text: `${row.calls} 次` })));
+  document.getElementById('obs-tools-hint').textContent = tools.length
+    ? '按调用次数排序；同一轮里调几次算几次'
+    : '最近这些轮没调用工具';
+
+  document.getElementById('obs-skills').innerHTML = obsBarRows(
+    (skillInfo.counts || []).map((row) => ({
+      label: `${row.skill}（${row.source}）`,
+      value: row.turns,
+      text: `${row.turns} 轮`,
+    })));
+  document.getElementById('obs-skills-hint').textContent =
+    `没命中技能：${skillInfo.no_skill_turns || 0} 轮 · ` +
+    '来源只认 route / sticky / history / image';
+
+  const tbody = document.getElementById('obs-rows');
+  tbody.innerHTML = '';
+  const recent = data.recent || [];
+  if (!recent.length) {
+    const tr = document.createElement('tr');
+    const td = document.createElement('td');
+    td.colSpan = 8;
+    td.className = 'hint';
+    td.textContent = '还没有记录（core.py 记过一轮之后这里才有数）';
+    tr.appendChild(td);
+    tbody.appendChild(tr);
+    return;
+  }
+  recent.forEach((row) => {
+    const tr = document.createElement('tr');
+    obsCell(tr, obsTime(row.at));
+    obsCell(tr, obsMs(row.elapsed_ms));
+    obsCell(tr, obsMs(row.first_token_ms));
+    obsCell(tr, `${obsText(row.prompt_tokens)} / ${obsText(row.completion_tokens)} / ` +
+      `${obsText(row.cached_tokens)}`);
+    obsCell(tr, obsText(row.rounds));
+    obsCell(tr, obsText(row.prompt_chars));
+    obsCell(tr, row.skill ? `${row.skill}（${row.skill_source}）` : '—');
+    const badge = OBS_STATUS[row.status] || ['', row.status || '未知'];
+    const td = document.createElement('td');
+    const span = document.createElement('span');
+    span.className = `user-badge ${badge[0]}`;
+    span.textContent = badge[1];
+    td.appendChild(span);
+    tr.appendChild(td);
+    tbody.appendChild(tr);
+  });
+}
+
+async function loadObservability() {
+  const msgEl = document.getElementById('obs-msg');
+  if (!document.getElementById('obs-stats')) return;
+  if (!obsWired) {
+    obsWired = true;
+    const btn = document.getElementById('obs-refresh');
+    if (btn) btn.addEventListener('click', loadObservability);
+  }
+  if (msgEl) msgEl.textContent = '正在读取…';
+  try {
+    renderObservability(await api('/api/admin/observability'));
+    if (msgEl) msgEl.textContent = '已刷新（只读，不采集对话内容）';
+  } catch (err) {
+    if (err.status === 401) {
+      showLogin(err.message);
+      return;
+    }
+    if (msgEl) msgEl.textContent = err.message || '读取失败';
+  }
+}
 
 load();
 /* ---------------- 用户管理 ----------------
@@ -2944,4 +3145,122 @@ document.addEventListener('DOMContentLoaded', () => {
   }
   const issueRefreshEl = document.getElementById('issue-refresh');
   if (issueRefreshEl) issueRefreshEl.addEventListener('click', () => loadIssues());
+  /* 视频任务：手动刷新 + 状态筛选 */
+  const videoRefreshEl = document.getElementById('video-refresh');
+  if (videoRefreshEl) videoRefreshEl.addEventListener('click', () => loadVideos(true));
+  const videoFilterEl = document.getElementById('video-filter');
+  if (videoFilterEl) videoFilterEl.addEventListener('change', renderVideos);
 });
+
+
+/* ---------------- 视频任务（全站） ----------------
+   管理员视角：所有用户的视频任务、状态、进度，可直接下载成片。
+   列表本身不刷远端；点「刷新状态」才向渲染服务问进行中的任务（一次最多 6 条）。 */
+
+let videosCache = [];
+let videoSummary = {};
+
+const VIDEO_STATE_BADGE = {
+  queued: ['pending', '排队中'],
+  running: ['me', '渲染中'],
+  done: ['accepted', '已完成'],
+  failed: ['rejected', '失败'],
+  cancelled: ['', '已取消'],
+};
+
+async function loadVideos(forceRefresh) {
+  const msg = document.getElementById('video-msg');
+  const btn = document.getElementById('video-refresh');
+  if (msg) { msg.hidden = true; msg.textContent = ''; }
+  if (btn) btn.disabled = true;
+  try {
+    const data = await api('/api/admin/videos' + (forceRefresh ? '?refresh=1' : ''));
+    videosCache = data.items || [];
+    videoSummary = data.summary || {};
+    renderVideos();
+    if (msg && forceRefresh) {
+      msg.hidden = false;
+      msg.textContent = data.configured
+        ? '已向渲染服务刷新进行中的任务'
+        : '渲染服务还没配地址 / 令牌';
+      msg.classList.toggle('ok', Boolean(data.configured));
+    }
+  } catch (err) {
+    if (msg) {
+      msg.hidden = false;
+      msg.textContent = err && err.message ? err.message : '视频任务拉不到';
+    }
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+function renderVideos() {
+  const tbody = document.getElementById('video-rows');
+  if (!tbody) return;
+  const filterEl = document.getElementById('video-filter');
+  const filter = filterEl ? filterEl.value : '';
+  let rows = videosCache;
+  if (filter === 'active') {
+    rows = rows.filter((v) => v.state === 'queued' || v.state === 'running');
+  } else if (filter === 'done') {
+    rows = rows.filter((v) => v.state === 'done');
+  } else if (filter === 'failed') {
+    rows = rows.filter((v) => v.state === 'failed' || v.state === 'cancelled');
+  }
+
+  const s = videoSummary || {};
+  const stats = document.getElementById('video-stats');
+  if (stats) {
+    stats.innerHTML = [
+      `<span class="user-badge">共 ${s.total || 0} 条</span>`,
+      `<span class="user-badge pending">排队 ${s.queued || 0}</span>`,
+      `<span class="user-badge me">渲染中 ${s.running || 0}</span>`,
+      `<span class="user-badge accepted">完成 ${s.done || 0}</span>`,
+      `<span class="user-badge rejected">失败 ${s.failed || 0}</span>`,
+      `<span class="user-badge admin">涉及 ${s.users || 0} 个用户</span>`,
+    ].join('');
+  }
+  const navBadge = document.getElementById('nav-video-active');
+  if (navBadge) {
+    const active = Number(s.active || 0);
+    navBadge.hidden = !active;
+    navBadge.textContent = String(active);
+  }
+
+  tbody.innerHTML = '';
+  if (!rows.length) {
+    const tr = document.createElement('tr');
+    const td = document.createElement('td');
+    td.colSpan = 7;
+    td.className = 'hint';
+    td.textContent = filter ? '这个筛选下没有任务' : '还没有任何视频任务';
+    tr.appendChild(td);
+    tbody.appendChild(tr);
+    return;
+  }
+  rows.forEach((v) => {
+    const tr = document.createElement('tr');
+    const badge = VIDEO_STATE_BADGE[v.state] || ['', v.state || '未知'];
+    const rawPct = (v.render_percent !== null && v.render_percent !== undefined)
+      ? v.render_percent : (v.percent || 0);
+    const pct = Math.max(0, Math.min(100, Number(rawPct)));
+    const stage = v.stage_text && v.stage_text !== badge[1]
+      ? ` <span class="hint">${escapeHtml(v.stage_text)}</span>` : '';
+    const errText = v.error
+      ? `<br><span class="hint">失败原因：${escapeHtml(String(v.error).slice(0, 80))}</span>` : '';
+    const userText = v.user_name ? escapeHtml(v.user_name) : '已删除用户';
+    const download = v.can_download
+      ? `<a class="user-op" href="/api/admin/videos/${encodeURIComponent(v.id)}/file">下载</a>`
+      : '<span class="hint">—</span>';
+    tr.innerHTML = `
+      <td><span class="user-badge ${badge[0]}">${escapeHtml(badge[1])}</span></td>
+      <td class="video-title">${escapeHtml(v.title || v.topic || '（无标题）')}${stage}${errText}</td>
+      <td>${userText}<br><span class="hint">#${v.user_id || 0}</span></td>
+      <td><span class="video-progress"><i style="width:${pct}%"></i></span> ${pct}%</td>
+      <td>${v.duration || 0}s${v.duration_seconds ? ' → ' + v.duration_seconds + 's' : ''}</td>
+      <td>${fmtTime(v.created_at)}</td>
+      <td>${download}</td>`;
+    tbody.appendChild(tr);
+  });
+}

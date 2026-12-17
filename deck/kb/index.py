@@ -32,6 +32,8 @@ from ..config import (
     KB_CACHE_PATH,
     KB_CHUNK_OVERLAP,
     KB_CHUNK_SIZE,
+    KB_CONTENT_TERM_RATIO,
+    KB_MIN_COVERAGE,
     KB_SOURCE_WEIGHTS,
     KB_SPARSE_WEIGHT,
     KB_TRANSLATE_WEIGHT,
@@ -213,6 +215,51 @@ def _query_terms(query):
         if _useful(token):
             terms.setdefault(token, _EXPAND_WEIGHT)
     return list(terms.items())
+
+
+def _term_coverage(terms, postings, idf, chunk_idx):
+    """查询词对单个块的 IDF 加权覆盖率。
+
+    返回 (覆盖率, 命中词里的最大 idf, 查询词里的最大 idf)。
+    RRF 只看名次，完全不判断「这段到底相不相关」；这个函数给检索结果补上内容层面的
+    相关度，供 knowledge/ 没覆盖的主题直接判为没找到（见 KnowledgeBase.search）。
+    """
+    total = 0.0
+    hit = 0.0
+    max_hit = 0.0
+    max_query = 0.0
+    for term, weight in terms:
+        idf_term = idf.get(term, 0.0)
+        if idf_term <= 0.0:
+            continue
+        contrib = float(weight) * idf_term
+        total += contrib
+        if idf_term > max_query:
+            max_query = idf_term
+        entry = postings.get(term)
+        if entry is None:
+            continue
+        arr, _freq = entry
+        if arr is None or len(arr) == 0:
+            continue
+        j = int(np.searchsorted(arr, chunk_idx))
+        if j < len(arr) and int(arr[j]) == int(chunk_idx):
+            hit += contrib
+            if idf_term > max_hit:
+                max_hit = idf_term
+    if total <= 0.0:
+        return 0.0, max_hit, max_query
+    return hit / total, max_hit, max_query
+
+
+def _relevant_by_terms(terms, postings, idf, chunk_idx):
+    """按覆盖率 + 内容词两条规则判断块是否真的相关。"""
+    coverage, max_hit, max_query = _term_coverage(terms, postings, idf, chunk_idx)
+    if max_query <= 0.0:
+        return False
+    if coverage < KB_MIN_COVERAGE:
+        return False
+    return max_hit >= KB_CONTENT_TERM_RATIO * max_query
 
 
 def _useful(token):
@@ -585,6 +632,7 @@ class KnowledgeBase:
 
     def __init__(self):
         self.chunks = []
+        self._pos = {}
         self._index = None
         self._weights = None
         self._chinese = None
@@ -727,6 +775,7 @@ class KnowledgeBase:
             )
 
         self.chunks = corpus
+        self._pos = {id(chunk): i for i, chunk in enumerate(corpus)}
         self._index = _SparseIndex([c["tokens"] for c in corpus]) if corpus else None
         self._weights = np.array(weights, dtype=np.float32) if corpus else None
         self._chinese = np.array([_is_chinese(c["text"]) for c in corpus], dtype=bool)
@@ -801,8 +850,30 @@ class KnowledgeBase:
 
         if len(routes) == 1:
             ranked = [(score, self.chunks[i]) for i, score in routes[0][0]]
-            return self._dedupe(ranked)[:top_k]
-        return self._fuse(routes, top_k)
+            return self._relevant_only(query, self._dedupe(ranked), top_k)
+        return self._relevant_only(query, self._fuse(routes, top_k), top_k)
+
+    def _relevant_only(self, query, ranked, top_k):
+        """只留内容层面真的相关的块；全都不相关就返回空，让调用方说「没找到」。
+
+        knowledge/ 没覆盖的主题（典型：中文软件工程教材）以前会硬凑出 leetcode /
+        oi-wiki 的片段，模型信以为真、反复换词重搜。这里按查询词覆盖率挡掉。
+        """
+        if not ranked:
+            return []
+        index = self._index
+        if index is None:
+            return ranked[:top_k]
+        terms = _query_terms(query)
+        kept = []
+        for score, chunk in ranked:
+            pos = self._pos.get(id(chunk))
+            if pos is None:
+                kept.append((score, chunk))
+                continue
+            if _relevant_by_terms(terms, index.postings, index.idf, pos):
+                kept.append((score, chunk))
+        return kept[:top_k]
 
     def _top(self, scores, floor):
         """取分数最高的一批，返回 [(块下标, 分数), ...]，从高到低。"""

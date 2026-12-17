@@ -14,8 +14,10 @@
 
 压缩失败（网络挂了、模型抽风）就当没压过，原样放行——绝不能因为压缩把聊天搞挂。
 """
+import hashlib
 import re
 import threading
+from datetime import datetime
 
 from . import llm, settings
 from .config import (
@@ -92,6 +94,106 @@ def _message_tokens(message):
 def estimate(messages):
     """估算整段历史用了多少 token。"""
     return sum(_message_tokens(item) for item in messages)
+
+
+def count_images(messages):
+    """数当前请求投影里的 image_url 数量（与 DSH 的 depth-first 计数一致）。"""
+    total = 0
+    for message in messages:
+        content = message.get("content")
+        if isinstance(content, list):
+            total += sum(1 for part in content
+                         if isinstance(part, dict) and part.get("type") == "image_url")
+    return total
+
+
+def offload_images_before_today(messages, cutoff=None):
+    """只卸载今天零点之前的图片；今天产生的图片全部保留。
+
+    时间取消息上的 _ts（store.load_messages 从 SQLite 的 ts 带出来）。
+    当前回合新追加的消息可能没有 _ts，视为今天，保留。
+    只改请求投影，不写回历史。
+    """
+    if cutoff is None:
+        cutoff = datetime.now().astimezone().replace(
+            hour=0, minute=0, second=0, microsecond=0).timestamp()
+    removed = 0
+    for index, message in enumerate(messages):
+        if not isinstance(message, dict):
+            continue
+        if message.get("role") in ("system", "assistant"):
+            continue
+        content = message.get("content")
+        if not isinstance(content, list):
+            continue
+        ts = message.get("_ts")
+        if ts is None:
+            continue
+        try:
+            if float(ts) >= float(cutoff):
+                continue
+        except (TypeError, ValueError):
+            continue
+        new_content = []
+        changed = False
+        for part in content:
+            if isinstance(part, dict) and part.get("type") == "image_url":
+                url = str((part.get("image_url") or {}).get("url") or "")
+                digest = hashlib.sha256(url.encode("utf-8")).hexdigest()[:8]
+                new_content.append({
+                    "type": "text",
+                    "text": (f"[image omitted; created before today; "
+                             f"attachment sha256:{digest}. Today's images are preserved.]"),
+                })
+                removed += 1
+                changed = True
+            else:
+                new_content.append(part)
+        if changed:
+            messages[index] = {**message, "content": new_content}
+    return removed
+
+
+def offload_oldest_images(messages, count):
+    """照 DSH compaction-image-offload：把最老的 count 个输入图片换成文本占位。
+
+    - 跳过 assistant 输出，只改 user/tool 输入；
+    - 每个消息内按 depth-first 顺序计数；
+    - 返回实际替换的数量；只改请求投影，不改会话历史。
+    """
+    if count <= 0:
+        return 0
+    removed = 0
+    for index, message in enumerate(messages):
+        if removed >= count:
+            break
+        if message.get("role") == "assistant":
+            continue
+        content = message.get("content")
+        if not isinstance(content, list):
+            continue
+        new_content = []
+        changed = False
+        for part in content:
+            if (removed < count and isinstance(part, dict)
+                    and part.get("type") == "image_url"):
+                url = str((part.get("image_url") or {}).get("url") or "")
+                digest = hashlib.sha256(url.encode("utf-8")).hexdigest()[:8]
+                # 文案照 DSH offloadedImageText；这里没有可用的本地 normalized path，
+                # 所以使用 DSH 的 fallback 句，不伪造路径。
+                new_content.append({
+                    "type": "text",
+                    "text": (f"[image omitted to fit request image limits; "
+                             f"attachment sha256:{digest}. No local normalized image "
+                             f"path is available; ask the user to attach it again if needed.]"),
+                })
+                removed += 1
+                changed = True
+            else:
+                new_content.append(part)
+        if changed:
+            messages[index] = {**message, "content": new_content}
+    return removed
 
 
 def compaction_policy(window=None, output_reserve=None):

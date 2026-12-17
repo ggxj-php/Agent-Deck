@@ -1,7 +1,8 @@
 """draw_diagram：每种图都能画出来，且不吞内容 / 不炸。"""
 import json
+import os
 
-from deck.tools import diagram
+from deck.tools import diagram, diagram_plan
 
 
 def test_树_红黑树():
@@ -17,14 +18,25 @@ def test_树_红黑树():
 
 
 def test_流程图带判断():
+    plan = json.loads(diagram_plan.diagram_plan("flow", "判断流程", [
+        {"id": "d", "question": "x > 0 ?", "branches": [
+            {"condition": "是", "next": "y"},
+            {"condition": "否", "next": "n"},
+        ]},
+    ]))
     out = json.loads(diagram.draw_diagram("flow", {
         "nodes": [
             {"id": "s", "label": "开始", "kind": "start"},
             {"id": "d", "label": "x > 0 ?", "kind": "decision"},
             {"id": "y", "label": "输出正数"},
+            {"id": "n", "label": "输出非正数"},
+            {"id": "e", "label": "结束", "kind": "end"},
         ],
-        "edges": [{"from": "s", "to": "d"}, {"from": "d", "to": "y", "label": "是"}],
-    }, "判断流程"))
+        "edges": [{"from": "s", "to": "d"},
+                  {"from": "d", "to": "y", "label": "是"},
+                  {"from": "d", "to": "n", "label": "否"},
+                  {"from": "y", "to": "e"}, {"from": "n", "to": "e"}],
+    }, "判断流程", plan_id=plan["plan_id"]))
     assert out["ok"]
 
 
@@ -53,7 +65,7 @@ def test_架构图():
 
 def test_时序图():
     out = json.loads(diagram.draw_diagram("sequence", {
-        "actors": ["客户端", "服务端"],
+        "actors": [{"label": "客户端", "kind": "actor"}, {"label": "服务端", "kind": "actor"}],
         "messages": [{"from": "客户端", "to": "服务端", "text": "POST /api/chat"},
                      {"from": "服务端", "to": "客户端", "text": "SSE 流式返回", "dashed": True}],
     }, "聊天时序"))
@@ -202,3 +214,149 @@ def test_状态转换图_符号():
     html = diagram.svg_of(out["artifact_id"]) or ""
     if html:
         assert "doublecircle" in html or "ellipse" in html
+
+
+def test_PERT网络图():
+    """PERT/双代号网络图：圆圈节点 + 箭线活动，按活动表画。"""
+    data = {
+        "activities": [
+            {"name": "A", "from": 1, "to": 2, "duration": 2},
+            {"name": "B", "from": 1, "to": 3, "duration": 3},
+            {"name": "C", "from": 1, "to": 4, "duration": 3},
+            {"name": "D", "from": 2, "to": 5, "duration": 3},
+            {"name": "E", "from": 2, "to": 9, "duration": 3},
+            {"name": "F", "from": 3, "to": 5, "duration": 1},
+            {"name": "G", "from": 3, "to": 6, "duration": 2},
+            {"name": "H", "from": 3, "to": 7, "duration": 3},
+            {"name": "I", "from": 4, "to": 7, "duration": 5},
+            {"name": "J", "from": 4, "to": 8, "duration": 3},
+            {"name": "K", "from": 5, "to": 6, "duration": 3},
+            {"name": "L", "from": 6, "to": 9, "duration": 4},
+            {"name": "M", "from": 7, "to": 9, "duration": 4},
+            {"name": "N", "from": 8, "to": 9, "duration": 3},
+            {"name": "O", "from": 9, "to": 10, "duration": 2},
+        ],
+        "critical_path": ["A", "D", "K", "L", "O"],
+    }
+    out = json.loads(diagram.draw_diagram("pert", data, "PERT 网络图测试"))
+    assert out.get("artifact_id"), out
+    html = diagram.render.get_artifact(out["artifact_id"])["html"]
+    assert "<svg" in html
+    assert "circle" in html or "ellipse" in html
+    assert "A" in html and "10" in html
+
+
+def test_网络图别名():
+    out = json.loads(diagram.draw_diagram("网络图", {
+        "activities": [{"name": "A", "from": 1, "to": 2, "duration": 2}],
+    }, "别名测试"))
+    assert out.get("artifact_id"), out
+
+
+def test_PERT时间参数标注():
+    """箭线按黑板/教材格式：活动名(总时差) 一行，持续时间 (ES, LS) 一行。"""
+    data = {"activities": [
+        {"name": "A", "from": 1, "to": 3, "duration": 2},
+        {"name": "B", "from": 1, "to": 2, "duration": 4},
+        {"name": "C", "from": 3, "to": 4, "duration": 1},
+        {"name": "D", "from": 2, "to": 4, "duration": 3},
+    ]}
+    dot = diagram._dot_pert(data)
+    assert "A(4)\\n2 (0, 4)" in dot
+    assert "B(0)\\n4 (0, 0)" in dot
+    assert "C(4)\\n1 (2, 6)" in dot
+    assert "D(0)\\n3 (4, 4)" in dot
+
+
+def test_画图可以保存到工作区():
+    """save_path 必须真的落盘，且是有效的 PNG。"""
+    path = "pytest-artifacts/pert-save.png"
+    out = json.loads(diagram.draw_diagram(
+        "pert",
+        {"activities": [{"name": "A", "from": 1, "to": 2, "duration": 2}]},
+        "保存测试", save_path=path))
+    assert out.get("saved_path"), out
+    assert out.get("saved_format") == "png", out
+    from deck import sandbox
+    full = os.path.join(sandbox.user_workspace(), path)
+    assert os.path.exists(full) and os.path.getsize(full) > 1000
+    with open(full, "rb") as fh:
+        assert fh.read(8) == b"\x89PNG\r\n\x1a\n"
+    os.remove(full)
+
+
+def test_render_html可以保存到工作区():
+    from deck import sandbox
+    from deck.tools import render
+    out = json.loads(render.render_html(
+        '<svg xmlns="http://www.w3.org/2000/svg" width="120" height="40">'
+        '<rect width="120" height="40" fill="#fff" stroke="#333"/>'
+        '<text x="20" y="25">测试</text></svg>',
+        "保存HTML测试", save_path="pytest-artifacts/card.svg"))
+    assert out.get("saved_path"), out
+    full = os.path.join(sandbox.user_workspace(), "pytest-artifacts/card.svg")
+    assert os.path.exists(full) and os.path.getsize(full) > 50
+    os.remove(full)
+
+
+def test_活动图支持任意泳道数量():
+    """activity 的 lanes 是动态数组，不是固定三条。"""
+    for lanes in (["申请人", "管理员"], ["A", "B", "C", "D"]):
+        data = {
+            "lanes": lanes,
+            "nodes": [
+                {"id": "s", "lane": lanes[0], "kind": "start", "row": 0},
+                {"id": "a", "lane": lanes[0], "kind": "action", "label": "提交", "row": 1},
+                {"id": "d", "lane": lanes[1], "kind": "decision", "label": "是否通过", "row": 2},
+                {"id": "e", "lane": lanes[-1], "kind": "end", "row": 3},
+                {"id": "e2", "lane": lanes[-1], "kind": "end", "row": 3},
+            ],
+            "edges": [{"from": "s", "to": "a"}, {"from": "a", "to": "d"},
+                      {"from": "d", "to": "e", "label": "是"},
+                      {"from": "d", "to": "e2", "label": "否"}],
+        }
+        plan = json.loads(diagram_plan.diagram_plan("activity", "泳道数测试", [
+            {"id": "d", "question": "是否通过", "branches": [
+                {"condition": "是", "next": "e"},
+                {"condition": "否", "next": "e2"},
+            ]},
+        ]))
+        out = json.loads(diagram.draw_diagram("activity", data, "泳道数测试", plan_id=plan["plan_id"]))
+        assert out.get("artifact_id"), out
+        svg = diagram.svg_of(out["artifact_id"]) or ""
+        for lane in lanes:
+            assert lane in svg
+
+
+def test_用例图画小人和系统边界():
+    data = {
+        "system": "预约挂号系统",
+        "actors": ["普通用户", "系统管理员"],
+        "usecases": ["查询门诊", "审核注册信息", "预约挂号"],
+        "relations": [
+            {"from": "普通用户", "to": "查询门诊"},
+            {"from": "系统管理员", "to": "审核注册信息"},
+            {"from": "普通用户", "to": "预约挂号", "type": "association"},
+            {"from": "预约挂号", "to": "查询门诊", "type": "include"},
+        ],
+    }
+    out = json.loads(diagram.draw_diagram("usecase", data, "用例图测试"))
+    svg = diagram.svg_of(out["artifact_id"]) or ""
+    assert "预约挂号系统" in svg
+    assert "普通用户" in svg
+    assert "«include»" in svg
+
+
+def test_最终产物deliverable参数():
+    data = {
+        "lanes": ["申请人", "管理员"],
+        "nodes": [
+            {"id": "s", "lane": "申请人", "kind": "start"},
+            {"id": "a", "lane": "申请人", "kind": "action", "label": "提交"},
+            {"id": "e", "lane": "管理员", "kind": "end"},
+        ],
+        "edges": [{"from": "s", "to": "a"}, {"from": "a", "to": "e"}],
+    }
+    out = json.loads(diagram.draw_diagram("activity", data, "交付标记", deliverable=True))
+    assert out.get("artifact_id"), out
+    assert out.get("deliverable") is True

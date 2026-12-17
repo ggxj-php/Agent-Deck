@@ -3,14 +3,29 @@
 对外主要是 ask_stream()：它是一个事件生成器，把思考、正文、工具调用逐段吐出来。
 终端（ask/run）和网页后端都消费同一套事件，行为完全一致。
 """
+
 import json
+import os
 import re
 import sys
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 from . import browser as browser_mod
-from . import context, kb_router, ratelimit, sandbox, settings, skill_router, uploads
+from . import (
+    context,
+    kb_router,
+    ratelimit,
+    sandbox,
+    settings,
+    skill_policy,
+    skills,
+    skill_router,
+    state_store,
+    turn_metrics,
+    uploads,
+)
 from . import usage as usage_mod
+from . import video as video_mod
 from .config import (
     CONTEXT_OVERFLOW_RETRIES,
     EXIT_WORDS,
@@ -32,9 +47,10 @@ from .llm import stream_chat
 from .llm_errors import ContextOverflow, LLMError
 from .tools import active_specs, execute
 from .tools import diagram as diagram_tool
+from .tools import docs as docs_tool
 from .tools import download as download_tool
 from .tools.render import append_marks, strip_marks
-from .tools.sticker import MOODS, pick_sticker
+from .tools.sticker import IMMUNITY_MOOD, MOODS, immunity_allowed, pick_sticker
 
 # 工具轮次治理：一次提问里「模型 → 工具 → 模型」的往返次数。
 # 每多一轮就多一次完整模型请求（实测 8~12 秒），所以要主动压缩。
@@ -43,32 +59,134 @@ from .tools.sticker import MOODS, pick_sticker
 
 
 # 搜索类工具在一轮提问里最多调几次（提示词管不住模型，这里硬拦）
-SEARCH_TOOLS = ("web_search", "search_knowledge")
+SEARCH_TOOLS = ("web_search", "search_knowledge", "search_meme_wiki")
 TURN_SEARCH_LIMIT = 2
+SEARCH_LIMITS = {"search_meme_wiki": 2}
+
+URL_FALLBACK_CHAIN = ("open_url", "browser_open", "remote_fetch", "remote_browser", "ultra_fetch")
+
+# 用户明确清除技能后：这 4 个技能工具既不下发（specs 过滤），也不能真的执行（伪造调用）。
+SKILL_TOOLS = ("list_skills", "load_skill", "list_skill_files", "read_skill_file")
+
+
+def _url_tool_failed(name, text):
+    text = str(text or "")
+    if name == "open_url":
+        # PDF / 非网页 / 没给网址不是抓取失败，不要继续拉 browser/remote/ultra。
+        if text.startswith(("这个链接是 PDF", "这个链接不是网页", "没给网址")):
+            return False
+        return "还没结束：按兜底链路" in text
+    if name == "browser_open":
+        return text.startswith("错误：")
+    if name == "remote_fetch":
+        return text.startswith("备用机 fetch 失败") or "调用失败" in text
+    if name == "remote_browser":
+        return text.startswith("备用机 browser 失败") or "调用失败" in text
+    if name == "ultra_fetch":
+        return text.startswith("错误：")
+    return False
+
+
+PRUNE_MARKER = "\n\n[... tool result middle pruned ...]\n\n"
 
 
 def _prune_tool_result(result):
-    """工具结果太长就只留头+尾，中间的说明「省略了多少」。
+    """照 DSH compaction-tool-result-pruner 的固定头/尾/标记算法修剪。
 
-    照 DSH 的 tool-result-pruner 做的：只进上下文的这一份被修剪，
-    前端 tool_end 卡片里展示的仍是完整结果；原文还在服务器/文件里，
-    模型需要细节可以重新读或重跑，不必让每轮请求都背着几万字。
+    DSH 默认预算：threshold=8192、head=4096、tail=1024 个 Unicode 码点，
+    固定 marker 为「[... tool result middle pruned ...]」。只改发给模型的
+    这一份，前端 tool_end 仍展示完整结果；原始结果仍在工作区/日志里。
     """
     text = result if isinstance(result, str) else str(result or "")
     if len(text) <= TOOL_RESULT_PRUNE_AT:
         return text
+    # 与 DSH config 校验一致：head + marker + tail 不能超过 threshold
+    emitted = TOOL_RESULT_PRUNE_HEAD + len(PRUNE_MARKER) + TOOL_RESULT_PRUNE_TAIL
+    if emitted > TOOL_RESULT_PRUNE_AT:
+        return text
     head = text[:TOOL_RESULT_PRUNE_HEAD]
-    tail = text[-TOOL_RESULT_PRUNE_TAIL:]
-    skipped = len(text) - len(head) - len(tail)
-    return (f"{head}\n\n…（中间省略 {skipped} 字符，防止上下文被撑爆；"
-            f"需要细节就重新读文件或重跑一遍）…\n\n{tail}")
+    tail = text[-TOOL_RESULT_PRUNE_TAIL:] if TOOL_RESULT_PRUNE_TAIL else ""
+    return head + PRUNE_MARKER + tail
+
+
+def _repair_search_arguments(plan, user_input):
+    """修正模型给搜索工具乱传的参数：query/keyword 别名、未知字段、占位符。"""
+    name = plan.get("name")
+    if name not in ("search_knowledge", "web_search"):
+        return
+    raw = plan.get("arguments")
+    try:
+        data = json.loads(raw or "{}")
+    except Exception:  # noqa: BLE001
+        return
+    if not isinstance(data, dict):
+        return
+    original = dict(data)
+    if name == "web_search":
+        if not str(data.get("keyword") or "").strip() and data.get("query"):
+            data["keyword"] = data.get("query")
+        data.pop("query", None)
+        allowed = {"keyword", "max_results"}
+    else:
+        if not str(data.get("query") or "").strip() and data.get("keyword"):
+            data["query"] = data.get("keyword")
+        data.pop("keyword", None)
+        allowed = {"query", "top_k"}
+    for key in list(data):
+        if key not in allowed:
+            data.pop(key, None)
+    query = str(data.get("query") or data.get("keyword") or "").strip()
+    if name == "web_search":
+        bad = len(query) < 2 or query.casefold() in {
+            "x",
+            "a",
+            "q",
+            "query",
+            "search",
+            "test",
+            "null",
+            "none",
+            "...",
+            "。",
+        }
+        if bad:
+            fallback = str(user_input or "").strip()[:128]
+            if len(fallback) >= 2:
+                data["keyword"] = fallback
+    else:
+        bad = len(query) < 2 or query.casefold() in {
+            "x",
+            "a",
+            "q",
+            "query",
+            "search",
+            "test",
+            "null",
+            "none",
+            "...",
+            "。",
+        }
+        if bad:
+            fallback = str(user_input or "").strip()[:128]
+            if len(fallback) >= 2:
+                data["query"] = fallback
+    fixed = json.dumps(data, ensure_ascii=False)
+    if fixed == json.dumps(original, ensure_ascii=False):
+        return
+    plan["arguments"] = fixed
+    call = plan.get("call")
+    if isinstance(call, dict):
+        fn = call.get("function")
+        if isinstance(fn, dict):
+            fn["arguments"] = fixed
+    print(f"[kb-router] repaired {name} arguments -> {fixed[:180]}", flush=True)
 
 
 def _query_bag(arguments):
     """把查询参数拆成特征集合，用来判断「是不是又搜了同一件事」。"""
     try:
         data = json.loads(arguments or "{}")
-    except Exception:                        # noqa: BLE001
+    except Exception:  # noqa: BLE001
         return set()
     text = " ".join(str(v) for v in data.values() if isinstance(v, (str, int)))
     cn = set(re.findall(r"[\u4e00-\u9fff]{2}", text))
@@ -79,11 +197,15 @@ def _query_bag(arguments):
 def _similar(a, b):
     if not a or not b:
         return False
-    return len(a & b) / max(1, len(a | b)) >= 0.6     # 到 5 轮直接收尾，把目前的结论给用户（再多也是白烧时间）
+    return (
+        len(a & b) / max(1, len(a | b)) >= 0.6
+    )  # 到 5 轮直接收尾，把目前的结论给用户（再多也是白烧时间）
+
 
 # 内联图片只认 data:image/...;base64,... 这种。上限按 base64 字符串长度算，
 _IMAGE_PREFIX = "data:image/"
 _IMAGE_MAX_CHARS = 8 * 1024 * 1024
+
 
 # 正文里的表情包标记，形如 [sticker:happy]。
 #
@@ -108,7 +230,7 @@ class _LeakGuard:
             # 太短的片段容易误伤正常回答，只认 20 字以上的原文
             if len(piece) >= 20:
                 pats.append(piece)
-        pats.sort(key=len, reverse=True)   # 长的先替换，免得被短的切碎
+        pats.sort(key=len, reverse=True)  # 长的先替换，免得被短的切碎
         self._pats = pats
         self._buf = ""
         self.hit = False
@@ -141,20 +263,77 @@ def _safe_execute(name, call):
     function = (call or {}).get("function") or {}
     try:
         return execute(name, function.get("arguments"))
-    except Exception as exc:            # noqa: BLE001
+    except Exception as exc:  # noqa: BLE001
         return {}, f"工具执行出错：{type(exc).__name__}: {exc}"
 
 
-def _safe_execute_owned(name, call, owner):
-    """并发线程里没有 run() 设的线程本地 owner：先补上再执行工具。"""
+def _safe_execute_owned(name, call, owner, session=None):
+    """并发线程里没有 run() 设的线程本地 owner：先补上再执行工具。
+
+    一轮里同时调多个工具时走 ThreadPoolExecutor，而 download / video 的 owner 是
+    threading.local 的；不补的话任务会记到 0 号用户名下（用户查不到自己的任务）。
+    """
     download_tool.set_owner(owner)
-    # worker 线程也要有 sandbox owner，否则 safe_path 会退回全局 workspace。
+    video_mod.set_owner(owner)
+    # 关键：并发 worker 线程也要有 sandbox owner，否则 safe_path 会退回全局 workspace，
+    # read_img/list_files 找不到 users/<id>/ 下的文件。
     sandbox.set_owner(owner)
+    sandbox.set_session(session)
     return _safe_execute(name, call)
 
 
-_STICKER_MARK = re.compile(r"\[\s*sticker\s*:\s*([a-zA-Z_]+)\s*\]", re.I)
+_ASCII_CLOSERS = {"(": ")", "[": "]", "{": "}", "<": ">"}
+_UNICODE_CLOSERS = {
+    "【": "】",
+    "［": "］",
+    "｛": "｝",
+    "《": "》",
+    "〈": "〉",
+    "「": "」",
+    "『": "』",
+    "（": "）",
+}
+_STICKER_OPENERS = tuple(_ASCII_CLOSERS) + tuple(_UNICODE_CLOSERS) + ("*",)
+_STICKER_CORE = re.compile(r"sticker\s*[:：]\s*([a-zA-Z_]+)", re.I)
 _MARK_PREFIX = "[sticker:"
+
+
+def _closing_bracket(opener):
+    return (
+        _ASCII_CLOSERS.get(opener) or _UNICODE_CLOSERS.get(opener) or ("*" if opener == "*" else "")
+    )
+
+
+def _find_sticker_mark(text):
+    """找第一个 sticker 标记，返回 (start, end, mood)；括号必须左右配对。"""
+    for m in _STICKER_CORE.finditer(text or ""):
+        j = m.start() - 1
+        while j >= 0 and text[j].isspace():
+            j -= 1
+        if j < 0:
+            continue
+        opener = text[j]
+        if opener not in _STICKER_OPENERS:
+            continue
+        start = j
+        if opener == "*":
+            while start > 0 and text[start - 1] == "*":
+                start -= 1
+        k = m.end()
+        while k < len(text) and text[k].isspace():
+            k += 1
+        if k >= len(text) or text[k] != _closing_bracket(opener):
+            continue
+        end = k + 1
+        if text[k] == "*":
+            while end < len(text) and text[end] == "*":
+                end += 1
+        return start, end, m.group(1).lower()
+    return None
+
+
+_MARK_PREFIX = "[sticker:"
+_STICKER_OPENERS = ("[", "【", "［", "{", "｛", "<", "《", "〈", "「", "『", "(", "（", "*")
 
 
 class _StickerStream:
@@ -173,32 +352,38 @@ class _StickerStream:
         self.buf = ""
         self.limit = limit
         self.used = used
-        self.dropped = 0        # 超过上限被丢掉几张
+        self.dropped = 0  # 超过上限被丢掉几张
 
     def feed(self, text):
         """喂一段增量，返回 [(kind, value)]，kind 是 'content' 或 'sticker'。"""
         self.buf += text or ""
         events = []
         while True:
-            match = _STICKER_MARK.search(self.buf)
-            if match:
-                if match.start():
-                    events.append(("content", self.buf[:match.start()]))
-                mood = match.group(1).lower()
+            mark = _find_sticker_mark(self.buf)
+            if mark:
+                start, end, mood = mark
+                if start:
+                    events.append(("content", self.buf[:start]))
                 if mood in MOODS and self.used < self.limit:
                     self.used += 1
                     events.append(("sticker", mood))
                 else:
                     self.dropped += 1
-                self.buf = self.buf[match.end():]
+                self.buf = self.buf[end:]
                 continue
 
             # 没有完整标记，检查结尾是不是标记的开头，是就先留着
-            cut = self.buf.rfind("[")
+            cut = max((self.buf.rfind(ch) for ch in _STICKER_OPENERS), default=-1)
             if cut != -1:
                 tail = self.buf[cut:]
-                if len(tail) <= self._TAIL_MAX and (
-                    _MARK_PREFIX.startswith(tail) or tail.startswith(_MARK_PREFIX)
+                normalized = tail
+                for opener in _STICKER_OPENERS:
+                    if normalized.startswith(opener):
+                        normalized = "[" + normalized[len(opener) :].lstrip("*")
+                        break
+                normalized = normalized.replace("：", ":")
+                if len(normalized) <= self._TAIL_MAX and (
+                    _MARK_PREFIX.startswith(normalized) or normalized.startswith(_MARK_PREFIX)
                 ):
                     if cut:
                         events.append(("content", self.buf[:cut]))
@@ -256,8 +441,100 @@ def _sticker_moods(args):
 _IMAGE_MARK = re.compile(r"\[图片 #([0-9a-f]{6,32})")
 
 
+_SKILL_TASK_HINTS = (
+    "画",
+    "图",
+    "分析",
+    "设计",
+    "制作",
+    "生成",
+    "整理",
+    "提取",
+    "转换",
+    "文档",
+    "报告",
+    "表格",
+    "演示",
+    "PPT",
+    "pdf",
+    "word",
+)
+
+
+def _looks_like_skill_task(text):
+    low = str(text or "").casefold()
+    return any(word.casefold() in low for word in _SKILL_TASK_HINTS)
+
+
+def _load_skill_by_name(name):
+    """给技能生命周期策略用：按名字加载技能正文；失败返回 None。"""
+    try:
+        _name, text, _path = skills.load(name)
+    except Exception:  # noqa: BLE001
+        return None
+    text = text or ""
+    limit = skill_router.MAX_SKILL_CHARS
+    return {
+        "name": name,
+        "text": text[:limit],
+        "hits": ["sticky"],
+        "clipped": len(text) > limit,
+    }
+
+
+def _persist_skill_state(decision):
+    """把技能生命周期决策写回会话状态：active_skills / skills_disabled。"""
+    try:
+        if decision.get("cleared"):
+            state_store.set(skill_policy.ACTIVE_KEY, [])
+            state_store.set(skill_policy.DISABLED_KEY, True)
+        elif decision.get("source") == "resume":
+            # 用户明确要求恢复：解除禁用、清掉旧粘滞，之后重新按正常规则匹配。
+            state_store.set(skill_policy.ACTIVE_KEY, [])
+            state_store.set(skill_policy.DISABLED_KEY, False)
+        elif decision.get("source") in ("drop", "release"):
+            state_store.set(skill_policy.ACTIVE_KEY, [])
+        elif decision.get("name") and decision.get("source") in (
+            "route",
+            "sticky",
+            "history",
+            "image",
+        ):
+            state_store.set(skill_policy.ACTIVE_KEY, [decision["name"]])
+            state_store.set(skill_policy.DISABLED_KEY, False)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _skill_catalog_note():
+    """每轮常驻的轻量技能目录：只列名字+一句话，正文用 load_skill 按需加载。"""
+    try:
+        items = skills.enabled_skills()
+    except Exception:  # noqa: BLE001
+        return ""
+    if not items:
+        return ""
+    lines = []
+    for item in items[:20]:
+        desc = " ".join(str(item.get("description") or "").split())[:60]
+        lines.append(f"- {item['name']}：{desc}")
+    return (
+        "【已安装技能目录】需要某个技能时，先调用 load_skill(name) 载入正文，"
+        "再按正文流程做；不要只凭名字猜流程。\n" + "\n".join(lines)
+    )
+
+
+def _skill_fallback_note():
+    return (
+        "【技能自主加载兜底】本轮没有自动匹配到技能。如果上下文里已经有【已安装技能目录】，"
+        "直接按目录里的名字调用 load_skill 载入正文，不要再调 list_skills；"
+        "只有当看不到任何技能目录、而这件事确实需要专门工作流时，才调一次 list_skills 确认。"
+        "用户本轮明确说不用技能时，按用户要求直接做。"
+    )
+
+
 def _inject_kb_context(messages, note):
-    """把知识库目录/提示/兜底结果追加到 system 消息；只改本次请求。"""
+    """把知识库目录/预检索结果追加到 system 消息；只改本次请求。"""
     if not note:
         return messages
     out = [dict(m) for m in messages]
@@ -269,12 +546,23 @@ def _inject_kb_context(messages, note):
 
 
 def _inject_skill_context(messages, skill):
-    """把预路由加载的 SKILL.md 追加到 system 消息；只改本次请求，不改历史。"""
-    note = (f"【服务端技能预路由】检测到本次任务匹配技能「{skill['name']}」，已自动加载。"
-            "必须优先按这个技能的流程做；不要重复 list_skills/load_skill。"
-            "如果本轮用户明确要求与技能冲突，以用户要求为准。\n\n" + skill["text"])
+    """把预路由加载的 SKILL.md 追加到 system 消息里；不改历史库，只改本次请求。"""
+    note = (
+        f"【服务端技能预路由】检测到本次任务匹配技能「{skill['name']}」，已自动加载。"
+        "必须优先按这个技能的流程做；不要重复 list_skills/load_skill。"
+        "如果本轮用户明确要求与技能冲突，以用户要求为准。\n\n" + skill["text"]
+    )
+    if skill.get("name") == "db-calc-solver":
+        note += (
+            "\n\n【投影符号要求】只有写**投影**时用大写 `\\Pi`；其它含义（如圆周率）的 `\\pi`"
+            "不受限制。历史对话里投影写成 `\\pi` 是旧写法，不要照抄；投影一律写 `\\Pi`。"
+        )
     if skill.get("clipped"):
         note += "\n\n（技能正文过长，已截断；需要细节再 read_skill_file。）"
+    print(
+        f"[skill-inject] name={skill['name']} chars={len(note)} clipped={bool(skill.get('clipped'))}",
+        flush=True,
+    )
     out = [dict(m) for m in messages]
     if out and out[0].get("role") == "system":
         out[0]["content"] = (str(out[0].get("content") or "") + "\n\n" + note).strip()
@@ -283,7 +571,7 @@ def _inject_skill_context(messages, skill):
     return out
 
 
-def _rehydrate(messages, max_images=3, window=2, owner=None):
+def _rehydrate(messages, max_images=6, window=2, owner=None):
     """把最近一两轮里带 [图片 #id] 标记的消息，重新塞回图片（多模态）。
 
     图片不常驻历史——几百 KB 的 base64 每轮重发太贵。但「刚从上下文里掉出去的图」
@@ -308,9 +596,9 @@ def _rehydrate(messages, max_images=3, window=2, owner=None):
             if url:
                 parts.append({"type": "image_url", "image_url": {"url": url}})
         if len(parts) == 1:
-            return messages        # 一张都取不到（过期清掉了），原样发
+            return messages  # 一张都取不到（过期清掉了），原样发
         out = list(messages)
-        out[index] = {"role": "user", "content": parts}
+        out[index] = {**message, "role": "user", "content": parts}
         return out
     return messages
 
@@ -327,7 +615,7 @@ TRIM_KEEP_TOOL = 4
 
 def _trim_history(messages):
     """发给模型前，把较早的工具轮次整对摘掉。库里仍保留全文（历史渲染不受影响）。"""
-    rounds = []          # [(assistant 下标, [tool 下标...])]
+    rounds = []  # [(assistant 下标, [tool 下标...])]
     i = 0
     while i < len(messages):
         msg = messages[i]
@@ -348,8 +636,7 @@ def _trim_history(messages):
     # 当前这一轮（最后一条 user 之后）产生的工具结果**一律保留**：
     # 以前只留最近 2 轮，模型跑到第 5、6 轮时就把「刚刚搜到的知识库原题」删掉了，
     # 于是后面自相矛盾地说「没有这类题」——这是真踩过的坑。
-    last_user = max((i for i, msg in enumerate(messages)
-                     if msg.get("role") == "user"), default=-1)
+    last_user = max((i for i, msg in enumerate(messages) if msg.get("role") == "user"), default=-1)
     older_rounds = [r for r in rounds if r[0] <= last_user]
 
     drop = set()
@@ -382,6 +669,92 @@ def _strip_sticker_names(text):
     return re.sub(r"\[sticker:([a-zA-Z_]+):[^\]]+\]", r"[sticker:\1]", text)
 
 
+def _norm_artifact_path(path):
+    text = str(path or "").strip().replace("\\", "/")
+    if not text:
+        return ""
+    return os.path.normpath(text).replace("\\", "/").lstrip("./")
+
+
+def _artifact_is_deliverable(payload):
+    """最终交付只认 task_note.deliverables；没有清单才尊重模型 flag。
+
+    中间图即使模型误传 deliverable=true，也不能下沉正文。
+    """
+    if not isinstance(payload, dict):
+        return False
+    path = _norm_artifact_path(payload.get("saved_path") or payload.get("path") or "")
+    manifest = state_store.get("task_manifest") or {}
+    deliverables = manifest.get("deliverables") if isinstance(manifest, dict) else None
+    final_paths = []
+    if isinstance(deliverables, list):
+        for item in deliverables:
+            if isinstance(item, dict) and item.get("path"):
+                final_paths.append(_norm_artifact_path(item["path"]))
+    final_paths = [x for x in final_paths if x]
+    if final_paths:
+        return bool(path) and path in final_paths
+    return bool(payload.get("deliverable"))
+
+
+_DELIVERABLE_MARK = re.compile(r"\[\[artifact:[^\]]*?\|deliverable\]\]")
+
+
+def _sink_deliverable_marks(messages):
+    """把本轮里的交付图标记统一挪到最后一条 assistant 正文的末尾。
+
+    模型可能画完最终交付图后还继续写正文/表格；标记如果留在当时那条消息里，
+    刷新后卡片就会卡在正文中间。收尾时统一“下沉”到底部。
+    """
+    if not messages:
+        return
+    last_user = max((i for i, m in enumerate(messages) if m.get("role") == "user"), default=-1)
+    marks = []
+    for m in messages[last_user + 1 :]:
+        if m.get("role") != "assistant" or not isinstance(m.get("content"), str):
+            continue
+        found = _DELIVERABLE_MARK.findall(m["content"])
+        if found:
+            marks.extend(found)
+            m["content"] = _DELIVERABLE_MARK.sub("", m["content"]).rstrip()
+    if not marks:
+        return
+    for m in reversed(messages):
+        if m.get("role") == "assistant" and isinstance(m.get("content"), str):
+            body = str(m["content"]).rstrip()
+            m["content"] = (body + "\n\n" if body else "") + "\n".join(marks)
+            break
+
+
+def _deliverable_key(payload):
+    return (
+        str(payload.get("deliverable_key") or "").strip()[:80] if isinstance(payload, dict) else ""
+    )
+
+
+def _downgrade_artifact_marker(messages, artifact_id):
+    """把旧最终交付的正文标记降级为普通产物，历史刷新后不再算最终版。"""
+    aid = re.escape(str(artifact_id or ""))
+    if not aid:
+        return
+    pat = re.compile(r"\[\[artifact:" + aid + r"\|([^\]]*?)\|deliverable\]\]")
+    for item in messages or []:
+        if item.get("role") != "assistant" or not isinstance(item.get("content"), str):
+            continue
+        item["content"] = pat.sub(
+            lambda m: "[[artifact:%s|%s]]" % (artifact_id, m.group(1)), item["content"]
+        )
+
+
+def _deliverable_registry():
+    value = state_store.get("deliverable_registry") or {}
+    return value if isinstance(value, dict) else {}
+
+
+def _set_deliverable_registry(value):
+    state_store.set("deliverable_registry", value)
+
+
 def _sendable(messages):
     """发请求前剔掉非法的 assistant 消息。
 
@@ -396,9 +769,11 @@ def _sendable(messages):
             if "[[artifact:" in message["content"] or "[sticker:" in message["content"]:
                 message = dict(message)
                 message["content"] = _strip_sticker_names(strip_marks(message["content"]))
-        if (message.get("role") != "assistant"
-                or message.get("content")
-                or message.get("tool_calls")):
+        if (
+            message.get("role") != "assistant"
+            or message.get("content")
+            or message.get("tool_calls")
+        ):
             out.append(message)
     return out
 
@@ -406,7 +781,7 @@ def _sendable(messages):
 class DeckAgent:
     """一个助手会话。对话历史存在实例里，所以同一个实例能记住上下文。"""
 
-    def __init__(self, messages=None, cut_off=False, owner=None, interactive=False):
+    def __init__(self, messages=None, cut_off=False, owner=None, interactive=False, session_id=""):
         """messages 是这条会话已经存下来的历史（不含 system 那条）。
 
         网页版现在**不再把 agent 常驻内存**：每轮请求从 SQLite 读出历史、灌进来跑完、
@@ -423,6 +798,7 @@ class DeckAgent:
         self.cut_off = bool(cut_off)
         # 用户 id：上传图片按人隔离用
         self.owner = owner
+        self.session_id = str(session_id or "")
         # 客户端支不支持「弹选择框」：支持才把 ask_user 给模型，
         # 不支持的（老版 App / 第三方客户端）就别让它弹，改让模型直接在正文里问。
         self.interactive = bool(interactive)
@@ -431,8 +807,10 @@ class DeckAgent:
         """当前上下文用量，网页版拿它显示「上下文 xx%」。"""
         return context.usage(self.messages, settings.context_limit())
 
-    def ask_stream(self, user_input: str, image: str = None, thinking: bool = None,
-                   images: list = None):
+    @turn_metrics.observe_turn
+    def ask_stream(
+        self, user_input: str, image: str = None, thinking: bool = None, images: list = None
+    ):
         """把用户这句话丢给模型，边跑边吐事件，最多跑 MAX_ROUNDS 轮工具。
 
         image / images 是这一轮上传的图片（内联 data URL，可以多张）。
@@ -453,21 +831,61 @@ class DeckAgent:
           done        {context}                    这一轮结束（附带当前上下文用量）
         """
         sandbox.set_owner(self.owner)
-        auto_skill = skill_router.route(user_input)
-        kb_route = kb_router.route(user_input)
+        sandbox.set_session(self.session_id)
         has_upload = bool(image or images)
+        # 技能目录每个用户请求只构建一次（工具循环里反复扫盘很浪费）；
+        # 每次用户消息都会重新构建，所以后台刚装好的技能这一轮就能看到。
+        skill_catalog = _skill_catalog_note()
+        if skill_catalog:
+            print(f"[skill-catalog] chars={len(skill_catalog)}", flush=True)
+        # 技能生命周期（清除 / 粘滞 / 续问 / 旧历史回填）统一交给 skill_policy：
+        # 用户明确禁用优先于文字、图片和历史；普通新话题不盲目套旧技能。
+        _sticky = state_store.get(skill_policy.ACTIVE_KEY) or []
+        if isinstance(_sticky, str):
+            _sticky = [_sticky]
+        if not isinstance(_sticky, list):
+            _sticky = []
+        # 回填只看「最近一条用户消息」：老会话里不能拿很远的历史把技能误恢复，
+        # 也不能让「数据库 → 晚饭 → 继续」这种话题跳转后复活旧技能。
+        # assistant 的正文里可能顺带提到技能名，拿它去路由会误恢复用户没提过的技能。
+        _recent = ""
+        for _msg in reversed(self.messages):
+            if (
+                isinstance(_msg, dict)
+                and _msg.get("role") == "user"
+                and not _msg.get("internal")
+            ):
+                _recent = str(_msg.get("content") or "")[:2000]
+                break
+        decision = skill_policy.start_turn(
+            user_input,
+            sticky=_sticky,
+            disabled=bool(state_store.get(skill_policy.DISABLED_KEY)),
+            has_image=has_upload,
+            history_text=_recent,
+            route=skill_router.route,
+            load=_load_skill_by_name,
+        )
+        auto_skill = decision["skill"]
+        _persist_skill_state(decision)
+        if decision.get("notice") and not decision.get("defer_notice"):
+            yield {"type": "notice", "text": decision["notice"]}
+        kb_route = kb_router.route(user_input)
         # 纯文本：只给提示，让模型自己调 search_knowledge（高置信度首轮强制）。
         # 图片任务：先读图/看图更重要，保留服务端预检索作为兜底。
-        auto_kb = (kb_router.prefetch_context(user_input)
-                   if (kb_route and has_upload) else None)
-        kb_hint = (kb_route["hint"] if (kb_route and not auto_kb) else "")
-        if auto_skill:
-            yield {"type": "notice",
-                   "text": f"已自动加载技能：{auto_skill['name']}，本轮按它来做。"}
+        auto_kb = (
+            kb_router.prefetch_context(user_input)
+            if (kb_route and (has_upload or kb_route.get("fallback")))
+            else None
+        )
+        kb_hint = kb_route["hint"] if (kb_route and not auto_kb) else ""
         if kb_hint and kb_route and kb_route["level"] == "high":
             yield {"type": "notice", "text": "知识库可能命中，提醒模型先检索。"}
         if auto_kb and "【服务端知识库预检索】" in auto_kb:
             yield {"type": "notice", "text": "已自动检索知识库，正在结合资料回答。"}
+        # 兜底提示要等图片处理完、看摘要再定（带图轮条件不同），这里先留空，
+        # 不提前构建一份再被覆盖。
+        skill_fallback = ""
         # 历史快把模型的上下文窗口填满时，先把旧的那段压成摘要（见 deck/context.py）。
         # 放在追加用户消息之前：这句刚说的话不该被压掉。压失败也照常往下走。
         squeezed = context.compress_if_needed(self.messages)
@@ -488,6 +906,41 @@ class DeckAgent:
         refs, image_notes = uploads.save(incoming, owner=self.owner)
         summaries = uploads.summarize(refs) if refs else {}
         markers = uploads.marker_text(refs, summaries, image_notes)
+        # 图片题的文字往往只有“这个”，真正任务（VOPC/BCE/时序图/分析类）在摘要里。
+        # 拿到摘要后二次路由，避免新会话里图片摘要命中却漏加载 skill。
+        if refs:
+            image_text = " ".join(str(v) for v in (summaries or {}).values() if v)
+            image_skill = None
+            if decision.get("allow_image_route") and not decision.get("cleared"):
+                try:
+                    image_skill = skill_router.route((user_input or "") + "\n" + image_text)
+                except Exception:  # noqa: BLE001
+                    image_skill = None
+            # 技能通知等摘要决策完再发，同一轮只发一条，不让两条互相矛盾。
+            image_notice = skill_policy.apply_image_route(decision, image_skill)
+            auto_skill = decision["skill"]
+            _persist_skill_state(decision)
+            if image_notice:
+                yield {"type": "notice", "text": image_notice}
+        elif decision.get("defer_notice") and decision.get("skill"):
+            # 图没存下来（被拒绝 / 过期）也要把等摘要的技能通知补上，不能吞掉。
+            decision["defer_notice"] = False
+            if decision.get("notice"):
+                yield {"type": "notice", "text": decision["notice"]}
+        if (
+            not auto_skill
+            and not decision.get("disabled")
+            and (refs or has_upload or _looks_like_skill_task(user_input))
+        ):
+            skill_fallback = _skill_fallback_note()
+        image_batch_note = ""
+        if len(refs) > 1:
+            image_batch_note = (
+                f"【图片批次】本轮一共 {len(refs)} 张图，已全部注入视觉上下文。"
+                "如果用户要求连续题号或整份卷子，必须先列出每张图覆盖的题号范围，"
+                "再逐题回答；没有在看到的内容里出现的题号，明确说“这几题没看到/看不清”，"
+                "禁止按题型猜测补写。"
+            )
 
         image_slot = None
         if resume:
@@ -520,21 +973,27 @@ class DeckAgent:
         base_url = settings.base_url_for(vision=vision)
 
         finished = False
-        last_round = ""      # 最近一轮已经吐出去的原始正文，流被掐断时用来补历史
+        todo_nudged = False  # 收尾检查只提醒一次，避免死循环
+        last_round = ""  # 最近一轮已经吐出去的原始正文，流被掐断时用来补历史
         try:
-            # 下载链接按用户隔离：工具里靠这个拿到当前用户 id
+            # 下载链接 / 视频任务按用户隔离：工具里靠这个拿到当前用户 id
             download_tool.set_owner(self.owner)
+            video_mod.set_owner(self.owner)
             try:
                 browser_mod.manager().reset_steps(self.owner or 0)
-            except Exception:                 # noqa: BLE001
+            except Exception:  # noqa: BLE001
                 pass
             stickers_sent = 0
-            recent_sigs = []          # 最近的工具调用签名，用来发现重复重试
-            search_counts = {}        # 这一轮各搜索工具调了几次
-            search_cache = {}         # 工具名 -> [(特征集合, 结果)]，判定「又搜了一遍」
-            fuse = TurnFuse(tool_budget=TURN_TOOL_BUDGET,
-                            trial_rounds=TURN_TRIAL_ROUNDS,
-                            same_result_limit=SAME_RESULT_LIMIT)
+            blocked_immunity = False
+            recent_sigs = []  # 最近的工具调用签名，用来发现重复重试
+            search_counts = {}  # 这一轮各搜索工具调了几次
+            search_cache = {}  # 工具名 -> [(特征集合, 结果)]，判定「又搜了一遍」
+            fallback_candidates = []  # 网页抓取失败后，下一轮强制沿链路继续
+            fuse = TurnFuse(
+                tool_budget=TURN_TOOL_BUDGET,
+                trial_rounds=TURN_TRIAL_ROUNDS,
+                same_result_limit=SAME_RESULT_LIMIT,
+            )
             fuse_notified = False
 
             for _ in range(MAX_ROUNDS):
@@ -544,143 +1003,305 @@ class DeckAgent:
                 splitter = _StickerStream(STICKER_LIMIT, stickers_sent)
                 # 每轮都新起一个：工具轮之间各自 flush
                 guard = _LeakGuard(settings.system_prompt())
-                picked = []          # 这一轮发出去的表情包（心情, 文件名）
+                picked = []  # 这一轮发出去的表情包（心情, 文件名）
                 overflow_retried = 0
                 round_usage = {}
                 while True:
-                  try:
-                    specs = active_specs(extra=("ask_user",) if self.interactive else ())
-                    sent_messages = _sendable(_trim_history(_rehydrate(self.messages, owner=self.owner)))
-                    if auto_skill:
-                        sent_messages = _inject_skill_context(sent_messages, auto_skill)
-                    if kb_hint:
-                        sent_messages = _inject_kb_context(sent_messages, kb_hint)
-                    if auto_kb:
-                        sent_messages = _inject_kb_context(sent_messages, auto_kb)
-                    # 上游有「每分钟 token 配额」：发之前先排队，别把额度一次打爆。
-                    # 记账要把工具 schema + 系统提示也算进去（之前漏了，导致实际超支）
-                    overhead = (len(json.dumps(specs, ensure_ascii=False))
-                                + len(settings.system_prompt())) // 4
-                    prompt_estimate = context.estimate(sent_messages) + overhead
-                    wait_hint = ratelimit.plan(prompt_estimate, budget=LLM_TPM_BUDGET)
-                    if wait_hint >= 3:
-                        yield {"type": "notice",
-                               "text": f"模型每分钟额度用得快满了，等 {wait_hint:.0f} 秒再继续…"}
-                    # 超预算时不再「等满上限就硬发」——那样只会把上游 429 打出来，
-                    # 而且这一轮会卡在重试里，新消息全被 409 挡住。这里分小段等，
-                    # 每段发一条提示让用户看到进度；等太久就结束这一轮（历史已经落库）。
-                    waited_total = 0.0
-                    while True:
-                        slept = ratelimit.acquire(prompt_estimate, budget=LLM_TPM_BUDGET,
-                                                  max_wait=15.0)
-                        waited_total += slept
-                        if slept < 15.0:
-                            break
-                        if waited_total >= LLM_TPM_MAX_WAIT:
-                            yield {"type": "error",
-                                   "message": "模型每分钟额度已经打满，排队等了 "
-                                              f"{waited_total:.0f} 秒还没腾出来。"
-                                              "这一轮已经保存，过一两分钟再发一次就好。"}
-                            return
-                        yield {"type": "notice",
-                               "text": "模型额度排队中，已等 "
-                                       f"{waited_total:.0f} 秒，继续等…"}
-                    kb_choice = None
-                    if (kb_route and kb_route["level"] == "high"
-                            and not has_upload and _ == 0):
-                        tool_names = {
-                            (spec.get("function") or {}).get("name") for spec in specs
-                        }
-                        if "search_knowledge" in tool_names:
-                            kb_choice = {"type": "function",
-                                         "function": {"name": "search_knowledge"}}
-                    for kind, payload in stream_chat(
-                        sent_messages, specs, model,
-                        api_key=api_key, base_url=base_url, thinking=think,
-                        tool_choice=kb_choice,
-                    ):
-                        if kind == "message":
-                            message = payload
-                        elif kind == "finish":
-                            finish_reason = payload
-                        elif kind == "thinking":
-                            yield {"type": "thinking", "text": payload}
-                        elif kind == "tool_pending":
-                            yield {"type": "tool_pending", "name": payload}
-                        elif kind == "usage":
-                            round_usage = payload
-                        elif kind == "notice":
-                            yield {"type": "notice", "text": payload}
-                        else:
-                            chunks.append(payload)
-                            # 正文里可能夹着 [sticker:mood]，边收边切开
-                            for ev, value in splitter.feed(payload):
-                                if ev == "content":
-                                    out = guard.feed(value)
-                                    if out:
-                                        yield {"type": "content", "text": out}
-                                else:
-                                    name = pick_sticker(value)
-                                    picked.append((value, name))
-                                    yield {"type": "sticker", "mood": value, "name": name}
-                    # 这一轮收尾了，把还没吐的尾巴补上
-                    for ev, value in splitter.flush():
-                        if ev == "content":
-                            out = guard.feed(value)
-                            if out:
-                                yield {"type": "content", "text": out}
-                        else:
-                            name = pick_sticker(value)
-                            picked.append((value, name))
-                            yield {"type": "sticker", "mood": value, "name": name}
-                    # **必须无条件 flush**：guard 扣着最后 80 个字防泄漏，
-                    # 如果这一轮正好以 [sticker:x] 结尾，上面的 splitter.flush() 是空的，
-                    # 只靠循环里那个 guard.flush() 就永远轮不到 → 最后一段话被吞掉。
-                    # （表现：界面上话说到一半就断了，但库里存的正文是完整的）
-                    tail = guard.flush()
-                    if tail:
-                        yield {"type": "content", "text": tail}
-                    if guard.hit:
-                        print("[leak-guard] 拦下一段疑似系统提示原文", file=sys.stderr)
-                    # 记一笔真实用量（provider 没给 usage 就用估算，DSH 的 token meter 也是估的）
                     try:
-                        sent = sent_messages
-                        used_prompt = (round_usage.get("prompt_tokens")
-                                       or context.estimate(sent))
-                        ratelimit.record(used_prompt)
-                        usage_mod.record(
-                            prompt_tokens=round_usage.get("prompt_tokens") or context.estimate(sent),
-                            completion_tokens=(round_usage.get("completion_tokens")
-                                               or (context.estimate([message]) if message else 0)),
-                            model=model,
+                        specs = active_specs(extra=("ask_user",) if self.interactive else ())
+                        if decision.get("disabled"):
+                            # 用户明确禁用技能：连工具清单都不给，免得模型还去 list/load。
+                            specs = [
+                                spec
+                                for spec in specs
+                                if not (
+                                    isinstance(spec, dict)
+                                    and (spec.get("function") or {}).get("name")
+                                    in SKILL_TOOLS
+                                )
+                            ]
+                        sent_messages = _sendable(
+                            _trim_history(_rehydrate(self.messages, owner=self.owner))
                         )
-                    except Exception:                 # noqa: BLE001
-                        pass
-                    break              # 这一轮流完了，跳出重试循环
-                  except ContextOverflow:
-                    # 模型说上下文超了：压缩旧历史后重试一次（照 DSH 的 overflow recovery）
-                    last_round = "".join(chunks)
-                    if overflow_retried >= CONTEXT_OVERFLOW_RETRIES:
-                        yield {"type": "error",
-                               "message": "上下文还是太大了，压缩后也放不下。开个新会话吧，"
-                                          "或者让它先把要用的资料整理成文件再继续。"}
+                        # 把当前 Todo 快照注入系统上下文：否则工具结果被修剪/压缩后，
+                        # 模型会忘记已有计划，重新规划、从头读图。
+                        _todo_now = state_store.get("todo") or []
+                        if _todo_now and sent_messages:
+                            _todo_lines = []
+                            _done = 0
+                            for _idx, _item in enumerate(_todo_now, 1):
+                                if not isinstance(_item, dict):
+                                    continue
+                                _st = str(_item.get("status") or "pending")
+                                if _st == "completed":
+                                    _done += 1
+                                _todo_lines.append(
+                                    f"{_idx}. [{_st}] {str(_item.get('content') or '')}"
+                                )
+                            _todo_note = (
+                                f"\n\n【当前任务清单·以此为准】已完成 {_done}/{len(_todo_lines)}\n"
+                                + "\n".join(_todo_lines)
+                                + "\n这是已经存在的计划。不要重写、缩减或重新开始已完成步骤；"
+                                "只更新已有项的 status，继续未完成项。清单确实不适用时，"
+                                "必须显式调用 todo_write(replace=true) 才能整体替换。"
+                                "\n收尾前（给最终结论之前）必须把 in_progress 的项改成 completed，"
+                                "或明确说明它没做完，否则 APP 的任务面板会一直卡在“进行中”。"
+                            )
+                            _first = sent_messages[0]
+                            if isinstance(_first, dict) and _first.get("role") == "system":
+                                sent_messages[0] = {
+                                    **_first,
+                                    "content": str(_first.get("content") or "") + _todo_note,
+                                }
+                            else:
+                                sent_messages.insert(0, {"role": "system", "content": _todo_note})
+                        # 结构化任务笔记：记住每题最终文件/交付物，避免重复画和漏题。
+                        _manifest = state_store.get("task_manifest") or {}
+                        _mq = (
+                            (_manifest.get("items") or _manifest.get("questions"))
+                            if isinstance(_manifest, dict)
+                            else None
+                        )
+                        if isinstance(_mq, list) and _mq:
+                            _mlines = []
+                            for _q in _mq[:40]:
+                                if not isinstance(_q, dict):
+                                    continue
+                                _final = str(_q.get("final") or "")
+                                _mlines.append(
+                                    f"- [{_q.get('status')}] {_q.get('id')} "
+                                    f"{_q.get('title') or ''}"
+                                    + (f" final={_final}" if _final else "")
+                                )
+                            _md = _manifest.get("deliverables") or []
+                            _mdlines = [
+                                f"- {str(d.get('type') or 'file')}: {d.get('path')}"
+                                for d in _md
+                                if isinstance(d, dict) and d.get("path")
+                            ]
+                            _mnote = (
+                                "\n\n【任务笔记·唯一最终文件清单】\n"
+                                + "\n".join(_mlines)
+                                + ("\n交付物：\n" + "\n".join(_mdlines) if _mdlines else "")
+                                + "\n这是本题的权威文件映射。final 是每道题唯一最终文件；"
+                                "不要为同一题另建 v2/v3/final 等新最终文件，草稿只登记到 drafts。"
+                                "完成一题必须用 task_note 更新 status/final；交付前必须 "
+                                'task_note(action="finalize") 校验。'
+                            )
+                            _first = sent_messages[0]
+                            if isinstance(_first, dict) and _first.get("role") == "system":
+                                sent_messages[0] = {
+                                    **_first,
+                                    "content": str(_first.get("content") or "") + _mnote,
+                                }
+                            else:
+                                sent_messages.insert(0, {"role": "system", "content": _mnote})
+                        if skill_catalog and not decision.get("disabled"):
+                            sent_messages = _inject_kb_context(sent_messages, skill_catalog)
+                        if auto_skill:
+                            sent_messages = _inject_skill_context(sent_messages, auto_skill)
+                        if kb_hint:
+                            sent_messages = _inject_kb_context(sent_messages, kb_hint)
+                        if auto_kb:
+                            sent_messages = _inject_kb_context(sent_messages, auto_kb)
+                        if image_batch_note:
+                            sent_messages = _inject_kb_context(sent_messages, image_batch_note)
+                        if skill_fallback and not auto_skill:
+                            sent_messages = _inject_kb_context(sent_messages, skill_fallback)
+                        if auto_skill:
+                            sent_messages = _inject_kb_context(
+                                sent_messages,
+                                f"【技能自检】本轮自动加载的是 {auto_skill['name']}。"
+                                f"先确认它和任务/附件类型匹配；不匹配就按上下文里的"
+                                f"【已安装技能目录】换一个（直接 load_skill，不要再 list_skills）；"
+                                f"看不到目录且确实需要时，才调一次 list_skills。"
+                                f"不要硬套错误技能。",
+                            )
+                        # 图片按回合卸载：当前提问到本轮回答产生的图片全部保留；
+                        # 只把之前回合的图片换成文本占位。不再使用固定张数上限。
+                        _removed = context.offload_images_before_today(sent_messages)
+                        if _removed:
+                            print(f"[image-offload] before-today removed={_removed}", flush=True)
+                        # _ts 只用于本地判断，不能发给上游。
+                        for _msg in sent_messages:
+                            if isinstance(_msg, dict):
+                                _msg.pop("_ts", None)
+                        # 上游有「每分钟 token 配额」：发之前先排队，别把额度一次打爆。
+                        # 记账要把工具 schema + 系统提示也算进去（之前漏了，导致实际超支）
+                        overhead = (
+                            len(json.dumps(specs, ensure_ascii=False))
+                            + len(settings.system_prompt())
+                        ) // 4
+                        prompt_estimate = context.estimate(sent_messages) + overhead
+                        wait_hint = ratelimit.plan(prompt_estimate, budget=LLM_TPM_BUDGET)
+                        if wait_hint >= 3:
+                            print(
+                                f"[tpm] budget={LLM_TPM_BUDGET} used={ratelimit.used():.0f} "
+                                f"est={prompt_estimate} wait={wait_hint:.1f}",
+                                flush=True,
+                            )
+                        if wait_hint >= 3:
+                            yield {
+                                "type": "notice",
+                                "text": f"模型每分钟额度用得快满了，等 {wait_hint:.0f} 秒再继续…",
+                            }
+                        # 超预算时不再「等满上限就硬发」——那样只会把上游 429 打出来，
+                        # 而且这一轮会卡在重试里，新消息全被 409 挡住。这里分小段等，
+                        # 每段发一条提示让用户看到进度；等太久就结束这一轮（历史已经落库）。
+                        waited_total = 0.0
+                        while True:
+                            slept = ratelimit.acquire(
+                                prompt_estimate, budget=LLM_TPM_BUDGET, max_wait=15.0
+                            )
+                            waited_total += slept
+                            if slept < 15.0:
+                                break
+                            if waited_total >= LLM_TPM_MAX_WAIT:
+                                yield {
+                                    "type": "error",
+                                    "message": "模型每分钟额度已经打满，排队等了 "
+                                    f"{waited_total:.0f} 秒还没腾出来。"
+                                    "这一轮已经保存，过一两分钟再发一次就好。",
+                                }
+                                return
+                            yield {
+                                "type": "notice",
+                                "text": f"模型额度排队中，已等 {waited_total:.0f} 秒，继续等…",
+                            }
+                        kb_choice = None
+                        fallback_choice = None
+                        if fallback_candidates:
+                            tool_names = {
+                                (spec.get("function") or {}).get("name") for spec in specs
+                            }
+                            for candidate in fallback_candidates:
+                                if candidate in tool_names:
+                                    fallback_choice = {
+                                        "type": "function",
+                                        "function": {"name": candidate},
+                                    }
+                                    break
+                            fallback_candidates = []
+                        if kb_route and kb_route.get("force") and not has_upload and _ == 0:
+                            tool_names = {
+                                (spec.get("function") or {}).get("name") for spec in specs
+                            }
+                            if "search_knowledge" in tool_names:
+                                kb_choice = {
+                                    "type": "function",
+                                    "function": {"name": "search_knowledge"},
+                                }
+                        # 观测：每次真正发主模型请求前记一笔（重试/工具往返各算一次）。
+                        turn_metrics.request_started(
+                            sent_messages,
+                            (auto_skill or {}).get("name"),
+                            decision.get("source"),
+                        )
+                        for kind, payload in stream_chat(
+                            sent_messages,
+                            specs,
+                            model,
+                            api_key=api_key,
+                            base_url=base_url,
+                            thinking=think,
+                            tool_choice=fallback_choice or kb_choice,
+                        ):
+                            if kind == "message":
+                                message = payload
+                            elif kind == "finish":
+                                finish_reason = payload
+                            elif kind == "thinking":
+                                yield {"type": "thinking", "text": payload}
+                            elif kind == "tool_pending":
+                                yield {"type": "tool_pending", "name": payload}
+                            elif kind == "usage":
+                                round_usage = payload
+                                turn_metrics.usage_received(payload)
+                            elif kind == "notice":
+                                yield {"type": "notice", "text": payload}
+                            else:
+                                chunks.append(payload)
+                                # 正文里可能夹着 [sticker:mood]，边收边切开
+                                for ev, value in splitter.feed(payload):
+                                    if ev == "content":
+                                        out = guard.feed(value)
+                                        if out:
+                                            yield {"type": "content", "text": out}
+                                    else:
+                                        if value == IMMUNITY_MOOD and not immunity_allowed(
+                                            user_input
+                                        ):
+                                            blocked_immunity = True
+                                            continue
+                                        name = pick_sticker(value)
+                                        picked.append((value, name))
+                                        yield {"type": "sticker", "mood": value, "name": name}
+                        # 这一轮收尾了，把还没吐的尾巴补上
+                        for ev, value in splitter.flush():
+                            if ev == "content":
+                                out = guard.feed(value)
+                                if out:
+                                    yield {"type": "content", "text": out}
+                            else:
+                                if value == IMMUNITY_MOOD and not immunity_allowed(user_input):
+                                    blocked_immunity = True
+                                    continue
+                                name = pick_sticker(value)
+                                picked.append((value, name))
+                                yield {"type": "sticker", "mood": value, "name": name}
+                        # **必须无条件 flush**：guard 扣着最后 80 个字防泄漏，
+                        # 如果这一轮正好以 [sticker:x] 结尾，上面的 splitter.flush() 是空的，
+                        # 只靠循环里那个 guard.flush() 就永远轮不到 → 最后一段话被吞掉。
+                        # （表现：界面上话说到一半就断了，但库里存的正文是完整的）
+                        tail = guard.flush()
+                        if tail:
+                            yield {"type": "content", "text": tail}
+                        if guard.hit:
+                            print("[leak-guard] 拦下一段疑似系统提示原文", file=sys.stderr)
+                        # 记一笔真实用量（provider 没给 usage 就用估算，DSH 的 token meter 也是估的）
+                        try:
+                            sent = sent_messages
+                            used_prompt = round_usage.get("prompt_tokens") or context.estimate(sent)
+                            ratelimit.record(used_prompt)
+                            usage_mod.record(
+                                prompt_tokens=round_usage.get("prompt_tokens")
+                                or context.estimate(sent),
+                                completion_tokens=(
+                                    round_usage.get("completion_tokens")
+                                    or (context.estimate([message]) if message else 0)
+                                ),
+                                model=model,
+                            )
+                        except Exception:  # noqa: BLE001
+                            pass
+                        break  # 这一轮流完了，跳出重试循环
+                    except ContextOverflow:
+                        # 模型说上下文超了：压缩旧历史后重试一次（照 DSH 的 overflow recovery）
+                        last_round = "".join(chunks)
+                        if overflow_retried >= CONTEXT_OVERFLOW_RETRIES:
+                            yield {
+                                "type": "error",
+                                "message": "上下文还是太大了，压缩后也放不下。开个新会话吧，"
+                                "或者让它先把要用的资料整理成文件再继续。",
+                            }
+                            return
+                        overflow_retried += 1
+                        squeezed = context.compress_if_needed(self.messages, force=True)
+                        if squeezed and squeezed.get("ok"):
+                            yield {"type": "compressed", **squeezed}
+                        else:
+                            yield {
+                                "type": "error",
+                                "message": "上下文超过模型窗口了，而且这段历史压不动"
+                                "（可能是一整块没法拆的内容）。开个新会话再试。",
+                            }
+                            return
+                        continue  # 压完了，重新发一次请求
+                    except Exception as exc:
+                        last_round = "".join(chunks)
+                        detail = exc.message if isinstance(exc, LLMError) else str(exc)
+                        yield {"type": "error", "message": f"模型请求失败：{detail}"}
                         return
-                    overflow_retried += 1
-                    squeezed = context.compress_if_needed(self.messages, force=True)
-                    if squeezed and squeezed.get("ok"):
-                        yield {"type": "compressed", **squeezed}
-                    else:
-                        yield {"type": "error",
-                               "message": "上下文超过模型窗口了，而且这段历史压不动"
-                                          "（可能是一整块没法拆的内容）。开个新会话再试。"}
-                        return
-                    continue          # 压完了，重新发一次请求
-                  except Exception as exc:
-                    last_round = "".join(chunks)
-                    detail = exc.message if isinstance(exc, LLMError) else str(exc)
-                    yield {"type": "error",
-                           "message": f"模型请求失败：{detail}"}
-                    return
                 last_round = "".join(chunks)
                 stickers_sent = splitter.used
 
@@ -688,8 +1309,21 @@ class DeckAgent:
                     yield {"type": "error", "message": "模型没有返回任何内容"}
                     return
 
+                # 被门控拦掉的免死鲸牌标记不能留在正文里
+                if blocked_immunity and isinstance(message.get("content"), str):
+                    message = dict(message)
+                    message["content"] = re.sub(
+                        r"\[\s*sticker\s*:\s*immunity(?:\s*:[^\]]*)?\s*\]",
+                        "",
+                        message["content"],
+                        flags=re.I,
+                    ).strip()
                 # 把这一轮挑中的表情文件名写进正文标记：刷新后照标记渲染，永远是同一张
-                if picked and isinstance(message.get("content"), str) and "[sticker:" in message["content"]:
+                if (
+                    picked
+                    and isinstance(message.get("content"), str)
+                    and "[sticker:" in message["content"]
+                ):
                     message = dict(message)
                     message["content"] = _name_sticker_marks(message["content"], picked)
 
@@ -701,7 +1335,36 @@ class DeckAgent:
                 self.messages.append(message)
                 calls = message.get("tool_calls")
                 if not calls:
+                    # 收尾检查：模型直接给结论，但 Todo 里还有 in_progress。
+                    # 提醒一次让它把状态改掉（或明说没做完），否则任务面板会一直卡在进行中。
+                    if not todo_nudged:
+                        _open_todos = [
+                            t
+                            for t in (state_store.get("todo") or [])
+                            if isinstance(t, dict) and t.get("status") == "in_progress"
+                        ]
+                        if _open_todos:
+                            todo_nudged = True
+                            _todo_names = "；".join(
+                                str(t.get("content") or "") for t in _open_todos
+                            )
+                            self.messages.append(
+                                {
+                                    "role": "user",
+                                    "internal": True,
+                                    "content": (
+                                        "【收尾检查】Todo 里还有 in_progress 的项："
+                                        + _todo_names
+                                        + "。如果这一轮已经做完，先调用 todo_write 把对应项标成 "
+                                        "completed，然后只回一句确认，不要重复答案；如果确实没做完，"
+                                        "保持 in_progress 并说明剩余工作。"
+                                    ),
+                                }
+                            )
+                            continue
+                    _sink_deliverable_marks(self.messages)
                     finished = True
+                    yield {"type": "answer"}
                     if finish_reason == "length":
                         # 自动续写次数用完了还是截断：提示用户可以发「继续」
                         self.cut_off = True
@@ -728,21 +1391,43 @@ class DeckAgent:
                     name = function.get("name")
                     signature = (name, str(function.get("arguments") or ""))
                     recent_sigs.append(signature)
-                    repeated = (len(recent_sigs) >= 3
-                                and len(set(recent_sigs[-3:])) == 1)
-                    reused = signature in seen_sigs      # 同一轮里一模一样的调用
+                    repeated = len(recent_sigs) >= 3 and len(set(recent_sigs[-3:])) == 1
+                    reused = signature in seen_sigs  # 同一轮里一模一样的调用
                     seen_sigs.add(signature)
-                    plans.append({
-                        "call": call, "name": name, "signature": signature,
-                        "arguments": function.get("arguments"),
-                        "repeated": repeated, "reused": reused,
-                        "args": None, "result": None,
-                    })
+                    plans.append(
+                        {
+                            "call": call,
+                            "name": name,
+                            "signature": signature,
+                            "arguments": function.get("arguments"),
+                            "repeated": repeated,
+                            "reused": reused,
+                            "args": None,
+                            "result": None,
+                        }
+                    )
 
+                # 禁用态：specs 里已经摘掉技能工具，但模型仍可能凭历史/记忆伪造调用。
+                # 直接判 blocked：不执行、不占工具预算；回执告诉模型按普通对话继续。
+                if decision.get("disabled"):
+                    for plan in plans:
+                        if plan.get("name") in SKILL_TOOLS:
+                            plan["blocked"] = True
+                            plan["args"] = {}
+                            plan["result"] = (
+                                f"技能已被用户禁用，本轮不能调用 {plan['name']}。"
+                                "不要重试，直接按普通对话回答。"
+                            )
+
+                for plan in plans:
+                    _repair_search_arguments(plan, user_input)
                 # 先把所有 tool_start 发出去，前端立刻把所有卡片画出来
                 for plan in plans:
-                    yield {"type": "tool_start", "name": plan["name"],
-                           "arguments": plan["arguments"]}
+                    yield {
+                        "type": "tool_start",
+                        "name": plan["name"],
+                        "arguments": plan["arguments"],
+                    }
 
                 # 搜索类工具硬限制：一轮最多 2 次；查询词几乎一样就直接复用上次结果
                 for plan in plans:
@@ -755,45 +1440,119 @@ class DeckAgent:
                     if same is not None:
                         plan["blocked"] = True
                         plan["args"] = {}
-                        plan["result"] = (str(same) + "\n\n（和这一轮之前搜的几乎是同一件事，"
-                                                    "直接用上面的结果，别重复搜）")
+                        plan["result"] = (
+                            str(same) + "\n\n（和这一轮之前搜的几乎是同一件事，"
+                            "直接用上面的结果，别重复搜）"
+                        )
                         continue
                     count = search_counts.get(name, 0)
-                    if count >= TURN_SEARCH_LIMIT:
+                    if count >= SEARCH_LIMITS.get(name, TURN_SEARCH_LIMIT):
                         plan["blocked"] = True
                         plan["args"] = {}
-                        plan["result"] = (f"（这一轮已经调过 {count} 次 {name} 了，够了。"
-                                          "别再搜，直接按已有资料给出最终答案。）")
+                        if name == "web_search":
+                            hint = (
+                                "当前搜索结果如果不理想，不要再重复 web_search，"
+                                "改用兜底搜索工具 ultra_search；拿到结果后直接作答。"
+                            )
+                        elif name == "search_meme_wiki":
+                            hint = (
+                                "本轮查梗已达 2 次上限。按用户原意回答；候选不相关就忽略，不编造。"
+                            )
+                        else:
+                            hint = "直接按已有资料给出最终答案。"
+                        plan["result"] = (
+                            f"（这一轮已经调过 {count} 次 {name} 了，"
+                            f"本轮上限 {SEARCH_LIMITS.get(name, TURN_SEARCH_LIMIT)} 次。"
+                            + hint
+                            + "）"
+                        )
                         continue
                     plan["_bag"] = bag
                     search_counts[name] = count + 1
 
                 todo = [p for p in plans if not p["reused"] and not p.get("blocked")]
-                if fuse.active:
-                    # 已经熔断：这一轮的工具一个都不执行，只把「停下来说明卡点」回给模型
-                    for plan in todo:
+                # 熔断必须在「真正调用前」逐条筛选并打上 blocked，否则被拦的工具
+                # 照样执行（重复副作用 / 白烧时间）。规则：
+                # - 已经熔断的（整轮或该工具）直接拦下，不执行、也不计预算；
+                # - 还能跑的按顺序计预算，预算在批内跨线时从跨线那条起拦下后续，
+                #   批内没超额的照常执行，不因为后面超标把前面正常的也丢掉；
+                # - 局部熔断后其它工具继续计预算，跨线升级成整轮停。
+                runnable = []
+                budget_stopped = False
+                for plan in todo:
+                    name = plan["name"]
+                    if budget_stopped or fuse.is_blocked(name):
+                        plan["blocked"] = True
                         plan["args"] = {}
-                        plan["result"] = fuse.blocked_text()
-                    todo = []
-                else:
-                    for _plan in todo:
-                        fuse.observe_call()
-                    if fuse.active:
-                        for plan in todo:
-                            plan["args"] = {}
-                            plan["result"] = fuse.blocked_text()
-                        todo = []
+                        plan["result"] = (
+                            fuse.blocked_text() if fuse.global_stop else fuse.blocked_text(name)
+                        )
+                        continue
+                    fuse.observe_call()
+                    if fuse.is_blocked(name):
+                        # 这次计费触发了熔断 / 预算跨线：这条和后面的都拦下
+                        plan["blocked"] = True
+                        plan["args"] = {}
+                        plan["result"] = (
+                            fuse.blocked_text() if fuse.global_stop else fuse.blocked_text(name)
+                        )
+                        budget_stopped = True
+                        continue
+                    runnable.append(plan)
+                todo = runnable
+                # 观测：只统计 specs 里真实存在的工具名，绝不落任意外部字符串。
+                legal_tools = set()
+                for spec in specs:
+                    if isinstance(spec, dict):
+                        name = (spec.get("function") or {}).get("name")
+                        if isinstance(name, str) and name:
+                            legal_tools.add(name)
+                for plan in todo:
+                    if plan.get("name") in legal_tools:
+                        turn_metrics.tool_started(plan["name"])
                 if len(todo) == 1:
                     one = todo[0]
                     one["args"], one["result"] = _safe_execute_owned(
-                        one["name"], one["call"], self.owner)
+                        one["name"], one["call"], self.owner, self.session_id
+                    )
                 elif todo:
                     with ThreadPoolExecutor(max_workers=min(4, len(todo))) as pool:
-                        futures = {pool.submit(_safe_execute_owned, p["name"], p["call"], self.owner): p
-                                   for p in todo}
+                        futures = {
+                            pool.submit(
+                                _safe_execute_owned,
+                                p["name"],
+                                p["call"],
+                                self.owner,
+                                self.session_id,
+                            ): p
+                            for p in todo
+                        }
                         for future in as_completed(futures):
                             item = futures[future]
                             item["args"], item["result"] = future.result()
+
+                # 网页抓取失败：按 open_url → browser_open → remote_fetch →
+                # remote_browser → ultra_fetch 的顺序，下一轮强制下一层。
+                current_names = {p.get("name") for p in plans}
+                for plan in plans:
+                    name = plan.get("name")
+                    if name not in URL_FALLBACK_CHAIN or plan.get("blocked"):
+                        continue
+                    if not _url_tool_failed(name, plan.get("result")):
+                        continue
+                    url = (plan.get("args") or {}).get("url") or ""
+                    if not url:
+                        continue
+                    idx = URL_FALLBACK_CHAIN.index(name)
+                    candidates = [
+                        x for x in URL_FALLBACK_CHAIN[idx + 1 :] if x not in current_names
+                    ]
+                    if candidates:
+                        fallback_candidates = candidates
+                        plan["result"] = (
+                            str(plan.get("result") or "")
+                            + f"\n\n（该工具失败了；下一步必须用同一 URL 调 {candidates[0]}：{url}）"
+                        )
 
                 # 工具结果重复检测：同一个工具反复返回差不多内容 → 提醒，次数多了熔断
                 for plan in plans:
@@ -802,29 +1561,77 @@ class DeckAgent:
                     warning = fuse.observe_result(plan["name"], plan["result"])
                     if warning:
                         plan["result"] = str(plan["result"]) + "\n\n" + warning
-                if fuse.active and plans:
+                if (
+                    fuse.active
+                    and plans
+                    and not fuse.blocked_tools
+                    and not plans[-1].get("blocked")
+                ):
                     last = plans[-1]
                     last["result"] = str(last.get("result") or "") + "\n\n" + fuse.blocked_text()
 
                 for plan in plans:
                     if plan.get("_bag") and plan.get("result"):
                         search_cache.setdefault(plan["name"], []).append(
-                            (plan["_bag"], plan["result"]))
+                            (plan["_bag"], plan["result"])
+                        )
                     if plan.get("blocked"):
-                        continue          # 被拦掉的：result 已经写好了，直接回填
+                        continue  # 被拦掉的：result 已经写好了，直接回填
                     if plan["reused"]:
-                        first = next((p for p in plans
-                                      if p["signature"] == plan["signature"] and not p["reused"]),
-                                     None)
+                        first = next(
+                            (
+                                p
+                                for p in plans
+                                if p["signature"] == plan["signature"] and not p["reused"]
+                            ),
+                            None,
+                        )
                         if first is not None:
                             plan["args"], plan["result"] = first["args"], first["result"]
-                        plan["result"] = (str(plan.get("result") or "")
-                                          + "\n\n（同一轮里已经查过一模一样的内容，这是复用上次结果）")
+                        plan["result"] = (
+                            str(plan.get("result") or "")
+                            + "\n\n（同一轮里已经查过一模一样的内容，这是复用上次结果）"
+                        )
                     if plan["repeated"]:
-                        plan["result"] = (str(plan["result"]) + "\n\n⚠️ 同样的调用已经连续重复 3 次了，"
-                                          "别再重复：换个办法，或者直接停下来告诉用户卡在哪一步。")
+                        plan["result"] = (
+                            str(plan["result"]) + "\n\n⚠️ 同样的调用已经连续重复 3 次了，"
+                            "别再重复：换个办法，或者直接停下来告诉用户卡在哪一步。"
+                        )
+
+                # 图片题常常只有“这个”，摘要也不一定写全任务类型；
+                # read_img 返回后如果出现 BCE/分析类/时序图，补加载对应 skill，下一轮生效。
+                if not auto_skill and not decision.get("cleared"):
+                    for plan in plans:
+                        text = str(plan.get("result") or "")
+                        if plan.get("name") not in ("read_img", "read_pdf", "read_doc"):
+                            continue
+                        if not any(
+                            k in text.casefold()
+                            for k in (
+                                "bce",
+                                "b-c-e",
+                                "分析类",
+                                "边界类",
+                                "控制类",
+                                "实体类",
+                                "时序图",
+                                "架构图",
+                            )
+                        ):
+                            continue
+                        found = skill_router.route(text)
+                        if not found:
+                            continue
+                        notice = skill_policy.apply_read_reroute(decision, found)
+                        if not notice:
+                            continue
+                        auto_skill = decision["skill"]
+                        _persist_skill_state(decision)
+                        yield {"type": "notice", "text": notice}
+                        break
 
                 # 按原顺序回填：产物卡片 / 表情包事件 / tool 消息
+                direct_images = []
                 for plan in plans:
                     name = plan["name"]
                     args, result = plan["args"], plan["result"]
@@ -839,7 +1646,33 @@ class DeckAgent:
                         if payload.get("artifact_id"):
                             aid = payload["artifact_id"]
                             title = payload.get("title") or ""
-                            event = {"type": "artifact", "id": aid, "title": title}
+                            dkey = _deliverable_key(payload)
+                            is_final = _artifact_is_deliverable(payload)
+                            if is_final and dkey:
+                                registry = _deliverable_registry()
+                                previous = registry.get(dkey)
+                                if (
+                                    isinstance(previous, dict)
+                                    and previous.get("id")
+                                    and previous.get("id") != aid
+                                ):
+                                    _downgrade_artifact_marker(self.messages, previous["id"])
+                                    yield {
+                                        "type": "artifact_superseded",
+                                        "id": previous["id"],
+                                        "title": previous.get("title") or "",
+                                        "deliverable_key": dkey,
+                                        "replaced_by": aid,
+                                    }
+                                registry[dkey] = {"id": aid, "title": title}
+                                _set_deliverable_registry(registry)
+                            event = {
+                                "type": "artifact",
+                                "id": aid,
+                                "title": title,
+                                "deliverable": is_final,
+                                "deliverable_key": dkey,
+                            }
                             if name == "draw_diagram":
                                 # 结构化图的 SVG 直接内联进气泡：不走 iframe，
                                 # 免得卡片里大片空白 / 高度算不对（用户会以为没画出来）
@@ -847,41 +1680,53 @@ class DeckAgent:
                                 if svg:
                                     event["svg"] = svg
                             yield event
-                            # 产物标记写进「刚调工具的那条 assistant」正文末尾
-                            for item in reversed(self.messages):
-                                if item.get("role") == "assistant":
-                                    item["content"] = append_marks(
-                                        item.get("content") or "", [(aid, title)])
-                                    break
+                            # 只有最终交付物才写正文标记；中间图只保留实时 process 卡片，
+                            # 不写进历史正文，否则刷新后又会出现在正文。
+                            if is_final:
+                                for item in reversed(self.messages):
+                                    if item.get("role") == "assistant":
+                                        item["content"] = append_marks(
+                                            item.get("content") or "", [(aid, title, True)]
+                                        )
+                                        break
                         if payload.get("book_artifact_id"):
                             bid = payload["book_artifact_id"]
                             btitle = payload.get("book_title") or ""
                             if bid:
-                                bevent = {"type": "artifact", "id": bid, "title": btitle}
+                                bevent = {
+                                    "type": "artifact",
+                                    "id": bid,
+                                    "title": btitle,
+                                    "deliverable": False,
+                                }
                                 if name == "draw_diagram":
                                     bsvg = diagram_tool.svg_of(bid)
                                     if bsvg:
                                         bevent["svg"] = bsvg
                                 yield bevent
-                                for item in reversed(self.messages):
-                                    if item.get("role") == "assistant":
-                                        item["content"] = append_marks(
-                                            item.get("content") or "", [(bid, btitle)])
-                                        break
 
                     if name == "send_sticker":
                         moods = _sticker_moods(args)
                         sent = 0
+                        blocked_any = False
                         for mood in moods:
                             if stickers_sent >= STICKER_LIMIT:
                                 break
+                            if mood == IMMUNITY_MOOD and not immunity_allowed(user_input):
+                                blocked_any = True
+                                blocked_immunity = True
+                                continue
                             stickers_sent += 1
                             sent += 1
-                            yield {"type": "sticker", "mood": mood,
-                                   "name": pick_sticker(mood)}
+                            yield {"type": "sticker", "mood": mood, "name": pick_sticker(mood)}
 
                         if sent == 0:
-                            result = "这一轮的表情包已经发够了，不用再发了"
+                            result = (
+                                "免死鲸牌不能随便发：只有用户明显很失落，"
+                                "或明确索要时才能发；这次没发。"
+                                if blocked_any
+                                else "这一轮的表情包已经发够了，不用再发了"
+                            )
                             yield {"type": "tool_end", "name": name, "args": args, "result": result}
                         elif sent < len(moods):
                             result = f"（这轮最多发 {STICKER_LIMIT} 张，多出来的没发）"
@@ -889,14 +1734,71 @@ class DeckAgent:
                         else:
                             yield {"type": "tool_end", "name": name, "args": args, "result": result}
                     else:
-                        yield {"type": "tool_end", "name": name, "args": args or {},
-                               "result": result}
+                        yield {
+                            "type": "tool_end",
+                            "name": name,
+                            "args": args or {},
+                            "result": result,
+                        }
 
-                    self.messages.append({
-                        "role": "tool",
-                        "tool_call_id": call.get("id"),
-                        "content": _prune_tool_result(result),
-                    })
+                    if name == "todo_write":
+                        try:
+                            _todo_payload = json.loads(result)
+                            if isinstance(_todo_payload.get("todos"), list):
+                                yield {
+                                    "type": "todo",
+                                    "todos": _todo_payload["todos"],
+                                    "counts": _todo_payload.get("counts") or {},
+                                }
+                        except Exception:  # noqa: BLE001
+                            pass
+                    direct_image = (
+                        docs_tool.consume_image_result(result) if name == "read_img" else None
+                    )
+                    if direct_image is not None:
+                        img_path, img_url, img_w, img_h = direct_image
+                        # 工具回执只放摘要；图片本体作为下一条 user 的 image_url 挂进去。
+                        # 这是「自动附加资料」，不是用户说的话，明确标出来避免模型误判。
+                        self.messages.append(
+                            {
+                                "role": "tool",
+                                "tool_call_id": call.get("id"),
+                                "content": (
+                                    f"【{img_path}】图片已附加（{img_w}x{img_h}），"
+                                    "直接看图片内容；需要逐字 OCR 时再让用户发清晰图。"
+                                ),
+                            }
+                        )
+                        direct_images.append((img_path, img_url))
+                    else:
+                        self.messages.append(
+                            {
+                                "role": "tool",
+                                "tool_call_id": call.get("id"),
+                                "content": _prune_tool_result(result),
+                            }
+                        )
+
+                # 图片必须在**所有** tool 消息之后追加；否则多工具调用时
+                # assistant(tool_calls) → user 会把后面的 tool 消息顺序打断。
+                for img_path, img_url in direct_images:
+                    self.messages.append(
+                        {
+                            "role": "user",
+                            "internal": True,
+                            "content": [
+                                {
+                                    "type": "text",
+                                    "text": (
+                                        f"[系统自动附加图片] {img_path}。"
+                                        "这是工具读取的资料图片，不是用户新发的消息；"
+                                        "请直接结合图片回答。"
+                                    ),
+                                },
+                                {"type": "image_url", "image_url": {"url": img_url}},
+                            ],
+                        }
+                    )
 
                 # ask_user：工具已经执行过（回执是「已弹给用户」），这里把选择框事件发出去，
                 # 然后**结束这一轮**。用户点完选项，前端会发一条「我选择：xxx」的新消息，
@@ -905,18 +1807,25 @@ class DeckAgent:
                 if ask_plan is not None:
                     try:
                         payload = json.loads(ask_plan.get("arguments") or "{}")
-                    except Exception:                 # noqa: BLE001
+                    except Exception:  # noqa: BLE001
                         payload = {}
-                    question = re.sub(r"\s*\[sticker:[^\]]*\]", "",
-                                      str(payload.get("question") or "")).strip() \
+                    question = (
+                        re.sub(
+                            r"\s*\[sticker:[^\]]*\]", "", str(payload.get("question") or "")
+                        ).strip()
                         or "要我怎么做？"
-                    options = [re.sub(r"\s*\[sticker:[^\]]*\]", "", str(o)).strip()
-                               for o in (payload.get("options") or [])]
+                    )
+                    options = [
+                        re.sub(r"\s*\[sticker:[^\]]*\]", "", str(o)).strip()
+                        for o in (payload.get("options") or [])
+                    ]
                     options = [o for o in options if o][:6]
-                    yield {"type": "await_user",
-                           "question": question,
-                           "options": options,
-                           "allow_custom": bool(payload.get("allow_custom", True))}
+                    yield {
+                        "type": "await_user",
+                        "question": question,
+                        "options": options,
+                        "allow_custom": bool(payload.get("allow_custom", True)),
+                    }
                     yield {"type": "done", "context": self.context_usage(), "awaiting": True}
                     return
 
@@ -928,7 +1837,9 @@ class DeckAgent:
                 # 收尾：正文写完了、工具只调了表情包 → 这一轮到此为止，
                 # 不再给模型「接着说」的机会，这是治刷屏的关键一步。
                 if sticker_only and message.get("content"):
+                    _sink_deliverable_marks(self.messages)
                     finished = True
+                    yield {"type": "answer"}
                     if finish_reason == "length":
                         self.cut_off = True
                         yield {"type": "cut", "reason": "输出达到长度上限被截断"}
@@ -937,6 +1848,7 @@ class DeckAgent:
 
             finished = True
             yield {"type": "content", "text": "呜…工具调太多次了，助手脑子转不动了"}
+            yield {"type": "answer"}
             yield {"type": "done", "context": self.context_usage()}
         finally:
             # 这一轮跑完，把多模态大块换成「标记 + 摘要」：
@@ -986,7 +1898,9 @@ class DeckAgent:
 
     def run(self):
         """终端交互循环"""
-        print("助手: 用户来啦～想聊什么直接说。算法题、代码、嵌入式、单片机（STM32 那种）、物联网、计算机组成原理、数字取证这些助手都懂，输入 exit 就拜拜")
+        print(
+            "助手: 用户来啦～想聊什么直接说。算法题、代码、嵌入式、单片机（STM32 那种）、物联网、计算机组成原理、数字取证这些助手都懂，输入 exit 就拜拜"
+        )
         while True:
             try:
                 user_input = input("\n你: ").strip()

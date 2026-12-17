@@ -3,7 +3,7 @@
 **文件命名规则**（后台页面和 README 里都写着同一份）：
     心情 + 序号 + 后缀，例如 happy1.png、love_02.gif、think-3.webp
 去掉后缀以后，开头那串字母就是心情，后面的数字随便写（只影响显示顺序）。
-心情只能是这八个之一：happy / think / confused / proud / cry / angry / sleepy / love。
+心情只能是这九个之一：happy / think / confused / proud / cry / angry / sleepy / love / immunity。
 认不出心情的文件会被列在「没归类的」里，不会硬塞进某个心情。
 
 图片就放在 deck/web/static/stickers/，跟网页静态目录在一起，直接由 /static 提供，
@@ -55,7 +55,7 @@ def check_name(name):
     mood = mood_of(base)
     if not mood:
         raise ValueError(
-            "文件名开头得是心情，八个之一："
+            "文件名开头得是心情，九个之一："
             + "、".join(MOODS) + f"。比如 happy1.gif、love_02.png（现在是 {base}）"
         )
     return mood, ext

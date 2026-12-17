@@ -14,5 +14,4 @@ def test_长结果保留头尾并标出省略量():
     assert len(out) < len(text)
     assert out.startswith("头" * 100)
     assert out.endswith("尾" * 100)
-    assert "省略" in out
-    assert "重新读" in out
+    assert "[... tool result middle pruned ...]" in out

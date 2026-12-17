@@ -27,6 +27,8 @@ from .config import (
     SYSTEM_PROMPT,
     TRANSLATE_API_KEY,
     TRANSLATE_BASE_URL,
+    VIDEO_BASE_URL,
+    VIDEO_TOKEN,
     VISION_API_KEY,
     VISION_BASE_URL,
     VISION_MODEL,
@@ -75,7 +77,12 @@ def _load():
         "embed_max_tokens": raw.get("embed_max_tokens") or 0,
         "model": str(raw.get("model") or ""),
         "vision_model": str(raw.get("vision_model") or ""),
+        # 主聊天模型是否直接支持图片输入。None = 没显式配，按“聊天/视觉模型相同”自动判断
+        "chat_multimodal": raw.get("chat_multimodal"),
         "translate_model": str(raw.get("translate_model") or ""),
+        # 视频生成服务（另一台服务器）。地址和令牌都算秘密的一部分，只存本地
+        "video_base": str(raw.get("video_base") or ""),
+        "video_token": str(raw.get("video_token") or ""),
         "update_remote": str(raw.get("update_remote") or ""),
         # 向量那一路的总开关：True / False；没设过就是 None（= 按「配齐了没」自动判断）
         "embed_enabled": raw.get("embed_enabled"),
@@ -174,6 +181,24 @@ def model_for(vision):
     return vision_model() if vision else chat_model()
 
 
+def chat_supports_image():
+    """主聊天模型能不能直接看图。
+
+    优先认 admin.json 的 chat_multimodal / 环境变量 CHAT_MULTIMODAL；
+    没显式配时，只有聊天模型和视觉模型是同一个才认为支持（同一模型通常就是
+    配了多模态的那个）。不靠模型名猜，避免把纯文本模型当多模态。
+    """
+    configured = _load().get("chat_multimodal")
+    if isinstance(configured, bool):
+        return configured
+    env = (os.environ.get("CHAT_MULTIMODAL") or "").strip().lower()
+    if env in ("1", "true", "yes", "on"):
+        return True
+    if env in ("0", "false", "no", "off"):
+        return False
+    return bool(chat_model().strip()) and chat_model().strip() == vision_model().strip()
+
+
 def translate_model():
     """检索前把中文问题翻成英文关键词用的模型。
 
@@ -239,6 +264,37 @@ def set_premium(base="", key=""):
             data["premium_base"] = base.strip().rstrip("/")
         if key:
             data["premium_key"] = key.strip()
+        _write(data)
+
+
+# ---------- 视频生成服务 ----------
+
+def video_base():
+    """视频渲染服务的地址（后台可改）。"""
+    return _load()["video_base"] or VIDEO_BASE_URL
+
+
+def video_token():
+    """视频渲染服务的令牌。"""
+    return _load()["video_token"] or VIDEO_TOKEN
+
+
+def video_token_source():
+    """令牌哪来的，后台拿来提示：admin（后台配的）/ env（.env 里的）。"""
+    return "admin" if _load()["video_token"] else "env"
+
+
+def set_video(base="", token=""):
+    """改视频服务的地址 / 令牌。留空表示「这项不改」。
+
+    地址往往带端口，是个内网直连地址，同样按秘密处理：只写后台页面，也不回显。
+    """
+    with _lock:
+        data = _load()
+        if base:
+            data["video_base"] = base.strip().rstrip("/")
+        if token:
+            data["video_token"] = token.strip()
         _write(data)
 
 

@@ -27,6 +27,11 @@ class TurnFuse:
         self.results = {}            # 工具名 -> [(指纹, 次数)]
         self.active = False
         self.reason = ""
+        # 只熔断“反复没进展”的那个工具；空集合表示整轮全熔断
+        self.blocked_tools = set()
+        # 是否已经“整轮全停”。一旦置位，不允许被后续某次局部重复结果收窄回
+        # 「只拦某个工具」，否则全局熔断会被 observe_result 又改回局部。
+        self.global_stop = False
 
     # ---------- 观察 ----------
     def observe_round(self, tool_names):
@@ -50,7 +55,7 @@ class TurnFuse:
                 item[1] += 1
                 count = item[1]
                 if count >= self.same_result_limit:
-                    self.trip(f"{name} 连续 {count} 次返回几乎一样的结果")
+                    self.trip(f"{name} 连续 {count} 次返回几乎一样的结果", tool=name)
                     return None
                 if count >= 2:
                     return (f"（提醒：这个工具这是第 {count} 次返回几乎一样的结果，"
@@ -63,16 +68,35 @@ class TurnFuse:
 
     def observe_call(self):
         self.calls += 1
-        if not self.active and self.calls > self.tool_budget:
+        # 局部熔断后其他工具也要继续遵守总预算：跨线就升级成整轮停。
+        if self.calls > self.tool_budget:
             self.trip(f"本轮工具调用已经超过 {self.tool_budget} 次")
 
     # ---------- 熔断 ----------
-    def trip(self, reason):
+    def trip(self, reason, tool=None):
         if not self.active:
             self.active = True
             self.reason = str(reason or "重复试错没有进展")
+            self.global_stop = tool is None
+        elif tool is None:
+            if not self.global_stop:
+                # 局部熔断后又触发全局条件（比如预算用超）：升级成整轮停。
+                self.global_stop = True
+                self.reason = str(reason or self.reason)
+                self.blocked_tools.clear()
+        elif self.global_stop:
+            # 已经全局熔断：不许被某次局部重复结果收窄回「只拦这个工具」。
+            return
+        if tool and not self.global_stop:
+            self.blocked_tools.add(str(tool))
 
-    def blocked_text(self):
+    def is_blocked(self, name):
+        return bool(self.active and (not self.blocked_tools or name in self.blocked_tools))
+
+    def blocked_text(self, name=None):
+        if name:
+            return (f"【已熔断】{self.reason}。不要再调用 {name}；"
+                    "可以继续用其他工具完成收尾，不要再重复同一个检查。")
         return (f"【已熔断】{self.reason}。别再调用工具了：现在立刻停下，"
                 "用一段话向用户说明：你卡在哪一步、试过什么、需要用户补充什么"
                 "（比如把局部截图放大、换更清晰的原图、或直接告诉答案格式）。")

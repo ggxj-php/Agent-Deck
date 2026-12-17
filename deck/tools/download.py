@@ -4,7 +4,7 @@
   1. token 32 位随机十六进制（不可枚举）；
   2. 文件路径必须落在 workspace 内（用 sandbox.safe_path 校验，防 ../ 与符号链接越界）；
   3. 绑定上传者/会话所属用户：只有本人登录态能下载，别人拿到链接也打不开；
-  4. 20 分钟过期，过期即失效，同时有后台定期清理；
+  4. 72 小时过期，过期即失效，同时有后台定期清理；
   5. 响应强制 attachment + nosniff + no-store + 严格 CSP，避免被当网页执行。
 """
 import json
@@ -13,10 +13,10 @@ import secrets
 import threading
 import time
 
-from .. import sandbox
+from .. import sandbox, share
 from ..sandbox import safe_path
 
-TTL_SECONDS = 20 * 60          # 20 分钟后失效
+TTL_SECONDS = 72 * 3600        # 72 小时后失效
 MAX_ENTRIES = 500              # 内存里最多留这么多条，超出按最早丢
 
 _LOCK = threading.Lock()
@@ -77,7 +77,7 @@ def lookup(token, user_id):
 
 
 def make_download_link(path: str) -> str:
-    """把 workspace 里的文件做成 20 分钟有效的下载链接（返回 JSON 回执给模型）。"""
+    """把 workspace 里的文件做成 72 小时有效的下载链接（返回 JSON 回执给模型）。"""
     raw = str(path or "").strip()
     if not raw:
         return json.dumps({"error": "要传文件路径（相对 workspace）"}, ensure_ascii=False)
@@ -115,6 +115,27 @@ def make_download_link(path: str) -> str:
     }, ensure_ascii=False)
 
 
+def make_public_link(path: str) -> str:
+    """把 workspace 里的音频/视频/图片/PDF 做成一条公网直链（不需要登录）。
+
+    和 make_download_link 的区别：那条要登录态，只能给人点；这条是给**机器**拉的——
+    典型用法是给视频生成那边当背景音乐地址（`bgm_url`）。
+    """
+    info, error = share.make(str(path or "").strip(), owner=current_owner())
+    if not info:
+        return json.dumps({"ok": False, "error": error}, ensure_ascii=False)
+    return json.dumps({
+        "ok": True,
+        "url": info["url"],
+        "filename": info["name"],
+        "size_kb": info["size"] // 1024,
+        "expires_in_hours": info["expires_in_hours"],
+        "note": (f"公网直链，{info['expires_in_hours']} 小时内有效、谁拿到都能下载；"
+                 "要当视频背景音乐就把这个 url 原样填进 generate_video 的 bgm_url。"
+                 "别把它当长期地址发给用户。"),
+    }, ensure_ascii=False)
+
+
 def file_path(item):
     """给下载接口用：按链接 owner 解析真实绝对路径，不能依赖 Web 线程的 owner。"""
     owner = item.get("owner")
@@ -130,7 +151,7 @@ SPECS = [
         "function": {
             "name": "make_download_link",
             "description": (
-                "把 workspace 里的文件做成一条有时效的下载链接发给用户（20 分钟有效，只有当前用户能打开）。"
+                "把 workspace 里的文件做成一条有时效的下载链接发给用户（72 小时有效，只有当前用户能打开）。"
                 "用户要「下载 / 保存 / 导出」某个你生成或改好的文件时用它；"
                 "路径写相对 workspace 的相对路径（比如 notes/report.md）。"
                 "返回里带 url，把它原样写进回答给用户即可。"
@@ -139,6 +160,27 @@ SPECS = [
                 "type": "object",
                 "properties": {
                     "path": {"type": "string", "description": "相对 workspace 的文件路径"},
+                },
+                "required": ["path"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "make_public_link",
+            "description": (
+                "把 workspace 里的**音频 / 视频 / 图片 / PDF** 做成一条公网直链（72 小时有效，"
+                "不需要登录，任何机器都能直接下载）。\n"
+                "主要用于「给视频配背景音乐」：用户上传音频后，先用它拿到直链，"
+                "再把这个 url 填进 generate_video 的 bgm_url。\n"
+                "给用户发文件下载请用 make_download_link（那条要登录才安全）；"
+                "这条只给机器拉，别当长期地址发出去。"
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "相对 workspace 的文件路径（上传的音频在 uploads/ 下）"},
                 },
                 "required": ["path"],
             },
