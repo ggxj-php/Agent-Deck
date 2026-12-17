@@ -17,8 +17,8 @@ import shutil
 import subprocess
 import threading
 
-from . import diagram_plan as diagram_plan_tool
 from . import diagram_model as diagram_model_compiler
+from . import diagram_plan as diagram_plan_tool
 from . import render
 from .diagram_validate import validate_diagram
 
@@ -3352,7 +3352,6 @@ def _pert_auto_aoa(dependencies):
         return node_of[pset]
 
     node_for(frozenset())  # 唯一源点
-    sink_pset = frozenset()  # 占位，最后再建汇点
     pending = []
     acts = []
     for t in sorted(tasks):

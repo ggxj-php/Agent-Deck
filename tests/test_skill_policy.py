@@ -525,7 +525,7 @@ def test_话题跳转后继续不会复活旧技能(env, monkeypatch):
     assert env.data[skill_policy.ACTIVE_KEY] == []
 
 
-def test_真正续问保留技能(env, monkeypatch):
+def test_集成_真正续问保留技能(env, monkeypatch):
     env.data[skill_policy.ACTIVE_KEY] = ["demo"]
     env.data[skill_policy.DISABLED_KEY] = False
     monkeypatch.setattr(
@@ -616,7 +616,7 @@ def test_带图轮摘要决策后只通知一次(env, monkeypatch):
     assert env.data[skill_policy.ACTIVE_KEY] == ["usecase-skill"]
 
 
-def test_清除轮图片也不能重启技能(env, monkeypatch):
+def test_集成_清除轮图片也不能重启技能(env, monkeypatch):
     calls = []
     _fake_uploads(monkeypatch, "BCE 边界类")
 

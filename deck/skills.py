@@ -16,9 +16,9 @@ import os
 import re
 import shutil
 import subprocess
+import tarfile
 import tempfile
 import time
-import tarfile
 
 from .config import PROJECT_ROOT
 

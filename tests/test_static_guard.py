@@ -37,7 +37,7 @@ def _import_app():
 
     os.path.isdir = _isdir
     try:
-        from deck.web import app as app_module     # noqa: F401
+        from deck.web import app as app_module  # noqa: F401
     finally:
         os.path.isdir = real_isdir
         if stubbed_ws is not None:                  # 别把桩留给别的测试

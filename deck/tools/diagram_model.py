@@ -13,14 +13,12 @@ C 只做结构和顺序断言；原题覆盖仍由 Python 的 source_clauses/cov
 import hashlib
 import json
 import os
-
-from . import source_guard
-from . import usecase_review
+import shutil
 import subprocess
 import tempfile
-import shutil
 from dataclasses import dataclass, field
-from typing import Any
+
+from . import source_guard, usecase_review
 
 
 @dataclass
@@ -606,7 +604,7 @@ def _c_source(m):
         "#include <stddef.h>",
         "typedef struct { int kind; } Node;",
         "typedef struct { int type; int from; int to; } Edge;",
-        f"static const Edge EDGES[] = {{"
+        "static const Edge EDGES[] = {"
         + ", ".join(
             f"{{{0 if e.get('type') in (None, 'association') else 1},{i},{j}}}"
             for e, (i, j) in _edge_indices(nodes, edges)
