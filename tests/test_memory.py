@@ -2,6 +2,7 @@
 
 全部用例只碰临时库和假传输；不连真实 BGE，也不访问外部网络。
 """
+import math
 import sqlite3
 import time
 
@@ -26,6 +27,14 @@ def _basis(index):
     """512 维单位基向量，方便算余弦。"""
     vector = [0.0] * memory.BGE_DIM
     vector[index] = 1.0
+    return vector
+
+
+def _vector_with_cosine(axis, filler, cosine):
+    """造一个和 axis 基向量余弦恰好为 cosine 的单位向量，用来卡阈值。"""
+    vector = [0.0] * memory.BGE_DIM
+    vector[axis] = cosine
+    vector[filler] = math.sqrt(max(0.0, 1.0 - cosine * cosine))
     return vector
 
 
@@ -188,6 +197,32 @@ def test_向量语义召回与固定客户端参数(tmp_path, monkeypatch):
     assert call["payload"]["model"] == "bge-small-zh-v1.5"
     assert call["headers"]["Authorization"] == "Bearer test-token"
     assert 0 < call["timeout"] <= 0.25
+
+
+def test_纯语义阈值0_52挡住0_461并保留0_549(tmp_path, monkeypatch):
+    """满库实测回归：0.461 无词重合是误入，0.549 无词重合是真命中。"""
+    _prepare(tmp_path, monkeypatch, token=True)
+
+    def vector(text):
+        if "线性代数" in text:
+            return _basis(0)
+        if "猫咪" in text:
+            return _basis(1)
+        if "三角函数" in text:
+            return _vector_with_cosine(0, 2, 0.461)   # 与「线性代数」余弦 0.461
+        if "找猫" in text:
+            return _vector_with_cosine(1, 2, 0.549)   # 与「猫咪」余弦 0.549
+        return _basis(300)
+
+    _install_bge(monkeypatch, vector)
+    _enabled(1)
+    assert _remember(1, "线性代数复习笔记", "线性代数复习笔记")[0] is True
+    assert _remember(1, "猫咪行为学", "猫咪行为学")[0] is True
+
+    # 与「线性代数复习笔记」词面零重合，余弦 0.461 < 0.52：不能注入
+    assert memory.recall(1, "三角函数怎么算")[1] == []
+    # 与「猫咪行为学」词面零重合，余弦 0.549 >= 0.52：必须召回
+    assert memory.recall(1, "真的找猫")[1] == ["猫咪行为学"]
 
 
 def test_无关查询不注入(tmp_path, monkeypatch):

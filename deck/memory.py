@@ -32,7 +32,8 @@ DEFAULT_DB_PATH = os.path.join(PROJECT_ROOT, ".cache", "taffy_memory.db")
 BGE_URL = "http://127.0.0.1:18765/v1/embeddings"
 BGE_MODEL = "bge-small-zh-v1.5"
 BGE_DIM = 512
-BGE_TIMEOUT = 0.25                     # 向量查询总预算：250ms
+# 向量查询总预算 250ms，请求本身只等 0.22s，剩下约 30ms 留给连接、解析和调度抖动。
+BGE_TIMEOUT = 0.22
 
 MAX_ITEMS = 200                        # 每人最多多少条
 MAX_TEXT = 160                         # 每条最多多少字
@@ -42,8 +43,10 @@ MAX_QUERY = 500                        # 召回只看前 500 字，不把长文�
 EMBED_QUERY_CHARS = 200                # 真正发给 BGE 的查询片段上限（512 token 内）
 
 # 本地关键词与向量分数怎么合、门槛在哪。低相关宁可不注入。
+# 206 满库实测（200 条）：词面零重合时，真正相关约 0.549（「真的找猫」），无关内容能到
+# 0.461（「三角函数」对无关书籍笔记）；纯语义门槛卡 0.52，既挡住误入又留住真命中。
 KW_MIN_COVERAGE = 0.34
-VEC_MIN_SIM = 0.45
+VEC_MIN_SIM = 0.52
 _KW_WEIGHT = 0.6
 _VEC_WEIGHT = 0.4
 
