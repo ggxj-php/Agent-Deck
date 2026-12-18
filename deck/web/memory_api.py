@@ -8,7 +8,9 @@ CSRF 闸；同时响应一律 no-store，记忆内容别留在浏览器 / 代理
 管理接口只回 snapshot（{enabled, revision, items:[{id, text}]}），不暴露向量和来源。
 别人的条目与「不存在」一律 404，不泄露 ID 归属。写操作全部返回最新 snapshot。
 """
-from fastapi import APIRouter, HTTPException, Request
+from typing import Annotated
+
+from fastapi import APIRouter, HTTPException, Path, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
@@ -96,7 +98,11 @@ def clear_memory(request: Request):
 
 
 @router.patch("/api/memory/{item_id}")
-def edit_memory_item(item_id: int, req: MemoryEdit, request: Request):
+def edit_memory_item(
+    item_id: Annotated[int, Path(gt=0, le=9223372036854775807)],
+    req: MemoryEdit,
+    request: Request,
+):
     """修改一条记忆文本。"""
     owner = _owner(request)
     _require_action(request)
@@ -107,7 +113,10 @@ def edit_memory_item(item_id: int, req: MemoryEdit, request: Request):
 
 
 @router.delete("/api/memory/{item_id}")
-def delete_memory_item(item_id: int, request: Request):
+def delete_memory_item(
+    item_id: Annotated[int, Path(gt=0, le=9223372036854775807)],
+    request: Request,
+):
     """删除一条记忆。"""
     owner = _owner(request)
     _require_action(request)

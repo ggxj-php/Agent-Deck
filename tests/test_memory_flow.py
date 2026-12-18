@@ -199,6 +199,17 @@ def test_写请求必须带自定义头(rest, method, path, payload):
     assert status == 400
 
 
+@pytest.mark.parametrize("method,payload", [
+    ("PATCH", {"text": "改掉"}),
+    ("DELETE", None),
+])
+@pytest.mark.parametrize("item_id", [0, -1, 2**70])
+def test_非法条目编号一律422(rest, method, item_id, payload):
+    """0 / 负数 / 超出 SQLite 整数范围的 id 在参数层拒绝，不能落到存储层炸 500。"""
+    status, _headers, _data = rest(method, f"/api/memory/{item_id}", payload=payload)
+    assert status == 422
+
+
 def test_缺写头时什么都不会改(rest):
     _enable()
     _save(1, "我喜欢喝咖啡", "我喜欢喝咖啡")
