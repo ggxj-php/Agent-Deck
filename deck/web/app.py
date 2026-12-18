@@ -43,6 +43,7 @@ from .admin import router as admin_router
 from .content import router as content_router
 from .issues import router as issues_router
 from .live import hub, stream_turn
+from .memory_api import router as memory_router
 from .videos import router as videos_router
 
 STATIC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
@@ -284,6 +285,7 @@ app.include_router(admin_router)
 app.include_router(content_router)
 app.include_router(issues_router)
 app.include_router(videos_router)
+app.include_router(memory_router)
 
 
 @app.middleware("http")
@@ -914,6 +916,9 @@ def chat(req: ChatRequest, request: Request):
     这里**不再有常驻的 agent**：每个请求现从库里读历史、建一个 DeckAgent、跑完写回去。
     """
     user = _user_of(request)
+    # 自动记忆只收用户本人**这句话的原始文字**：附件标记、断点提示都是服务端拼的，
+    # 必须在它们拼进来之前截下来，否则会被模型当成本人原话存进记忆。
+    memory_source = (req.message or "").strip()
     # 客户端能力协商：只有声明支持交互的客户端才启用「弹选择框」（ask_user），
     # 老版 App / 第三方客户端继续走纯文本，行为不变。
     ua = (request.headers.get("user-agent") or "")
@@ -984,7 +989,8 @@ def chat(req: ChatRequest, request: Request):
                 pass                     # 落库失败别挡住这一轮
             agent = DeckAgent(messages=history, cut_off=bool(sess["cut_off"]),
                               owner=owner_id, interactive=interactive,
-                              session_id=req.session_id)
+                              session_id=req.session_id,
+                              memory_source=memory_source)
             # 系统提示词可能在后台/配置里被改过：每个新回合都按当前版本重建。
             # 摘要只用于检测“是否变化”，真正注入仍由 DeckAgent 用当前 prompt 完成。
             current_prompt = settings.system_prompt()

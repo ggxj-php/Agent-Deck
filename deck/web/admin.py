@@ -27,6 +27,7 @@ from .. import (
     db_backup,
     geoip,
     llm,
+    memory,
     observability,
     persona,
     ratelimit,
@@ -955,6 +956,16 @@ def delete_user(user_id: int, request: Request):
             ).fetchone()["n"]
         if not others:
             raise HTTPException(status_code=400, detail="这是最后一个管理员，不能删")
+    # 账号注销：长期记忆必须在账号行删除**之前**清掉——先删账号再清记忆的话，
+    # 记忆层一失败就会留下一条再也对不上人的孤立隐私数据，而且接口还报成功。
+    # 所以这里失败就不删账号：503 让用户稍后重试，且不把底层异常原文回显出去。
+    try:
+        memory.purge(user_id)
+    except Exception as exc:         # noqa: BLE001
+        print(f"[memory] 注销清理失败：{type(exc).__name__}", flush=True)
+        raise HTTPException(
+            status_code=503, detail="记忆数据清理失败，账号未注销，请稍后再试"
+        ) from exc
     with db.cursor() as conn:
         conn.execute("DELETE FROM users WHERE id = ?", (user_id,))
     return {"ok": True}
