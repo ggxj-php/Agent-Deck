@@ -5,16 +5,21 @@
 `X-Memory-Action: 1`：跨站表单 / 简单请求带不了这个头，等于给 Cookie 鉴权再加一层
 CSRF 闸；同时响应一律 no-store，记忆内容别留在浏览器 / 代理缓存里。
 
+跨标签换账号也要安全：GET / 写成功的响应会带 `X-Memory-Scope`，它是登录 cookie 值的
+HMAC（只回摘要，不回原始 cookie）；写请求必须原样带回来，跟当前登录会话对不上
+（换了账号、旧标签页）就 412。这样「甲打开的弹窗点清空」不可能删到乙的数据。
+
 管理接口只回 snapshot（{enabled, revision, items:[{id, text}]}），不暴露向量和来源。
 别人的条目与「不存在」一律 404，不泄露 ID 归属。写操作全部返回最新 snapshot。
 """
+import hmac
 from typing import Annotated
 
 from fastapi import APIRouter, HTTPException, Path, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
-from .. import memory
+from .. import auth, memory
 
 router = APIRouter()
 
@@ -25,6 +30,8 @@ _NO_STORE = {
 }
 
 _ACTION_HEADER = "x-memory-action"
+_SCOPE_HEADER = "X-Memory-Scope"
+_SCOPE_KEY = b"taffy-memory-v1"
 
 
 class MemoryToggle(BaseModel):
@@ -54,9 +61,43 @@ def _require_action(request):
         )
 
 
-def _snapshot_response(data):
+def _login_token(request):
+    """当前登录 cookie 的原始值；只用来算 scope，绝不回给前端。"""
+    return request.cookies.get(auth.COOKIE_NAME) or ""
+
+
+def _scope_for(token):
+    """把登录会话映射成不可逆的 scope：换账号 / 换 token 就变，别人算不出来。"""
+    return hmac.new(token.encode("utf-8"), _SCOPE_KEY, "sha256").hexdigest()
+
+
+def _session_scope(request):
+    """没登录 / 没有登录 cookie 就没有 scope（401）。"""
+    token = _login_token(request)
+    if not token:
+        raise HTTPException(status_code=401, detail="登录会话无效")
+    return _scope_for(token)
+
+
+def _require_scope(request):
+    """写请求必须带回本次登录会话的 scope；缺失或不符（旧标签页）一律 412。"""
+    expected = _session_scope(request)
+    provided = (request.headers.get(_SCOPE_HEADER) or "").strip()
+    # 按字节做常数时间比较：头里混进非 ASCII 时 compare_digest(str) 会直接 TypeError
+    if not hmac.compare_digest(
+        expected.encode("ascii"), provided.encode("utf-8", "replace")
+    ):
+        raise HTTPException(
+            status_code=412, detail="登录会话已变化，请重新打开记忆管理"
+        )
+    return expected
+
+
+def _snapshot_response(data, scope):
     """写操作都返回最新 snapshot（dict）；统一挂 no-store。"""
-    return JSONResponse(content=data, headers=_NO_STORE)
+    headers = dict(_NO_STORE)
+    headers[_SCOPE_HEADER] = scope
+    return JSONResponse(content=data, headers=headers)
 
 
 def _error(exc, default_status=400):
@@ -75,7 +116,9 @@ def _error(exc, default_status=400):
 @router.get("/api/memory")
 def get_memory(request: Request):
     """当前账号的记忆快照（默认关、空列表）。"""
-    return _snapshot_response(memory.snapshot(_owner(request)))
+    owner = _owner(request)
+    scope = _session_scope(request)
+    return _snapshot_response(memory.snapshot(owner), scope)
 
 
 @router.put("/api/memory")
@@ -83,8 +126,9 @@ def put_memory(req: MemoryToggle, request: Request):
     """开关。打开后才允许自动保存与召回；关闭保留已有条目供管理。"""
     owner = _owner(request)
     _require_action(request)
+    scope = _require_scope(request)
     try:
-        return _snapshot_response(memory.set_enabled(owner, req.enabled))
+        return _snapshot_response(memory.set_enabled(owner, req.enabled), scope)
     except ValueError as exc:
         raise _error(exc) from exc
 
@@ -94,7 +138,8 @@ def clear_memory(request: Request):
     """清空条目，保留开关。"""
     owner = _owner(request)
     _require_action(request)
-    return _snapshot_response(memory.clear(owner))
+    scope = _require_scope(request)
+    return _snapshot_response(memory.clear(owner), scope)
 
 
 @router.patch("/api/memory/{item_id}")
@@ -106,8 +151,9 @@ def edit_memory_item(
     """修改一条记忆文本。"""
     owner = _owner(request)
     _require_action(request)
+    scope = _require_scope(request)
     try:
-        return _snapshot_response(memory.edit(owner, item_id, req.text))
+        return _snapshot_response(memory.edit(owner, item_id, req.text), scope)
     except (ValueError, KeyError) as exc:
         raise _error(exc) from exc
 
@@ -120,7 +166,8 @@ def delete_memory_item(
     """删除一条记忆。"""
     owner = _owner(request)
     _require_action(request)
+    scope = _require_scope(request)
     try:
-        return _snapshot_response(memory.remove(owner, item_id))
+        return _snapshot_response(memory.remove(owner, item_id), scope)
     except KeyError as exc:
         raise _error(exc) from exc

@@ -8,7 +8,10 @@ http://memory.test）：页面资源全部从磁盘读，/api/* 全部由测试�
 开启后按服务端快照刷新；写请求带 X-Memory-Action: 1；重复点击只写一次；失败有
 提示且可重试；关停时可查看/删除/清空但不能编辑；编辑、删除、清空都有二次确认；
 列表文本按纯文本渲染（不执行 HTML）；Esc 能关弹窗；360px 不横向溢出；换账号后
-重新打开不残留旧内容；memory.css 作用域只落在弹窗和侧栏入口上。
+重新打开不残留旧内容；写请求带回当前打开 GET 响应头里的 X-Memory-Scope，换账号
+后旧窗口拿旧 scope 写会被 412 拒绝并清掉旧内容关弹窗；切后台 / 卸载时清空并关闭；
+旧代次迟到的 412 不能误关新弹窗；原生 confirm 引起的失焦不会打断正常编辑；
+memory.css 作用域只落在弹窗和侧栏入口上。
 """
 import json
 import mimetypes
@@ -44,6 +47,11 @@ class FakeDeck:
         self.auto_save = []        # 开启时「服务端自动记下」的文本，验证成功刷新
         self.requests = []         # 记忆接口的请求：方法 / 路径 / 请求头 / JSON 体
         self.fail_next = set()     # 命中一次的 "METHOD path" 返回 500，验证可重试
+        self.fail_next_status = 500
+        self.hold = set()          # 命中时先扣住不响应，验证旧代次响应迟到的情况
+        self.held = []             # 扣住的 route，由用例稍后自己 fulfill
+        # 登录会话的 scope：GET 时随响应头下发，写请求必须原样带回，换了账号就变
+        self.session_scope = "scope-session-a"
 
     # ---------- 路由 ----------
 
@@ -57,6 +65,14 @@ class FakeDeck:
     def _asset(self, route, path):
         if path in ("", "/", "/index.html"):
             target = INDEX_HTML
+        elif path == "/login":
+            # app.js 对 401 会全局 location.replace('/login')，这里给个够用的登录页
+            route.fulfill(
+                status=200,
+                content_type="text/html; charset=utf-8",
+                body="<!doctype html><title>登录</title><p id='login'>请登录</p>",
+            )
+            return
         elif path.startswith("/static/"):
             target = (STATIC_DIR / path[len("/static/"):]).resolve()
             if not target.is_relative_to(STATIC_DIR):
@@ -87,25 +103,45 @@ class FakeDeck:
                 body = json.loads(request.post_data)
             except ValueError:
                 body = None
-        self.requests.append({
+        record = {
             "method": method,
             "path": path,
             "action": request.headers.get("x-memory-action", ""),
+            "scope": request.headers.get("x-memory-scope", ""),
             "body": body,
-        })
+            "status": None,
+        }
+        self.requests.append(record)
         key = method + " " + path
         if key in self.fail_next:
             self.fail_next.discard(key)
+            record["status"] = self.fail_next_status
             route.fulfill(
-                status=500,
+                status=self.fail_next_status,
                 content_type="application/json",
                 body=json.dumps({"detail": "服务器开小差了"}),
             )
             return
+        if key in self.hold:
+            self.held.append(route)
+            return
+        if method != "GET" and request.headers.get("x-memory-scope", "") != self.session_scope:
+            # 登录会话已经变了（换账号 / 旧标签页）：旧 scope 的写一律 412，数据不动
+            record["status"] = 412
+            route.fulfill(
+                status=412,
+                content_type="application/json",
+                body=json.dumps({"detail": "登录会话已变化，请重新打开"}),
+            )
+            return
         self._mutate(method, path, body)
+        record["status"] = 200
         route.fulfill(
             status=200,
-            content_type="application/json",
+            headers={
+                "Content-Type": "application/json",
+                "X-Memory-Scope": self.session_scope,
+            },
             body=json.dumps(self.snapshot(), ensure_ascii=False),
         )
 
@@ -401,10 +437,162 @@ def test_account_switch_reopen_has_no_stale_items(deck):
     # 不刷新页面，直接换成另一个账号的服务端数据再打开
     fake.enabled = False
     fake.items = [{"id": 21, "text": "乙账号的事实"}]
+    fake.session_scope = "scope-session-b"
     _open_memory(page)
     expect(page.locator("#memory-list")).to_contain_text("乙账号的事实")
     assert "甲账号的偏好" not in page.inner_text("#memory-list")
     assert len(fake.calls("GET")) == 2
+
+
+def test_writes_carry_scope_from_current_open(deck):
+    """写入必须带本次打开 GET 响应头里的 X-Memory-Scope（服务端据此绑定登录会话）。"""
+    page, fake = deck
+    fake.enabled = True
+    fake.items = [{"id": 3, "text": "猫叫糯米"}]
+    _open_memory(page)
+
+    dialogs = _accept_dialogs(page)
+    page.get_by_role("button", name="删除").first.click()
+    expect(page.locator("#memory-list")).not_to_contain_text("猫叫糯米")
+
+    writes = [call for call in fake.requests if call["method"] != "GET"]
+    assert writes, fake.requests
+    assert all(call["scope"] == fake.session_scope for call in writes)
+    assert all(call["action"] == "1" for call in writes)
+    assert len(dialogs) == 1
+
+
+def test_stale_scope_write_after_account_switch_is_rejected(deck):
+    """甲标签还开着弹窗时另一个标签换登录成乙：甲点清空不能删乙的数据。"""
+    page, fake = deck
+    fake.enabled = True
+    fake.items = [{"id": 11, "text": "甲账号的偏好"}]
+    _open_memory(page)
+    expect(page.locator("#memory-list")).to_contain_text("甲账号的偏好")
+
+    dialogs = _accept_dialogs(page)
+    # 服务端会话已经变成乙，旧弹窗手里还是甲打开时拿到的 scope
+    fake.session_scope = "scope-session-b"
+    fake.items = [{"id": 21, "text": "乙账号的事实"}]
+
+    page.get_by_role("button", name="清空全部").click()
+
+    # 旧窗口确实发了这一次 DELETE，但没有落到乙账号上；旧内容清掉、弹窗关掉、给出提示
+    expect(page.locator("#memory-dialog")).to_be_hidden()
+    assert fake.items == [{"id": 21, "text": "乙账号的事实"}]
+    deletes = fake.calls("DELETE")
+    assert [call["path"] for call in deletes] == ["/api/memory"]
+    assert deletes[0]["status"] == 412
+    assert page.evaluate("() => document.getElementById('memory-list').textContent") == ""
+    assert len(dialogs) == 2
+    assert "账号" in dialogs[1] or "登录" in dialogs[1]
+
+
+def test_401_on_open_redirects_to_login(deck):
+    """打开时登录已失效：app.js 的全局 fetch 拦截会直接跳 /login，不残留旧内容。"""
+    page, fake = deck
+    fake.items = [{"id": 31, "text": "过期会话的旧内容"}]
+    fake.fail_next = {"GET /api/memory"}
+    fake.fail_next_status = 401
+
+    if not page.evaluate(
+        "() => document.getElementById('sidebar').classList.contains('open')"
+    ):
+        page.click("#side-toggle")
+    page.click("#side-memory")
+
+    page.wait_for_url("**/login")
+    assert page.evaluate("() => document.getElementById('memory-dialog')") is None
+    assert "过期会话的旧内容" not in page.inner_text("body")
+
+
+def test_visibility_hidden_clears_and_closes(deck):
+    """切到别的标签页时主动清空并关闭，别把上一个账号的内容留在屏幕上。"""
+    page, fake = deck
+    fake.enabled = True
+    fake.items = [{"id": 5, "text": "甲账号的偏好"}]
+    _open_memory(page)
+    expect(page.locator("#memory-list")).to_contain_text("甲账号的偏好")
+
+    page.evaluate(
+        "() => {"
+        " Object.defineProperty(document, 'visibilityState',"
+        "   { configurable: true, get: () => 'hidden' });"
+        " document.dispatchEvent(new Event('visibilitychange'));"
+        " }"
+    )
+    expect(page.locator("#memory-dialog")).to_be_hidden()
+    assert page.evaluate("() => document.getElementById('memory-list').textContent") == ""
+
+
+def test_pagehide_clears_and_closes(deck):
+    page, fake = deck
+    fake.enabled = True
+    fake.items = [{"id": 7, "text": "甲账号的偏好"}]
+    _open_memory(page)
+
+    page.evaluate("() => window.dispatchEvent(new Event('pagehide'))")
+    expect(page.locator("#memory-dialog")).to_be_hidden()
+    assert page.evaluate("() => document.getElementById('memory-list').textContent") == ""
+
+
+def test_stale_412_does_not_close_the_reopened_dialog(deck):
+    """旧代次迟到的 412 只能作废自己：不能关掉 / 清掉重新打开后的新弹窗。"""
+    page, fake = deck
+    fake.enabled = True
+    fake.items = [{"id": 11, "text": "甲账号的偏好"}]
+    _open_memory(page)
+    _accept_dialogs(page)
+
+    fake.hold = {"DELETE /api/memory"}          # 扣住甲的清空请求，先不响应
+    page.get_by_role("button", name="清空全部").click()
+    expect(page.locator("#memory-dialog")).to_have_attribute("data-state", "saving")
+
+    # 关掉再打开：新一次打开有自己的代次；服务端已经是乙账号的数据
+    fake.enabled = False
+    fake.items = [{"id": 21, "text": "乙账号的事实"}]
+    fake.session_scope = "scope-session-b"
+    page.keyboard.press("Escape")
+    expect(page.locator("#memory-dialog")).to_be_hidden()
+    _open_memory(page)
+    expect(page.locator("#memory-list")).to_contain_text("乙账号的事实")
+
+    # 旧请求的 412 现在才到：新弹窗必须原样开着
+    fake.held.pop(0).fulfill(
+        status=412,
+        content_type="application/json",
+        body=json.dumps({"detail": "登录会话已变化，请重新打开"}),
+    )
+    page.wait_for_timeout(200)
+    expect(page.locator("#memory-dialog")).to_be_visible()
+    assert "乙账号的事实" in page.inner_text("#memory-list")
+    assert fake.items == [{"id": 21, "text": "乙账号的事实"}]
+
+
+def test_confirm_blur_does_not_cancel_edit(deck):
+    """原生 confirm 弹起时可能顺带一个 blur：不能因此打断正常编辑。"""
+    page, fake = deck
+    fake.enabled = True
+    fake.items = [{"id": 5, "text": "喜欢猫"}]
+    _open_memory(page)
+    _accept_dialogs(page)
+
+    page.evaluate(
+        "() => {"
+        " const real = window.confirm;"
+        " window.confirm = function (message) {"
+        "   window.dispatchEvent(new Event('blur'));"
+        "   return real.call(window, message);"
+        " };"
+        " }"
+    )
+    page.get_by_role("button", name="编辑").click()
+    page.locator("#memory-list textarea").fill("喜欢在下午写代码")
+    page.get_by_role("button", name="保存").click()
+
+    expect(page.locator("#memory-list")).to_contain_text("喜欢在下午写代码")
+    expect(page.locator("#memory-dialog")).to_be_visible()
+    assert len(fake.calls("PATCH")) == 1
 
 
 def test_mobile_360_layout_does_not_overflow(deck):

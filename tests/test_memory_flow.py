@@ -13,6 +13,7 @@
 全部用例只碰临时库和假模型：不连真实 BGE、不访问外部网络。
 """
 import asyncio
+import hmac
 import importlib.util
 import json
 import os
@@ -126,6 +127,14 @@ _TOKEN_USERS = {
     "tok-b": {"id": 2, "name": "乙", "is_admin": 0},
 }
 
+_SCOPE_KEY = b"taffy-memory-v1"
+_SCOPE_HEADER = "x-memory-scope"
+
+
+def _scope_for(token):
+    """跟实现一致：登录 cookie 值的 HMAC；只有当前会话能算出 / 拿到它。"""
+    return hmac.new(token.encode("utf-8"), _SCOPE_KEY, "sha256").hexdigest()
+
 
 @pytest.fixture
 def rest(monkeypatch, tmp_path):
@@ -135,7 +144,25 @@ def rest(monkeypatch, tmp_path):
     monkeypatch.setattr(web_app.auth, "resolve_token", lambda token: _TOKEN_USERS.get(token))
     monkeypatch.setattr(web_app.auth, "is_banned", lambda user: False)
 
-    def call(method, path, user="tok-a", payload=None, action=True, query=""):
+    scopes = {}
+
+    def _scope_of_user(user):
+        """模拟真实前端：写之前先 GET 一次，从响应头里取本次打开要用的 scope。"""
+        if user is None:
+            return None
+        cached = scopes.get(user)
+        if cached:
+            return cached
+        status, headers, _raw = _asgi_call(
+            "GET", "/api/memory", {"cookie": f"{auth.COOKIE_NAME}={user}"}
+        )
+        value = headers.get(_SCOPE_HEADER) if status == 200 else None
+        if value:
+            scopes[user] = value
+        return value
+
+    def call(method, path, user="tok-a", payload=None, action=True, query="", scope="auto"):
+        """scope="auto"：用该账号最近一次 GET 响应头里的值；None：故意不带。"""
         headers = {}
         if user is not None:
             headers["cookie"] = f"{auth.COOKIE_NAME}={user}"
@@ -143,6 +170,10 @@ def rest(monkeypatch, tmp_path):
             headers["content-type"] = "application/json"
         if action and method != "GET":
             headers["x-memory-action"] = "1"
+        if method != "GET":
+            value = _scope_of_user(user) if scope == "auto" else scope
+            if value:
+                headers[_SCOPE_HEADER] = value
         body = json.dumps(payload).encode("utf-8") if payload is not None else b""
         status, response_headers, raw = _asgi_call(method, path + query, headers, body)
         data = json.loads(raw) if raw else None
@@ -314,6 +345,115 @@ def test_管理接口不返回向量和来源(rest):
     assert status == 200
     assert set(data) == {"enabled", "revision", "items"}
     assert set(data["items"][0]) == {"id", "text"}
+
+
+# ---------------- 登录会话绑定：X-Memory-Scope ----------------
+
+
+def test_GET响应头带会话scope且不暴露原始token(rest):
+    status, headers, _data = rest("GET", "/api/memory")
+    assert status == 200
+    scope = headers.get(_SCOPE_HEADER)
+    assert scope == _scope_for("tok-a")
+    assert len(scope) == 64
+    assert "tok-a" not in scope                 # 只回 HMAC，不回登录 cookie 原文
+
+    _status, headers_b, _data = rest("GET", "/api/memory", user="tok-b")
+    assert headers_b.get(_SCOPE_HEADER) == _scope_for("tok-b")
+    assert headers_b.get(_SCOPE_HEADER) != scope
+
+
+def test_写成功响应也带会话scope(rest):
+    status, headers, _data = rest("PUT", "/api/memory", payload={"enabled": True})
+    assert status == 200
+    assert headers.get(_SCOPE_HEADER) == _scope_for("tok-a")
+    assert "no-store" in headers.get("cache-control", "")
+
+
+@pytest.mark.parametrize("method,path,payload", [
+    ("PUT", "/api/memory", {"enabled": True}),
+    ("DELETE", "/api/memory", None),
+    ("PATCH", "/api/memory/1", {"text": "新内容"}),
+    ("DELETE", "/api/memory/1", None),
+])
+def test_写请求缺会话scope返回412(rest, method, path, payload):
+    status, _headers, _data = rest(method, path, payload=payload, scope=None)
+    assert status == 412
+
+
+@pytest.mark.parametrize("method,path,payload", [
+    ("PUT", "/api/memory", {"enabled": True}),
+    ("DELETE", "/api/memory", None),
+    ("PATCH", "/api/memory/1", {"text": "新内容"}),
+    ("DELETE", "/api/memory/1", None),
+])
+def test_写请求scope不符返回412(rest, method, path, payload):
+    status, _headers, _data = rest(
+        method, path, payload=payload, scope=_scope_for("tok-a") + "0"
+    )
+    assert status == 412
+
+
+def test_scope头不是十六进制也按不符412而不是500(rest):
+    """compare_digest 走字节：乱填 / 非 ASCII 的 scope 只能得到 412。"""
+    status, _headers, _data = rest(
+        "PUT", "/api/memory", payload={"enabled": True}, scope="é"
+    )
+    assert status == 412
+    assert memory.snapshot(1)["enabled"] is False
+
+
+def test_未登录写记忆一律401(rest):
+    for method, path, payload in (
+        ("PUT", "/api/memory", {"enabled": True}),
+        ("DELETE", "/api/memory", None),
+    ):
+        status, _headers, _data = rest(method, path, user=None, payload=payload)
+        assert status == 401
+
+
+def test_换账号后旧窗口持旧scope写不进任何数据(rest):
+    """真实跨标签场景：cookie 已经是乙，甲标签还拿着甲打开时的 scope。"""
+    _enable(1)
+    _save(1, "我喜欢喝咖啡", "我喜欢喝咖啡")
+    item_id = memory.snapshot(1)["items"][0]["id"]
+    old_scope = _scope_for("tok-a")
+
+    assert rest(
+        "PUT", "/api/memory", user="tok-b",
+        payload={"enabled": False}, scope=old_scope,
+    )[0] == 412
+    assert rest(
+        "PATCH", f"/api/memory/{item_id}", user="tok-b",
+        payload={"text": "改掉"}, scope=old_scope,
+    )[0] == 412
+    assert rest(
+        "DELETE", f"/api/memory/{item_id}", user="tok-b", scope=old_scope
+    )[0] == 412
+    assert rest(
+        "DELETE", "/api/memory", user="tok-b", scope=old_scope
+    )[0] == 412
+
+    # 甲的记忆和开关原样保留，乙的库也没被碰
+    assert memory.snapshot(1)["enabled"] is True
+    assert [item["text"] for item in memory.snapshot(1)["items"]] == ["我喜欢喝咖啡"]
+    assert memory.snapshot(2)["items"] == []
+
+
+def test_换账号后新scope只操作本账号(rest):
+    _enable(1)
+    _save(1, "我喜欢喝咖啡", "我喜欢喝咖啡")
+
+    _status, headers_b, _data = rest("GET", "/api/memory", user="tok-b")
+    scope_b = headers_b[_SCOPE_HEADER]
+    status, _headers, data = rest(
+        "PUT", "/api/memory", user="tok-b", payload={"enabled": True}, scope=scope_b
+    )
+    assert status == 200
+    assert data["enabled"] is True
+    assert data["items"] == []
+    assert memory.snapshot(1)["enabled"] is True
+    assert [item["text"] for item in memory.snapshot(1)["items"]] == ["我喜欢喝咖啡"]
 
 
 # ---------------- 账号注销：purge ----------------

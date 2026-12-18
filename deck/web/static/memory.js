@@ -5,6 +5,14 @@
  * 因为「代次」对不上被丢掉）。所有写请求都带 X-Memory-Action: 1，并共用一把 busy
  * 锁：请求没回来之前重复点击直接忽略，避免连点写出两次。
  *
+ * 登录会话绑定：打开 / GET 时从响应头取 X-Memory-Scope，之后所有写都原样带回去。
+ * 服务端发现 scope 跟当前登录会话对不上（换账号、另一个标签页换了登录）会回 412；
+ * 遇到 412 / 401 就清掉本地旧内容、关掉弹窗并提示（只认当前这次打开的响应，
+ * 旧代次迟到的 412 不能误关新弹窗）。切到后台 / 切标签页（visibilitychange hidden）
+ * 或离开页面（pagehide）时也主动清空并关闭，不让上一个账号的内容留在界面上。
+ * 二次确认一律用浏览器原生 confirm，不自己造对话框，也不把 confirm 引起的失焦
+ * 当作换账号。
+ *
  * 关停状态下只开放查看 / 删除 / 清空，编辑按钮不渲染（服务端也会 409 拒绝）。
  */
 (function () {
@@ -13,6 +21,7 @@
   const MAX_TEXT = 160;
   const MAX_ITEMS = 200;
   const ACTION_HEADER = 'X-Memory-Action';
+  const SCOPE_HEADER = 'X-Memory-Scope';   // 登录会话摘要：GET 下发、写请求带回
 
   const dialog = document.getElementById('memory-dialog');
   const opener = document.getElementById('side-memory');
@@ -27,10 +36,11 @@
   const countEl = document.getElementById('memory-count');
   const statusEl = document.getElementById('memory-status');
 
-  let snapshot = null;   // 服务端最近一次快照 {enabled, revision, items}
-  let editingId = null;  // 正在编辑的条目 id
-  let busy = false;      // 有写请求在飞：忽略重复点击
-  let generation = 0;    // 打开代次：重新打开 / 换账号后旧响应一律作废
+  let snapshot = null;        // 服务端最近一次快照 {enabled, revision, items}
+  let editingId = null;       // 正在编辑的条目 id
+  let busy = false;           // 有写请求在飞：忽略重复点击
+  let generation = 0;         // 打开代次：重新打开 / 换账号后旧响应一律作废
+  let scope = null;           // 本次打开 GET 响应头里的会话 scope，写请求要带回
 
   function setStatus(message, kind) {
     statusEl.textContent = message || '';
@@ -43,9 +53,14 @@
     const init = Object.assign({ credentials: 'same-origin', cache: 'no-store' }, options || {});
     const method = String(init.method || 'GET').toUpperCase();
     init.headers = Object.assign({}, init.headers || {});
-    if (method !== 'GET') init.headers[ACTION_HEADER] = '1';
+    if (method !== 'GET') {
+      init.headers[ACTION_HEADER] = '1';
+      if (scope) init.headers[SCOPE_HEADER] = scope;   // 只在打开时 GET 拿到，之后所有写共用
+    }
     if (init.body) init.headers['Content-Type'] = 'application/json';
     return fetch(path, init).then(function (resp) {
+      // 只有当前这次打开（代次对得上）的 GET 响应才有资格更新 scope；旧响应一律作废
+      const responseScope = resp.headers.get(SCOPE_HEADER) || '';
       return resp.text().then(function (raw) {
         let data = null;
         try {
@@ -55,9 +70,11 @@
         }
         if (!resp.ok) {
           const detail = data && data.detail ? String(data.detail) : '';
-          throw new Error(detail || '请求失败（' + resp.status + '）');
+          const error = new Error(detail || '请求失败（' + resp.status + '）');
+          error.status = resp.status;
+          throw error;
         }
-        return data;
+        return { data: data, scope: responseScope };
       });
     });
   }
@@ -95,7 +112,10 @@
       }));
       row.appendChild(input);
       row.appendChild(actions);
-      setTimeout(function () { input.focus(); }, 0);
+      // 只有这次打开还作数时才聚焦：旧响应 / 换账号后别去抢焦点
+      setTimeout(function () {
+        if (dialog.open && editingId === item.id) input.focus();
+      }, 0);
       return row;
     }
 
@@ -145,25 +165,11 @@
     render();
   }
 
-  function load(gen) {
-    dialog.dataset.state = 'loading';
-    api('/api/memory').then(function (data) {
-      if (gen !== generation) return;
-      apply(data);
-      setStatus('');
-      dialog.dataset.state = 'ready';
-    }).catch(function (err) {
-      if (gen !== generation) return;
-      dialog.dataset.state = 'error';
-      setStatus('加载失败：' + err.message + '，关掉再点「我的记忆」可以重试', 'error');
-    });
-  }
-
-  function open() {
-    generation += 1;   // 新一代：上一次打开（可能还是别的账号）的响应全部作废
-    busy = false;
-    editingId = null;
+  function clearLocalState() {
     snapshot = null;
+    editingId = null;
+    busy = false;
+    scope = null;
     listEl.textContent = '';
     emptyEl.hidden = true;
     countEl.textContent = '0 / ' + MAX_ITEMS;
@@ -173,6 +179,61 @@
     clearBtn.hidden = true;
     clearBtn.disabled = true;
     setStatus('');
+    dialog.dataset.state = 'closed';
+  }
+
+  // 旧内容一个字段都不留：换账号 / 失焦 / 卸载时都走这里
+  function dropSession() {
+    generation += 1;      // 作废还在飞的旧响应，别让它们把内容又画回来
+    clearLocalState();
+    if (dialog.open) dialog.close();
+  }
+
+  function isSessionError(error) {
+    return !!error && (error.status === 401 || error.status === 412);
+  }
+
+  function sessionExpired(error) {
+    dropSession();
+    window.alert(
+      error && error.status === 412
+        ? '登录账号已变化，已关闭「我的记忆」并清除旧内容。请重新打开。'
+        : '登录状态已失效，已关闭「我的记忆」。请重新登录后再打开。'
+    );
+  }
+
+  function onVisibilityChange() {
+    if (document.visibilityState === 'hidden') {
+      dropSession();
+    }
+  }
+
+  function onPageHide() {
+    dropSession();
+  }
+
+  function load(gen) {
+    dialog.dataset.state = 'loading';
+    api('/api/memory').then(function (result) {
+      if (gen !== generation) return;        // 旧一次打开 / 旧账号的响应，丢掉
+      if (result.scope) scope = result.scope;   // 本次打开的 scope，后面所有写都用它
+      apply(result.data);
+      setStatus('');
+      dialog.dataset.state = 'ready';
+    }).catch(function (err) {
+      if (gen !== generation) return;
+      if (isSessionError(err)) {
+        sessionExpired(err);
+        return;
+      }
+      dialog.dataset.state = 'error';
+      setStatus('加载失败：' + err.message + '，关掉再点「我的记忆」可以重试', 'error');
+    });
+  }
+
+  function open() {
+    generation += 1;   // 新一代：上一次打开（可能还是别的账号）的响应全部作废
+    clearLocalState();
     if (!dialog.open) dialog.showModal();
     load(generation);
   }
@@ -181,7 +242,7 @@
     // 快照还没到（首屏加载中 / 加载失败）就先不写：避免拿着「猜的」开关状态去 PUT
     if (busy || !snapshot) return;
     const gen = generation;
-    const next = !(snapshot && snapshot.enabled);
+    const next = !snapshot.enabled;
     busy = true;
     toggleBtn.setAttribute('aria-busy', 'true');
     dialog.dataset.state = 'saving';
@@ -189,13 +250,17 @@
     api('/api/memory', {
       method: 'PUT',
       body: JSON.stringify({ enabled: next }),
-    }).then(function (data) {
+    }).then(function (result) {
       if (gen !== generation) return;
-      apply(data);
+      apply(result.data);
       setStatus(next ? '已开启：之后新发的偏好和事实才会被记下来' : '已关闭：记忆保留，但不再用于对话', 'ok');
       dialog.dataset.state = 'ready';
     }).catch(function (err) {
       if (gen !== generation) return;
+      if (isSessionError(err)) {
+        sessionExpired(err);
+        return;
+      }
       setStatus('保存失败：' + err.message + '，可以再点一次重试', 'error');
       dialog.dataset.state = 'ready';
     }).finally(function () {
@@ -224,13 +289,17 @@
     api('/api/memory/' + encodeURIComponent(itemId), {
       method: 'PATCH',
       body: JSON.stringify({ text: text }),
-    }).then(function (data) {
+    }).then(function (result) {
       if (gen !== generation) return;
-      apply(data);
+      apply(result.data);
       setStatus('已保存', 'ok');
       dialog.dataset.state = 'ready';
     }).catch(function (err) {
       if (gen !== generation) return;
+      if (isSessionError(err)) {
+        sessionExpired(err);
+        return;
+      }
       // 输入框还在原地，用户点「保存」就能重试
       setStatus('保存失败：' + err.message + '，可以再点一次重试', 'error');
       dialog.dataset.state = 'ready';
@@ -249,13 +318,17 @@
     setStatus('删除中…');
     api('/api/memory/' + encodeURIComponent(itemId), {
       method: 'DELETE',
-    }).then(function (data) {
+    }).then(function (result) {
       if (gen !== generation) return;
-      apply(data);
+      apply(result.data);
       setStatus('已删除', 'ok');
       dialog.dataset.state = 'ready';
     }).catch(function (err) {
       if (gen !== generation) return;
+      if (isSessionError(err)) {
+        sessionExpired(err);
+        return;
+      }
       setStatus('删除失败：' + err.message + '，可以再点一次重试', 'error');
       dialog.dataset.state = 'ready';
     }).finally(function () {
@@ -273,13 +346,17 @@
     setStatus('清空中…');
     api('/api/memory', {
       method: 'DELETE',
-    }).then(function (data) {
+    }).then(function (result) {
       if (gen !== generation) return;
-      apply(data);
+      apply(result.data);
       setStatus('已清空全部记忆', 'ok');
       dialog.dataset.state = 'ready';
     }).catch(function (err) {
       if (gen !== generation) return;
+      if (isSessionError(err)) {
+        sessionExpired(err);
+        return;
+      }
       setStatus('清空失败：' + err.message + '，可以再点一次重试', 'error');
       dialog.dataset.state = 'ready';
     }).finally(function () {
@@ -296,4 +373,7 @@
   dialog.addEventListener('click', function (event) {
     if (event.target === dialog) dialog.close();
   });
+  // 切标签页 / 切后台 / 离开页面：旧账号的内容一律不留在界面上
+  window.addEventListener('pagehide', onPageHide);
+  document.addEventListener('visibilitychange', onVisibilityChange);
 })();
