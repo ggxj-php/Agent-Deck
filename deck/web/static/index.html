@@ -9,6 +9,7 @@
 <link rel="icon" href="/static/avatar.jpg">
 <link rel="stylesheet" href="/static/vendor/highlight.css">
 <link rel="stylesheet" href="/static/style.css?v=20261209-inline-deliverable">
+<link rel="stylesheet" href="/static/memory.css?v=20261219-memory">
 <link rel="preload" href="/static/app.js?v=20261213-mathfix4" as="script">
 <link rel="preload" href="/static/ui-text.js" as="script">
 </head>
@@ -26,6 +27,7 @@
   </div>
   <button type="button" class="side-new" id="side-new">＋ 新会话</button>
   <a class="side-videos" id="side-videos" href="/videos">🎬 我的视频</a>
+  <button type="button" class="side-videos side-memory" id="side-memory">🧠 我的记忆</button>
   <a class="side-admin" id="side-admin" href="/admin" hidden>⚙ 管理员后台</a>
   <div class="side-list" id="side-list"></div>
   <div class="side-foot">
@@ -184,6 +186,35 @@
   </div>
 </div>
 
+<!-- 我的记忆：侧栏入口在「我的视频」下面；开关 + 列表管理只走 /api/memory -->
+<dialog class="memory-dialog" id="memory-dialog" aria-labelledby="memory-title">
+  <div class="memory-box">
+    <div class="memory-head">
+      <h2 class="memory-title" id="memory-title">我的记忆</h2>
+      <button type="button" class="memory-close" id="memory-close" aria-label="关闭">×</button>
+    </div>
+    <p class="memory-hint" id="memory-hint">
+      开启后仅自动记录你之后新发出的偏好和事实，单条最多 160 字、最多保留 200 条；
+      过滤后的查询片段和记忆会加密发送至自有向量服务用于检索。关闭后记忆保留，但不再用于对话。
+      删除单条和「清空全部」都会真正删除、无法恢复。
+    </p>
+    <div class="memory-switch-row">
+      <button type="button" class="memory-switch" id="memory-toggle" role="switch"
+              aria-checked="false" aria-label="自动记忆开关">
+        <span class="memory-switch-track" aria-hidden="true"><span class="memory-switch-knob"></span></span>
+        <span class="memory-switch-text" id="memory-toggle-text">已关闭</span>
+      </button>
+      <span class="memory-count" id="memory-count">0 / 200</span>
+    </div>
+    <p class="memory-status" id="memory-status" role="status" aria-live="polite" hidden></p>
+    <div class="memory-list" id="memory-list"></div>
+    <p class="memory-empty" id="memory-empty" hidden>还没有记忆。开启后，你在聊天里说的偏好和事实会被自动记下来。</p>
+    <div class="memory-foot">
+      <button type="button" class="memory-clear" id="memory-clear" hidden>清空全部</button>
+    </div>
+  </div>
+</dialog>
+
 <script src="/static/vendor/marked.min.js"></script>
 <script src="/static/vendor/highlight.min.js"></script>
 <script src="/static/vendor/purify.min.js"></script>
@@ -206,6 +237,7 @@ window.MathJax = {
 </script>
 <script src="/static/ui-text.js"></script>
 <script src="/static/app.js?v=20261213-mathfix4"></script>
+<script src="/static/memory.js?v=20261219-memory"></script>
 <script defer src="/static/vendor/mathjax/tex-svg.js"></script>
 </body>
 </html>
