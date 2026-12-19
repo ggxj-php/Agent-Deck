@@ -751,62 +751,122 @@
       <!-- ---------- 向量模型 ---------- -->
       <section class="view" data-view="embed" hidden>
         <div class="card">
-          <h2>向量模型（知识库检索用，可选）</h2>
-          <label class="switch">
-            <input type="checkbox" id="embed-enabled">
-            <span>启用向量检索（关掉就只用「原查询词 + 英文检索词」两路，不花钱）</span>
-          </label>
-          <p class="hint" id="embed-switch-state"></p>
-          <label>模型
-            <input id="embed-model" placeholder="text-embedding-v4" autocomplete="off">
-          </label>
-          <label>接口地址
-            <input id="embed-base" placeholder="https://dashscope.aliyuncs.com/compatible-mode/v1"
-                   autocomplete="off">
-          </label>
-          <label>Key
-            <input type="password" id="embed-key" placeholder="留空不改动；填了就覆盖"
-                   autocomplete="new-password">
-          </label>
-          <label>单条输入上限（token，留空或填 0 = 自动探测）
-            <input id="embed-max-tokens" inputmode="numeric" autocomplete="off"
-                   placeholder="自动探测">
-          </label>
+          <h2>向量模型（知识库检索）</h2>
+
+          <!-- 当前生效的向量后端：后端实时取值，本地 / 远程 / 未启用都走同一块自适应展示 -->
+          <div id="embed-effective" hidden>
+            <p class="hint" id="embed-effective-state"></p>
+            <label>向量后端
+              <input id="embed-eff-backend" readonly autocomplete="off">
+            </label>
+            <label>模型
+              <input id="embed-eff-model" readonly autocomplete="off">
+            </label>
+            <label>接口地址
+              <input id="embed-eff-base" readonly autocomplete="off">
+            </label>
+            <label>维度
+              <input id="embed-eff-dim" readonly autocomplete="off">
+            </label>
+            <label>向量指纹
+              <input id="embed-eff-fingerprint" readonly autocomplete="off">
+            </label>
+            <p class="hint" id="embed-effective-note"></p>
+          </div>
+
+          <!-- 向量后端选择：本机 / 云端；模型和接口字段随当前选择自适应显示 -->
+          <div id="embed-backend-row">
+            <label>向量后端
+              <select id="embed-backend">
+                <option value="local">本机向量服务（OpenAI 兼容接口）</option>
+                <option value="remote">远程云端向量模型（OpenAI 兼容接口）</option>
+              </select>
+            </label>
+            <p class="hint" id="embed-backend-state"></p>
+            <div id="embed-local-fields" hidden>
+              <label>模型
+                <input id="embed-local-model" readonly autocomplete="off">
+              </label>
+              <label>接口地址
+                <input id="embed-local-base" readonly autocomplete="off">
+              </label>
+              <label>维度
+                <input id="embed-local-dim" readonly autocomplete="off">
+              </label>
+              <label>向量指纹
+                <input id="embed-local-fingerprint" readonly autocomplete="off">
+              </label>
+              <p class="hint">
+                本机向量服务通过回环隧道访问，兼容 OpenAI 的 <code>/embeddings</code> 接口；
+                模型 / 接口 / 维度由服务端环境配置提供，这里实时读取、只读展示。
+                要换成云端模型，把向量后端切到「远程云端向量模型」并填写远程配置；
+                本机模式下不使用远程 Key，也不产生远程 embedding 调用。
+              </p>
+            </div>
+          </div>
+
+          <div id="embed-remote-fields" hidden>
+            <label class="switch">
+              <input type="checkbox" id="embed-enabled">
+              <span>启用向量检索（关掉就只用「原查询词 + 英文检索词」两路，不花钱）</span>
+            </label>
+            <p class="hint" id="embed-switch-state"></p>
+            <label>模型
+              <input id="embed-model" placeholder="text-embedding-v4" autocomplete="off">
+            </label>
+            <label>接口地址
+              <input id="embed-base" placeholder="https://dashscope.aliyuncs.com/compatible-mode/v1"
+                     autocomplete="off">
+            </label>
+            <label>Key
+              <input type="password" id="embed-key" placeholder="留空不改动；填了就覆盖"
+                     autocomplete="new-password">
+            </label>
+            <label>单条输入上限（token，留空或填 0 = 自动探测）
+              <input id="embed-max-tokens" inputmode="numeric" autocomplete="off"
+                     placeholder="自动探测">
+            </label>
+            <p class="hint" id="embed-state"></p>
+            <p class="hint">
+              这是给知识库检索用的，跟上面聊天 / 图片那两套没关系。<br>
+              检索是三路一起用的：<b>原查询词匹配</b>管精确词（STM32F103、I2C、IEEE754 这种）；
+              <b>英文检索词</b>会把中文问题翻成英文关键词去查英文教材（用上面那个「检索翻译模型」）；
+              <b>向量</b>管语义——换个说法、近义表达只有它认得出。<br>
+              前两路不要钱，所以这一路留空也能用，配上只是更准。<br>
+              上面的「启用向量检索」开关是总闸：关掉就彻底不用这一路（连配好的 key 也不调）；
+              开着但模型 / 地址 / key 没配齐，一样用不了。<br>
+              任何 OpenAI 兼容的 <code>/embeddings</code> 接口都能用。<br>
+              索引维度按 <code>EMBED_DIM</code> 校验（当前 <span id="embed-dim">?</span> 维），
+              对不上会直接报错。<b>改完要重启服务才生效</b>（开关也算），而且会重新向量化一遍全库。<br>
+              <b>「单条输入上限」是给小块模型的</b>：分块本来是按字数切的（500 字），跟你这个
+              向量模型能吃多长没关系。中文 500 字差不多 400~600 token，碰上 512 / 256 / 128
+              窗口的小模型就会超——轻则被它静默截断（块尾巴永远搜不到、还不报错），重则整个
+              接口 400、向量那一路直接关掉。留空就<b>自动探测</b>一次（发两条比它自己报的用量，
+              探得出来按它收口，探不出来按不限），也可以自己填。改了得重建索引，下面会显示用了多少。
+            </p>
+            <p class="hint">
+              <b>怎么算建好了</b>：上面那行写到「<b>全部 N 块都带向量 —— 向量检索已生效</b>」就是成了。
+              还在建的时候会显示进度（文件 x/y、已切多少块、已算多少块向量、当前在处理哪个文件、
+              发了多少次请求 / 重试多少次）。<br>
+              中途被限流掐断会写明「还有 N 块没有」，<b>重启服务会接着没算完的往下走</b>——
+              已经算好的文件都在 <code>.cache/</code> 里，不会重来、也不白花第二遍钱。
+              限流（429）本身会自己多试几次：优先听接口的 <code>Retry-After</code>，
+              没给就 1.5 秒起指数退避（最多等 60 秒），普通失败试 3 次、限流试 6 次。<br>
+              <b>建库慢不慢，基本看对方接口的脸色</b>：全库 8.5 万块，一次带 64 行就是 1328
+              次请求，接口一次要几秒到几十秒，全程就是几十分钟到十几个小时。嫌慢可以在
+              <code>.env</code> 里调 <code>EMBED_BATCH</code>（一次带几行，默认 64，接口嫌多会自动砍半）、
+              <code>EMBED_WORKERS</code>（并发几路，默认 8，被限流就调小）、
+              <code>EMBED_TIMEOUT</code>（单次等几秒，默认 60）。上面那行会写出<b>已经跑了多久、多少块/秒</b>，
+              照着这个数就能判断是接口慢还是自己这边慢。
+            </p>
+          </div>
+
           <button type="button" id="save-embed">保存向量模型</button>
-          <p class="hint" id="embed-state"></p>
-          <p class="hint">
-            这是给知识库检索用的，跟上面聊天 / 图片那两套没关系。<br>
-            检索是三路一起用的：<b>原查询词匹配</b>管精确词（STM32F103、I2C、IEEE754 这种）；
-            <b>英文检索词</b>会把中文问题翻成英文关键词去查英文教材（用上面那个「检索翻译模型」）；
-            <b>向量</b>管语义——换个说法、近义表达只有它认得出。<br>
-            前两路不要钱，所以这一路留空也能用，配上只是更准。<br>
-            最上面那个开关是总闸：关掉就彻底不用这一路（连配好的 key 也不调）；
-            开着但模型 / 地址 / key 没配齐，一样用不了。<br>
-            任何 OpenAI 兼容的 <code>/embeddings</code> 接口都能用。<br>
-            索引维度按 <code>EMBED_DIM</code> 校验（当前 <span id="embed-dim">?</span> 维），
-            对不上会直接报错。<b>改完要重启服务才生效</b>（开关也算），而且会重新向量化一遍全库。<br>
-            <b>「单条输入上限」是给小块模型的</b>：分块本来是按字数切的（500 字），跟你这个
-            向量模型能吃多长没关系。中文 500 字差不多 400~600 token，碰上 512 / 256 / 128
-            窗口的小模型就会超——轻则被它静默截断（块尾巴永远搜不到、还不报错），重则整个
-            接口 400、向量那一路直接关掉。留空就<b>自动探测</b>一次（发两条比它自己报的用量，
-            探得出来按它收口，探不出来按不限），也可以自己填。改了得重建索引，下面会显示用了多少。
+          <p class="hint" id="embed-save-note">
+            保存后需要重启服务并重建索引才生效。切换本机 / 远程后端或更换模型、维度时，
+            向量空间不同，首次会按新配置重新构建向量。
           </p>
           <p class="hint">向量库状态（每 5 秒自动刷新）：<span id="kb-status">还没开始建…</span></p>
-          <p class="hint">
-            <b>怎么算建好了</b>：上面那行写到「<b>全部 N 块都带向量 —— 向量检索已生效</b>」就是成了。
-            还在建的时候会显示进度（文件 x/y、已切多少块、已算多少块向量、当前在处理哪个文件、
-            发了多少次请求 / 重试多少次）。<br>
-            中途被限流掐断会写明「还有 N 块没有」，<b>重启服务会接着没算完的往下走</b>——
-            已经算好的文件都在 <code>.cache/</code> 里，不会重来、也不白花第二遍钱。
-            限流（429）本身会自己多试几次：优先听接口的 <code>Retry-After</code>，
-            没给就 1.5 秒起指数退避（最多等 60 秒），普通失败试 3 次、限流试 6 次。<br>
-            <b>建库慢不慢，基本看对方接口的脸色</b>：全库 8.5 万块，一次带 64 行就是 1328
-            次请求，接口一次要几秒到几十秒，全程就是几十分钟到十几个小时。嫌慢可以在
-            <code>.env</code> 里调 <code>EMBED_BATCH</code>（一次带几行，默认 64，接口嫌多会自动砍半）、
-            <code>EMBED_WORKERS</code>（并发几路，默认 8，被限流就调小）、
-            <code>EMBED_TIMEOUT</code>（单次等几秒，默认 60）。上面那行会写出<b>已经跑了多久、多少块/秒</b>，
-            照着这个数就能判断是接口慢还是自己这边慢。
-          </p>
         </div>
       </section>
 
@@ -976,6 +1036,6 @@
 </div>
 
 <script src="/static/ui-text.js"></script>
-<script src="/static/admin.js"></script>
+<script src="/static/admin.js?v=20261219-embed-effective"></script>
 </body>
 </html>

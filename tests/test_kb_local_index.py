@@ -127,6 +127,24 @@ def test_local_build_uses_pure_word_cache_and_float32_matrix(tmp_path, monkeypat
     assert all("vectors" not in entry for entry in cache["files"].values())
 
 
+def test_admin_remote_backend_overrides_configured_local_db(tmp_path, monkeypatch):
+    """后台选远程云端后，即使本机向量库环境变量还在，索引也真正走远程那一套。"""
+    _prepare_build(tmp_path, monkeypatch)
+    _enable_local(monkeypatch, tmp_path, np.stack([_basis(0)]), 0)
+    _enable_provider(monkeypatch)
+    monkeypatch.setattr(kb_index.settings, "embed_backend", lambda: "remote")
+
+    kb = kb_index.KnowledgeBase()
+    assert kb.build() == 1
+
+    assert kb.local is False
+    assert kb._vector is not None
+    assert kb.vector_count() == 1
+    cache = _cache()
+    assert cache["embed"] == "remote-sig"
+    assert all("vectors" in entry for entry in cache["files"].values())
+
+
 def test_local_build_with_unverified_db_still_searches_words(tmp_path, monkeypatch):
     """库签名不符 / 损坏：整库拒绝，但 BM25 照常可用。"""
     _prepare_build(tmp_path, monkeypatch)

@@ -70,6 +70,22 @@ const embedStateEl = document.getElementById('embed-state');
 const embedDimEl = document.getElementById('embed-dim');
 const kbStatusEl = document.getElementById('kb-status');
 const saveEmbedEl = document.getElementById('save-embed');
+const embedEffectiveEl = document.getElementById('embed-effective');
+const embedEffectiveStateEl = document.getElementById('embed-effective-state');
+const embedEffectiveNoteEl = document.getElementById('embed-effective-note');
+const embedEffBackendEl = document.getElementById('embed-eff-backend');
+const embedEffModelEl = document.getElementById('embed-eff-model');
+const embedEffBaseEl = document.getElementById('embed-eff-base');
+const embedEffDimEl = document.getElementById('embed-eff-dim');
+const embedEffFingerprintEl = document.getElementById('embed-eff-fingerprint');
+const embedBackendEl = document.getElementById('embed-backend');
+const embedBackendStateEl = document.getElementById('embed-backend-state');
+const embedLocalFieldsEl = document.getElementById('embed-local-fields');
+const embedLocalModelEl = document.getElementById('embed-local-model');
+const embedLocalBaseEl = document.getElementById('embed-local-base');
+const embedLocalDimEl = document.getElementById('embed-local-dim');
+const embedLocalFingerprintEl = document.getElementById('embed-local-fingerprint');
+const embedRemoteFieldsEl = document.getElementById('embed-remote-fields');
 
 const cpuValueEl = document.getElementById('cpu-value');
 const cpuNoteEl = document.getElementById('cpu-note');
@@ -457,13 +473,14 @@ function render(state) {
   embedDimEl.textContent = state.embed_dim;
   renderEmbedSwitch(state);
   if (!state.embed_model || !state.embed_base_url) {
-    embedStateEl.textContent = '还没配全，知识库现在只用原查询和英文检索词那两路。';
+    embedStateEl.textContent = '远程向量配置还没配全；配齐并启用后才会走远程向量。';
   } else if (state.embed_key_source === 'admin') {
     embedStateEl.textContent = '当前 key 是后台设过的。';
   } else {
     embedStateEl.textContent = '当前 key 用的是 .env 里的。';
   }
-  renderKb(state.kb);
+  paintEmbedEffective(state.embed_effective);
+  renderKb(state.kb, state.embed_effective);
   updateRemoteEl.value = state.update_remote || 'gitee';
 
   contextLimitEl.value = state.context_limit;
@@ -607,6 +624,104 @@ function renderEmbedSwitch(state) {
   }
 }
 
+/* 向量后端标签：后端只给稳定的代码，中文只在这里做展示层映射。 */
+function embedBackendLabel(backend) {
+  const labels = { local: '本机向量服务', remote: '远程云端向量模型' };
+  return labels[backend] || '未启用';
+}
+
+/* 当前选择的编辑后端：没选过时按后端返回的 selected 走。 */
+function embedChoice(eff) {
+  if (!eff || typeof eff !== 'object') return 'remote';
+  const selected = eff.selected || eff.backend || 'local';
+  if (selected === 'local') return eff.local_available === false ? 'remote' : 'local';
+  return selected === 'remote' ? 'remote' : 'local';
+}
+
+/* 配置字段随后端选择切换：本机只读字段 / 远程可编辑字段。 */
+function embedVisibility(selected) {
+  if (embedLocalFieldsEl) embedLocalFieldsEl.hidden = selected !== 'local';
+  if (embedRemoteFieldsEl) embedRemoteFieldsEl.hidden = selected !== 'remote';
+}
+
+function embedSelectionText(eff, selected) {
+  const localAvailable = Boolean(eff && eff.local_available);
+  const remoteActive = Boolean(eff && eff.remote && eff.remote.active);
+  if (embedBackendStateEl) {
+    if (selected === 'local') {
+      embedBackendStateEl.textContent = localAvailable
+        ? '当前选择：本机向量服务（经回环隧道调用，OpenAI 兼容接口）。'
+        : '本机向量服务尚未配置；请改用远程云端向量模型。';
+    } else {
+      embedBackendStateEl.textContent = remoteActive
+        ? '当前选择：远程云端向量模型（配置已启用）。'
+        : '当前选择：远程云端向量模型（尚未启用；填写模型、接口地址和 Key 并勾选启用后保存）。';
+    }
+  }
+  if (!embedEffectiveNoteEl) return;
+  if (selected === 'local') {
+    embedEffectiveNoteEl.textContent =
+      '本机向量服务由服务端环境配置提供，经回环隧道访问（OpenAI 兼容接口）；' +
+      '以上模型 / 接口 / 维度为实时读取、只读展示。要换成云端模型，请选择「远程云端向量模型」，' +
+      '保存并重启服务后生效。本机模式下不使用远程 Key。';
+  } else if (remoteActive) {
+    embedEffectiveNoteEl.textContent =
+      '远程云端向量模型配置已启用；可在下方修改模型 / 接口 / Key，保存并重启服务后按新配置重建向量。';
+  } else {
+    embedEffectiveNoteEl.textContent =
+      '远程云端向量模型尚未启用；填好模型 / 接口 / Key 并勾选启用后保存，重启服务后生效。';
+  }
+}
+
+/* 生效向量区块：所有值都来自 /api/admin/state 的 embed_effective，前端不写死
+   模型名、接口、维度或当前状态；本机 / 远程 / 未启用都走同一套渲染。 */
+function paintEmbedEffective(eff) {
+  if (!embedEffectiveEl || !embedEffBackendEl) return;
+  if (!eff || typeof eff !== 'object') {
+    embedEffectiveEl.hidden = true;
+    embedVisibility('remote');
+    if (embedBackendEl) embedBackendEl.value = 'remote';
+    embedSelectionText(null, 'remote');
+    return;
+  }
+  embedEffectiveEl.hidden = false;
+  const selected = embedChoice(eff);
+  if (embedBackendEl) embedBackendEl.value = selected;
+  embedVisibility(selected);
+  const label = embedBackendLabel(eff.backend);
+  embedEffBackendEl.value = label;
+  embedEffModelEl.value = eff.model || '—';
+  embedEffBaseEl.value = eff.base_url || '—';
+  embedEffDimEl.value = eff.dimension ? `${eff.dimension} 维` : '—';
+  embedEffFingerprintEl.value = eff.fingerprint || '—';
+  if (eff.active) {
+    const source = eff.source === 'env'
+      ? '（由服务端环境配置提供）'
+      : (eff.source === 'admin' ? '（由后台配置提供）' : '');
+    embedEffectiveStateEl.textContent = `当前生效：${label}${source}`;
+  } else {
+    embedEffectiveStateEl.textContent = `当前未启用：${label} 尚未配置或已关闭`;
+  }
+  const local = (eff.local && typeof eff.local === 'object') ? eff.local : {};
+  if (embedLocalModelEl) embedLocalModelEl.value = local.model || '—';
+  if (embedLocalBaseEl) embedLocalBaseEl.value = local.base_url || '—';
+  if (embedLocalDimEl) embedLocalDimEl.value = local.dimension ? `${local.dimension} 维` : '—';
+  if (embedLocalFingerprintEl) embedLocalFingerprintEl.value = local.fingerprint || '—';
+  embedSelectionText(eff, selected);
+}
+
+/* 用户切换向量后端时：只切字段显示和提示，不提交；保存时再持久化。
+   切到远程时默认勾上启用；用户仍可自己取消勾选后再保存。 */
+function onEmbedBackendChange() {
+  if (!embedBackendEl) return;
+  const selected = embedBackendEl.value === 'local' ? 'local' : 'remote';
+  embedVisibility(selected);
+  if (selected === 'remote' && embedEnabledEl && !embedEnabledEl.checked) {
+    embedEnabledEl.checked = true;
+  }
+  embedSelectionText(lastState && lastState.embed_effective, selected);
+}
+
 /* 秒数说成人话：45 秒 / 12 分 30 秒 / 3 小时 20 分 */
 function humanSeconds(seconds) {
   const total = Math.round(seconds);
@@ -619,10 +734,11 @@ function humanSeconds(seconds) {
 /* 索引 / 向量库状态那一行。建向量要好几分钟，所以单独抽出来，刷新时别碰输入框。
    这一段也是「到底建成没有」的答案：建好会说「全部 N 块都带向量 —— 向量检索已生效」，
    建的过程中会显示进度（文件 x/y、算了多少块、请求 / 重试 / 失败次数、跑了多久、多快）。 */
-function renderKb(kb) {
+function renderKb(kb, embedState) {
   let text;
   const live = (kb && kb.progress) || null;
   const building = Boolean(kb && kb.building);
+  const vectorActive = !embedState || typeof embedState !== 'object' || embedState.active !== false;
   if (!kb || (!kb.chunks && !building)) {
     text = '还没开始建（knowledge/ 里可能没文档）。';
   } else if (building) {
@@ -646,7 +762,9 @@ function renderKb(kb) {
   } else {
     const parts = [`收进来 ${kb.chunks} 块`];
     if (kb.vectors >= kb.chunks) {
-      parts.push(`全部 ${kb.vectors} 块都带向量 —— 向量检索已生效`);
+      parts.push(vectorActive
+        ? `全部 ${kb.vectors} 块都带向量 —— 向量检索已生效`
+        : `已有 ${kb.vectors} 块向量，但当前向量后端未启用`);
     } else if (kb.vectors) {
       parts.push(`${kb.vectors} 块带向量，还有 ${kb.chunks - kb.vectors} 块没有 —— 重启会接着补`);
     } else {
@@ -656,14 +774,25 @@ function renderKb(kb) {
   }
   if (!building && kb && kb.embed_note) text += ` 切块：${kb.embed_note}。`;
   if (!building && kb && kb.error) text += ` 向量那一路的报错：${kb.error}`;
-  kbStatusEl.textContent = text;
-  if (knStatusEl) knStatusEl.textContent = text;
+  let prefix = '';
+  if (embedState && typeof embedState === 'object') {
+    if (embedState.active) {
+      prefix = `向量配置：${embedBackendLabel(embedState.backend)}` +
+        (embedState.model ? ` / ${embedState.model}` : '') +
+        (embedState.dimension ? `（${embedState.dimension} 维）` : '') + '。';
+    } else {
+      prefix = '向量检索当前未启用。';
+    }
+  }
+  kbStatusEl.textContent = prefix + text;
+  if (knStatusEl) knStatusEl.textContent = prefix + text;
 }
 
 async function refreshKbStatus() {
   if (panelView.hidden) return;
   try {
-    renderKb((await api('/api/admin/state')).kb);
+    const data = await api('/api/admin/state');
+    renderKb(data.kb, data.embed_effective);
   } catch (err) {
     /* 登录过期之类的问题交给下一次 load() 处理，这里不打扰 */
   }
@@ -1764,50 +1893,68 @@ saveKeysEl.addEventListener('click', async () => {
 });
 
 saveEmbedEl.addEventListener('click', async () => {
-  const body = {
-    embed_model: changed(embedModelEl, lastState.embed_model || ''),
-    embed_base_url: changed(embedBaseEl, lastState.embed_base_url || ''),
-    embed_key: embedKeyEl.value.trim(),
-  };
-  // 开关只有真的拨动过才提交；没动就保持「跟着配置走」，别把它钉死
-  const switchChanged = Boolean(lastState) &&
-    embedEnabledEl.checked !== Boolean(lastState.embed_on);
-  // 单条输入上限同理：留空 / 0 = 自动探测。没动过就别提交，免得把填好的值冲成 0
-  const rawMax = embedMaxTokensEl.value.trim();
-  const maxNow = lastState ? (lastState.embed_max_tokens || 0) : 0;
-  let maxValue = 0;
-  if (rawMax !== '') {
-    maxValue = parseInt(rawMax, 10);
-    if (!Number.isFinite(maxValue) || maxValue < 0) {
-      flash('单条输入上限得填个数字（留空或 0 = 自动探测）', false);
+  const backend = (embedBackendEl && embedBackendEl.value === 'local') ? 'local' : 'remote';
+  const previous = lastState && lastState.embed_effective;
+  const previousBackend = previous
+    ? (previous.selected || (previous.backend === 'local' ? 'local' : 'remote'))
+    : '';
+  const backendChanged = Boolean(lastState) && backend !== previousBackend;
+  const body = { embed_backend: backend };
+  let maxChanged = false;
+  if (backend === 'remote') {
+    body.embed_model = changed(embedModelEl, lastState.embed_model || '');
+    body.embed_base_url = changed(embedBaseEl, lastState.embed_base_url || '');
+    body.embed_key = embedKeyEl.value.trim();
+    // 开关只有真的拨动过才提交；没动就保持「跟着配置走」，别把它钉死
+    const switchChanged = Boolean(lastState) &&
+      embedEnabledEl.checked !== Boolean(lastState.embed_on);
+    // 单条输入上限同理：留空 / 0 = 自动探测。没动过就别提交，免得把填好的值冲成 0
+    const rawMax = embedMaxTokensEl.value.trim();
+    const maxNow = lastState ? (lastState.embed_max_tokens || 0) : 0;
+    let maxValue = 0;
+    if (rawMax !== '') {
+      maxValue = parseInt(rawMax, 10);
+      if (!Number.isFinite(maxValue) || maxValue < 0) {
+        flash('单条输入上限得填个数字（留空或 0 = 自动探测）', false);
+        return;
+      }
+      if (maxValue > 0 && maxValue < 32) {
+        flash('单条输入上限别小于 32 token ，块会碎成几个字', false);
+        return;
+      }
+    }
+    maxChanged = Boolean(lastState) && maxValue !== maxNow;
+    if (!body.embed_model && !body.embed_base_url && !body.embed_key &&
+        !switchChanged && !maxChanged && !backendChanged) {
+      flash('什么都没改', false);
       return;
     }
-    if (maxValue > 0 && maxValue < 32) {
-      flash('单条输入上限别小于 32 token ，块会碎成几个字', false);
-      return;
-    }
-  }
-  const maxChanged = Boolean(lastState) && maxValue !== maxNow;
-  if (!body.embed_model && !body.embed_base_url && !body.embed_key &&
-      !switchChanged && !maxChanged) {
+    if (switchChanged) body.embed_enabled = embedEnabledEl.checked;
+    if (maxChanged) body.embed_max_tokens = maxValue;
+  } else if (!backendChanged) {
     flash('什么都没改', false);
     return;
   }
-  if (switchChanged) body.embed_enabled = embedEnabledEl.checked;
-  if (maxChanged) body.embed_max_tokens = maxValue;
   saveEmbedEl.disabled = true;
   try {
     render(await api('/api/admin/embed', body));
     embedKeyEl.value = '';
-    flash(maxChanged
-      ? '向量模型存好了，重启服务重建索引后按新的块长生效'
-      : '向量模型存好了，重启服务后生效', true);
+    let saved = '向量配置存好了，重启服务后生效';
+    if (maxChanged) {
+      saved = '向量模型存好了，重启服务重建索引后按新的块长生效';
+    } else if (backendChanged) {
+      const label = backend === 'local' ? '本机向量服务' : '远程云端向量模型';
+      saved = `向量后端已保存为「${label}」，重启服务并重建索引后生效`;
+    }
+    flash(saved, true);
   } catch (err) {
     guard(err);
   } finally {
     saveEmbedEl.disabled = false;
   }
 });
+
+if (embedBackendEl) embedBackendEl.addEventListener('change', onEmbedBackendChange);
 
 saveContextEl.addEventListener('click', async () => {
   const limit = parseInt(contextLimitEl.value.trim(), 10);

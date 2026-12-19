@@ -34,6 +34,7 @@ import time
 
 import numpy as np
 
+from .. import settings
 from ..config import (
     EMBED_DIM,
     KB_CACHE_PATH,
@@ -766,9 +767,12 @@ class KnowledgeBase:
         顺序把离线预编码的 512 维向量读成 float32 矩阵。库里缺的块留零向量：词检索照常，
         后台再低速补（见 kb/__init__.py 的 _fill_loop）。
         """
-        local = local_bge.enabled()
+        # 后端由后台可切换的设置决定：本机向量服务 / 远程云端模型。切换后重启
+        # 服务、重建索引才会走新的后端；没选过时沿用「有本机向量库就用本机」。
+        backend = settings.embed_backend()
+        local = backend == "local" and local_bge.enabled()
         self.local = local
-        remote = not local and embed.enabled()       # 数据库打开时禁用旧远程 embed
+        remote = backend == "remote" and embed.enabled()
         want_vectors = local or remote
         embed_sig = local_bge.signature() if local else (embed.signature() if remote else "")
         # 远程模式的单条输入上限要走网络探测；本地模式用纯词（max_tokens=0）分块，

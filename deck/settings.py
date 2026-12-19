@@ -86,6 +86,9 @@ def _load():
         "update_remote": str(raw.get("update_remote") or ""),
         # 向量那一路的总开关：True / False；没设过就是 None（= 按「配齐了没」自动判断）
         "embed_enabled": raw.get("embed_enabled"),
+        # 向量后端选择：local（本机向量服务）/ remote（远程云端模型）；
+        # 空 = 没选过，有本机向量库配置就优先本机，否则走远程
+        "embed_backend": str(raw.get("embed_backend") or ""),
         # 后台改过的系统提示词（人设）。空串 = 没改过，用 config.py 里内置的那份
         "prompt": str(raw.get("prompt") or ""),
         # 当前用的人设 id（见 persona.py）。空 = 用默认人设
@@ -420,6 +423,43 @@ def embed_switch():
     """
     value = _load()["embed_enabled"]
     return value if isinstance(value, bool) else None
+
+
+EMBED_BACKENDS = ("local", "remote")
+
+
+def embed_backend_pref():
+    """用户选定的向量后端：local / remote；空串 = 没选过（按环境自动选）。"""
+    value = _load()["embed_backend"]
+    return value if value in EMBED_BACKENDS else ""
+
+
+def set_embed_backend(name):
+    """保存向量后端选择。切换后端要重启服务并重建索引才生效。"""
+    value = (name or "").strip().lower()
+    if value not in EMBED_BACKENDS:
+        raise ValueError("向量后端只能是 local 或 remote")
+    with _lock:
+        data = _load()
+        data["embed_backend"] = value
+        _write(data)
+
+
+def embed_local_available():
+    """本机向量服务是否配置了独立向量库（环境变量 TAFFY_KB_BGE_DB）。"""
+    return bool(os.environ.get("TAFFY_KB_BGE_DB", "").strip())
+
+
+def embed_backend():
+    """实际选用的向量后端：local / remote。
+
+    后台显式选过就按选择走（这样以后能直接切到云端模型）；没选过时，配置了
+    本机向量库就优先本机，否则走远程。真正的连接是否可用还要看 active / embed_on。
+    """
+    pref = embed_backend_pref()
+    if pref:
+        return pref
+    return "local" if embed_local_available() else "remote"
 
 
 def embed_on():

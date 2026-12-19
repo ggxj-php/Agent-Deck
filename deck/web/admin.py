@@ -41,6 +41,7 @@ from .. import (
     video as video_mod,
 )
 from ..config import CONTEXT_COMPRESS_AT, EMBED_DIM, LLM_TPM_BUDGET
+from ..kb import embed, local_bge
 from ..kb import stats as kb_stats
 from . import blacklist, sysinfo, traffic, update
 
@@ -70,6 +71,72 @@ def _admin(request):
 
 def _require(request):
     return _admin(request)
+
+
+def _embed_effective_view():
+    """当前保存的向量后端配置，全部从运行配置实时取值，不含任何密钥。
+
+    页面只按这个对象渲染：本机向量服务 / 远程云端模型 / 未启用都能自适应展示，
+    不在前端写死模型名、接口地址或维度。后台可以显式选后端；没选过时，配置了
+    本机向量库就优先本机，否则走远程。editable 表示模型 / 接口 / Key 等配置
+    字段能否由后台修改（本机向量服务由服务端环境配置提供，只读展示）。
+    """
+    backend = settings.embed_backend()
+    local_available = settings.embed_local_available()
+    preference = settings.embed_backend_pref()
+    remote_model = settings.embed_model() or ""
+    remote_base = settings.embed_base_url() or ""
+    remote_active = bool(settings.embed_on())
+    local_view = {
+        "available": local_available,
+        "model": local_bge.MODEL if local_available else "",
+        "base_url": local_bge.BGE_URL if local_available else "",
+        "dimension": local_bge.DIM,
+        "fingerprint": local_bge.signature() if local_available else "",
+    }
+    remote_view = {
+        "active": remote_active,
+        "model": remote_model,
+        "base_url": remote_base,
+        "dimension": EMBED_DIM,
+        "fingerprint": embed.signature() if (remote_model and remote_base) else "",
+        "key_source": settings.embed_key_source(),
+        "source": settings.embed_base_source(),
+    }
+    if backend == "local":
+        active = local_available
+        return {
+            "backend": "local",
+            "active": active,
+            "selected": "local",
+            "editable": False,
+            "local_available": local_available,
+            "preference": preference,
+            "model": local_view["model"],
+            "base_url": local_view["base_url"],
+            "dimension": local_view["dimension"],
+            "fingerprint": local_view["fingerprint"],
+            "key_source": "",
+            "source": "env" if active else "",
+            "local": local_view,
+            "remote": remote_view,
+        }
+    return {
+        "backend": "remote",
+        "active": remote_active,
+        "selected": "remote",
+        "editable": True,
+        "local_available": local_available,
+        "preference": preference,
+        "model": remote_view["model"],
+        "base_url": remote_view["base_url"],
+        "dimension": remote_view["dimension"],
+        "fingerprint": remote_view["fingerprint"],
+        "key_source": remote_view["key_source"],
+        "source": remote_view["source"],
+        "local": local_view,
+        "remote": remote_view,
+    }
 
 
 def _state():
@@ -108,6 +175,8 @@ def _state():
         "embed_dim": EMBED_DIM,
         # 单条输入上限（token）。0 = 自动探测，见 kb/embed.py
         "embed_max_tokens": settings.embed_max_tokens(),
+        # 当前真正生效的向量后端（本机 / 远程 / 未启用），后台据此自适应展示
+        "embed_effective": _embed_effective_view(),
         "kb": kb_stats(),
         # 对话上下文：模型的窗口有多大（聊天页那个百分比和自动压缩都按它算）
         "context_limit": settings.context_limit(),
@@ -573,6 +642,8 @@ class EmbedRequest(BaseModel):
     embed_model: str = ""
     embed_base_url: str = ""
     embed_key: str = ""
+    # 向量后端选择：local / remote；None = 这次不改后端
+    embed_backend: str | None = None
     # 总开关：None = 这次不动它（前端不传就是这个）
     embed_enabled: bool | None = None
     # 单条输入上限（token）：None = 这次不动；0 = 回到自动探测
@@ -587,6 +658,13 @@ EMBED_TOKENS_MAX = 1_000_000
 @router.post("/api/admin/embed")
 def save_embed(req: EmbedRequest, request: Request):
     _require(request)
+    backend = None
+    if req.embed_backend is not None:
+        backend = req.embed_backend.strip().lower()
+        if backend not in settings.EMBED_BACKENDS:
+            raise HTTPException(status_code=400, detail="向量后端只能是 local 或 remote")
+        if backend == "local" and not settings.embed_local_available():
+            raise HTTPException(status_code=400, detail="本机向量服务尚未配置，不能切换到本机向量后端")
     base = _check_base("向量模型", req.embed_base_url)
     model = req.embed_model.strip()
     key = req.embed_key.strip()
@@ -603,9 +681,13 @@ def save_embed(req: EmbedRequest, request: Request):
         settings.set_embed_max_tokens(req.embed_max_tokens)
     if req.embed_enabled is not None:
         settings.set_embed_enabled(req.embed_enabled)
+    if backend is not None:
+        settings.set_embed_backend(backend)
+        if backend == "local":
+            return _state()
     if not (model or base or key):
         # 只拨了开关 / 只改了上限也算改过，别当成「什么都没填」拒掉
-        if req.embed_enabled is None and req.embed_max_tokens is None:
+        if req.embed_enabled is None and req.embed_max_tokens is None and backend is None:
             raise HTTPException(status_code=400, detail="一个都没填，那就先不动它")
         return _state()
     settings.update_embed(model, base, key)
