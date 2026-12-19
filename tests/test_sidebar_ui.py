@@ -718,6 +718,53 @@ def test_deliverable_and_ask_card_stay_visible_outside_process(make_page):
     assert page.evaluate("() => !document.querySelector('.ask-card').closest('.process')")
 
 
+def test_deliverable_between_answer_segments_keeps_all_answer_text_visible(make_page):
+    """交付图夹在正文 A / B 中间时，A 不能被收进折叠组里只剩 B。"""
+    page, _ = make_page()
+    _new_turn(page)
+    page.evaluate(
+        "() => {"
+        "  handleEvent(window.__turn, {type: 'thinking', text: '先想'});"
+        "  handleEvent(window.__turn, {type: 'content', text: '正文 A'});"
+        "  handleEvent(window.__turn, {type: 'artifact',"
+        "    id: 'aaaabbbb', title: '交付图', deliverable: true});"
+        "  handleEvent(window.__turn, {type: 'content', text: '正文 B'});"
+        "  handleEvent(window.__turn, {type: 'answer'});"
+        "  finishTurnCleanup(window.__turn);"
+        "}"
+    )
+    assert _process_open(page) is False
+    outside = page.locator(".msg.agent .bubble > .content")
+    expect(outside).to_have_count(2)
+    expect(outside.nth(0)).to_be_visible()
+    expect(outside.nth(0)).to_contain_text("正文 A")
+    expect(outside.nth(1)).to_be_visible()
+    expect(outside.nth(1)).to_contain_text("正文 B")
+    expect(page.locator(".msg.agent .process .content")).to_have_count(0)
+    expect(page.locator(".msg.agent .bubble > .artifact.deliverable")).to_have_count(1)
+
+
+def test_history_fallback_keeps_last_content_visible_when_inside_group(make_page):
+    """旧历史 / 异常路径把最终正文留在组里时，仍然兜底把它露到组外。"""
+    page, _ = make_page()
+    _new_turn(page)
+    page.evaluate(
+        "() => {"
+        "  const turn = window.__turn;"
+        "  handleEvent(turn, {type: 'thinking', text: '想'});"
+        "  const legacy = document.createElement('div');"
+        "  legacy.className = 'content';"
+        "  legacy.textContent = '旧历史掉进组里的最终正文';"
+        "  turn.process.body.appendChild(legacy);"
+        "  collapseProcess(turn);"
+        "}"
+    )
+    outside = page.locator(".msg.agent .bubble > .content")
+    expect(outside).to_have_count(1)
+    expect(outside.first).to_be_visible()
+    expect(outside.first).to_contain_text("旧历史掉进组里的最终正文")
+
+
 def test_history_render_has_no_expanded_process_and_answer_visible(make_page):
     page, _ = make_page()
     page.evaluate(

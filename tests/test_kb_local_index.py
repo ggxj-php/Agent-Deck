@@ -74,13 +74,6 @@ def _prepare_build(tmp_path, monkeypatch, content="内存取证 volatile data ac
     return knowledge
 
 
-def _add_docs(knowledge, docs):
-    """补几篇无关文档：语料只有一篇时所有词的 idf 都是负的（BM25 兜底也是负数），
-    词那一路任何命中都会被丢。要验证「命中」就得有正常语料规模。"""
-    for name, text in docs.items():
-        (knowledge / name).write_text(text, encoding="utf-8")
-
-
 def _enable_local(monkeypatch, tmp_path, matrix, missing=0):
     monkeypatch.setenv("TAFFY_KB_BGE_DB", str(tmp_path / "kb.sqlite"))
     monkeypatch.setenv("BGE_TOKEN", "test-token")
@@ -136,15 +129,14 @@ def test_local_build_uses_pure_word_cache_and_float32_matrix(tmp_path, monkeypat
 
 def test_local_build_with_unverified_db_still_searches_words(tmp_path, monkeypatch):
     """库签名不符 / 损坏：整库拒绝，但 BM25 照常可用。"""
-    knowledge = _prepare_build(tmp_path, monkeypatch)
-    _add_docs(knowledge, {"b.txt": "烹饪 食谱 菜谱", "c.txt": "园艺 花卉 养护"})
-    _enable_local(monkeypatch, tmp_path, None, missing=3)
+    _prepare_build(tmp_path, monkeypatch)
+    _enable_local(monkeypatch, tmp_path, None, missing=1)
     monkeypatch.setattr(
         local_bge, "embed_query", lambda query: pytest.fail("没有可用向量库时不该编码查询")
     )
 
     kb = kb_index.KnowledgeBase()
-    assert kb.build() == 3
+    assert kb.build() == 1
 
     assert kb._vector is None
     assert "本机向量库" in kb.vector_error
@@ -236,6 +228,19 @@ def test_local_sparse_route_ignores_oov_driven_false_hits(monkeypatch):
     assert _texts(kb.search("猫咪 绝育 手术 恢复 护理 饮食", 1)) == ["猫咪 绝育 手术 说明"]
 
 
+@pytest.mark.parametrize(
+    "specs",
+    [
+        [("内存取证 说明", ["内存取证"])],
+        [("内存取证 说明", ["内存取证"]), ("烹饪 食谱 菜谱", ["烹饪", "食谱"])],
+    ],
+)
+def test_small_library_exact_word_hit_survives(specs):
+    """1~2 块的极小语料：所有块都含该词、idf 全非正时，精确词命中不能消失。"""
+    kb = _make_kb(specs, local=True)
+    assert _texts(kb.search("内存取证", 3)) == ["内存取证 说明"]
+
+
 def test_local_search_strips_attachment_and_checkpoint_markers(monkeypatch):
     """本地模式检索前剥掉附件清单 / 上一轮中断检查点及后文，不把附件路径发出去。"""
     kb = _make_kb(
@@ -317,13 +322,12 @@ def test_switch_to_local_reuses_chunk_cache_and_strips_remote_vectors(tmp_path, 
 
 def test_missing_vectors_keep_word_search_and_can_be_filled(tmp_path, monkeypatch):
     """新文档还没向量时先能查词；补一批后重新加载矩阵、缺失数清零。"""
-    knowledge = _prepare_build(tmp_path, monkeypatch)
-    _add_docs(knowledge, {"b.txt": "烹饪 食谱 菜谱", "c.txt": "园艺 花卉 养护"})
-    _enable_local(monkeypatch, tmp_path, np.zeros((3, DIM), dtype=np.float32), missing=1)
+    _prepare_build(tmp_path, monkeypatch)
+    _enable_local(monkeypatch, tmp_path, np.zeros((1, DIM), dtype=np.float32), missing=1)
     monkeypatch.setattr(local_bge, "embed_query", lambda query: None)
 
     kb = kb_index.KnowledgeBase()
-    assert kb.build() == 3
+    assert kb.build() == 1
 
     assert kb._vector is not None and kb.vector_missing == 1
     assert _texts(kb.search("内存取证", 3)) == ["内存取证 volatile data acquisition"]
@@ -332,11 +336,7 @@ def test_missing_vectors_keep_word_search_and_can_be_filled(tmp_path, monkeypatc
     monkeypatch.setattr(
         local_bge, "fill_missing", lambda chunks, limit: limits.append(limit) or 1
     )
-    monkeypatch.setattr(
-        local_bge,
-        "load_matrix",
-        lambda chunks: (np.stack([_basis(0), _basis(1), _basis(2)]), 0),
-    )
+    monkeypatch.setattr(local_bge, "load_matrix", lambda chunks: (np.stack([_basis(0)]), 0))
 
     assert kb.fill_missing_vectors() == 1
     assert limits == [local_bge.FILL_LIMIT]        # 一轮只补一小批
@@ -357,7 +357,9 @@ def _restore_module_state(monkeypatch, kb=None, fp="", generation=0):
 def test_refresh_keeps_old_index_and_swaps_after_success(monkeypatch):
     """刷新期间旧索引继续服务；新索引组装成功才换，并 +1 代次。"""
     old = SimpleNamespace(chunks=["old"])
-    new = SimpleNamespace(chunks=["new"], build=lambda: None)
+    new = SimpleNamespace(
+        chunks=["new"], build=lambda: None, vector_count=lambda: 1, vector_missing=0
+    )
     _restore_module_state(monkeypatch, old, "old-fp", 3)
     monkeypatch.setattr(kb_module, "KnowledgeBase", lambda: new)
     monkeypatch.setattr(kb_module, "_fingerprint", lambda: "new-fp")

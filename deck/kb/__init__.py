@@ -72,8 +72,12 @@ def _build(reason=""):
         _kb = kb
         _kb_fp = fp
         _generation += 1
+    loaded = kb.vector_count()
+    tail = f"，向量 {loaded} 块"
+    if kb.vector_missing:
+        tail += f"（缺 {kb.vector_missing} 块，后台补）"
     print(
-        f"[kb] 索引构建完成：{len(kb.chunks)} 块，用时 {time.time() - started:.1f}s",
+        f"[kb] 索引构建完成：{len(kb.chunks)} 块{tail}，用时 {time.time() - started:.1f}s",
         flush=True,
     )
     _start_fill(kb)
@@ -198,6 +202,11 @@ def stats():
     data["chunks"] = len(kb.chunks) if kb is not None else data.get("chunks", 0)
     data["ready"] = kb is not None
     if kb is not None:
+        try:
+            # 真正加载上的向量块数（不含缺失）：上线后一眼看出本地向量到底有没有生效
+            data["vectors"] = kb.vector_count()
+        except Exception:  # noqa: BLE001
+            data["vectors"] = 0
         try:
             data["progress"] = kb.progress_snapshot()
         except Exception:  # noqa: BLE001

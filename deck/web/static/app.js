@@ -1324,13 +1324,36 @@ function absorbStreamedContent(turn) {
 function collapseProcess(turn) {
   if (!turn || !turn.process) return;
   const process = turn.process;
-  const allContents = Array.from(turn.bubble.querySelectorAll('.content'));
-  const finalContent = allContents.length ? allContents[allContents.length - 1] : null;
-  // 最后一段正文是最终答复，必须在组外；历史/异常路径下若落进组里，挪出来
-  if (finalContent && finalContent.closest('.process')) {
-    finalContent.remove();
-    turn.bubble.appendChild(finalContent);
+  // 组外正文不只最后一块：交付图 / 中间草图会把一段正文切成 A → 图 → B，
+  // 最后那次工具或中间草图之后的所有正文都属于最终答复，必须全部留在组外；
+  // 只有分界之前的正文才是中间过程，收进组里。交付物本身不算分界（它常夹在正文中间）。
+  const children = Array.from(turn.bubble.children);
+  let boundary = children.indexOf(process.box);
+  children.forEach((child, index) => {
+    if (child === process.box || !child.classList) return;
+    if (child.classList.contains('tool') || child.classList.contains('thinking') ||
+        (child.classList.contains('artifact') && !child.classList.contains('deliverable'))) {
+      boundary = Math.max(boundary, index);
+    }
+  });
+  const finalContents = new Set();
+  children.forEach((child, index) => {
+    if (index < boundary || !child.classList) return;
+    if (child.classList.contains('content')) finalContents.add(child);
+  });
+  // 旧历史 / 异常路径的兜底：没有组外正文时，至少保证最后一块正文露出来
+  if (!finalContents.size) {
+    const allContents = Array.from(turn.bubble.querySelectorAll('.content'));
+    const last = allContents.length ? allContents[allContents.length - 1] : null;
+    if (last) finalContents.add(last);
   }
+  // 最终正文必须在组外；兜底挑中的那块如果还在组里，也挪出来
+  finalContents.forEach((node) => {
+    if (node.closest('.process')) {
+      node.remove();
+      turn.bubble.appendChild(node);
+    }
+  });
   // 交付物由 event.deliverable 明确标记，前端不再猜“最后一张图”
   // 交付图一律沉到正文最下面：模型可能画完图又接着写正文/表格，
   // 卡片如果留在原位置就会卡在正文中间（历史刷新后也一样）。
@@ -1339,7 +1362,7 @@ function collapseProcess(turn) {
   });
   // 兜底：运行中漏在组外的中间内容，收尾时一并扫进总组
   Array.from(turn.bubble.children).forEach((child) => {
-    if (child === process.box || child === finalContent) return;
+    if (child === process.box || finalContents.has(child)) return;
     if (!child.classList) return;
     if (child.classList.contains('deliverable')) return;
     if (child.classList.contains('todo-card') || child.classList.contains('ask-card')) return;

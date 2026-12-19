@@ -634,8 +634,17 @@ class _SparseIndex:
                 idf_sum += value
                 if value < 0:
                     negative.append(term)
-            # 空词表（所有块都没分出一个词）时 idf 是空的：没有词可打分，别再除以 0。
-            if self.idf:
+            if not any(value > 0.0 for value in self.idf.values()):
+                # 极小库（1~2 块）里每个词都出现在半数以上的块：上面那套公式算出来全
+                # 是非正数，负值兜底（epsilon * 平均 idf）也还是负数，精确词命中会被
+                # 当 0 分丢掉。这种情况下用标准正 BM25 公式（恒为正）兜底；正常大库
+                # 只要有一个正 idf，就照旧走上面的规则，行为不变。
+                self.idf = {
+                    term: math.log(1.0 + (size - freq + 0.5) / (freq + 0.5))
+                    for term, freq in doc_freq.items()
+                }
+            elif self.idf:
+                # 空词表（所有块都没分出一个词）时 idf 是空的：没有词可打分，别再除以 0。
                 fallback = _EPSILON * idf_sum / len(self.idf)
                 for term in negative:
                     self.idf[term] = fallback
