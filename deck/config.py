@@ -186,6 +186,20 @@ EMBED_DIM = int(os.environ.get("EMBED_DIM", "1024") or 1024)
 # 块长；留 0 就自动探一次，探不出来按「不限」处理（老行为）。
 EMBED_MAX_TOKENS = int(os.environ.get("EMBED_MAX_TOKENS", "0") or 0)
 
+# ---------- 长期记忆的向量检索（embedding）----------
+# 记忆召回的语义那一路同样是「任何 OpenAI 兼容的 /embeddings 接口都能用」：
+# 自建服务（回环 / 内网）和云端模型都行，后台「长期记忆」页里可以改。
+# 默认值是本机 BGE：地址指向回环隧道，令牌复用 BGE_TOKEN（没有也可以留空）。
+# 想在 .env 里配就加这四项（后台改过的值优先）：
+#   MEMORY_VECTOR_MODEL=bge-small-zh-v1.5
+#   MEMORY_VECTOR_BASE_URL=http://127.0.0.1:18765/v1
+#   MEMORY_VECTOR_API_KEY=自己的key（可留空）
+#   MEMORY_VECTOR_DIM=512
+MEMORY_VECTOR_MODEL = os.environ.get("MEMORY_VECTOR_MODEL", "").strip()
+MEMORY_VECTOR_BASE_URL = os.environ.get("MEMORY_VECTOR_BASE_URL", "").strip()
+MEMORY_VECTOR_API_KEY = os.environ.get("MEMORY_VECTOR_API_KEY", "").strip()
+MEMORY_VECTOR_DIM = int(os.environ.get("MEMORY_VECTOR_DIM", "0") or 0)
+
 # 三路检索融合时的权重（RRF，见 kb/index.py）。原查询那一路管同语言命中，向量和英文
 # 检索那两路都是「跨语言补充」，权重给高一点，英文教材才有机会被顶上来。
 KB_VECTOR_WEIGHT = 0.6

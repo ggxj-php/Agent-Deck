@@ -1,4 +1,4 @@
-"""用户主动开启的自动记忆：按账号隔离的 SQLite 存储 + 本机 BGE 限时检索。
+"""用户主动开启的自动记忆：按账号隔离的 SQLite 存储 + 限时语义检索。
 
 约束（改代码时别松掉）：
   · 默认关闭。关闭后保留数据供管理，但禁止自动写入和召回。
@@ -6,8 +6,10 @@
   · 库文件在主机私有位置：TAFFY_MEMORY_DB 绝对路径，默认项目 .cache 下。
   · 自动保存只接受用户本人本轮原文的连续片段；整段来源都做敏感信息扫描，
     命中就整条拒绝，不把任何一段疑似凭据写进库、也不发往向量服务。
-  · 向量只发固定回环 127.0.0.1:18765；250ms 预算。未配置 BGE_TOKEN、超时、
-    忙、断线、返回异常一律降级为本地关键词排序，绝不让聊天跟着失败。
+  · 向量发往管理员配置的 OpenAI 兼容 /embeddings 接口（本机或云端都行）；
+    本机回环地址 250ms 预算、远程接口放宽到 1.5s。没有 key、超时、忙、断线、
+    返回异常一律降级为本地关键词排序，绝不让聊天跟着失败。
+  · 后台可以整站关闭这个功能：关闭后用户无法开启、也不会召回或写入。
   · 管理修改参数无效抛 ValueError，条目 ID 不存在抛 KeyError。
 
 版本号（revision）是不透明的整数：开关、编辑、删除、清空和成功保存都会让它加一，
@@ -23,17 +25,20 @@ from contextlib import contextmanager
 import numpy as np
 import requests
 
+from . import settings
 from .config import PROJECT_ROOT
 
 # 主机私有库。环境变量必须是绝对路径，免得误写进项目目录。
 DEFAULT_DB_PATH = os.path.join(PROJECT_ROOT, ".cache", "taffy_memory.db")
 
-# 本机 BGE 客户端：地址、模型、维度都是固定的，不从配置里读，杜绝外联。
+# 默认向量配置（后台 / .env 没配时用；也是老版本行为，等价于本机 BGE）。
 BGE_URL = "http://127.0.0.1:18765/v1/embeddings"
 BGE_MODEL = "bge-small-zh-v1.5"
 BGE_DIM = 512
-# 向量查询总预算 250ms，请求本身只等 0.22s，剩下约 30ms 留给连接、解析和调度抖动。
+# 本机回环：向量查询总预算 250ms，请求本身只等 0.22s，剩下约 30ms 留给连接、解析抖动。
 BGE_TIMEOUT = 0.22
+# 远程云端：网络往返比回环慢，但也不能让聊天干等；超过这个时间就只用关键词。
+REMOTE_TIMEOUT = 1.5
 
 MAX_ITEMS = 200                        # 每人最多多少条
 MAX_TEXT = 160                         # 每条最多多少字
@@ -118,18 +123,55 @@ _EN_STOP = {
 _schema_lock = threading.Lock()
 _schema_ready = set()
 
-# 唯一网络出口。trust_env=False：不读 HTTP(S)_PROXY，保证只连回环上的 BGE。
-_session = requests.Session()
-_session.trust_env = False
+# 回环请求不读代理（trust_env=False）；云端请求允许走系统代理，方便国内网络访问云服务。
+_loopback_session = requests.Session()
+_loopback_session.trust_env = False
+_remote_session = requests.Session()
+
+
+def _is_loopback(host):
+    """地址是不是本机回环（本机向量服务的特征）。"""
+    name = (host or "").strip().strip("[]").casefold()
+    return name in {"127.0.0.1", "localhost", "::1"} or name.startswith("127.")
+
+
+def _vector_config():
+    """当前记忆向量配置：模型、完整 URL、key、维度、是否本机、超时。
+
+    全部实时从后台设置读（改完下一次召回就生效，不用重启）。
+    """
+    model = settings.memory_vector_model()
+    base = settings.memory_vector_base_url().rstrip("/")
+    if not base.casefold().endswith("/embeddings"):
+        base = base + "/embeddings"
+    try:
+        host = requests.utils.urlparse(base).hostname or ""
+    except Exception:  # noqa: BLE001
+        host = ""
+    local = _is_loopback(host)
+    return {
+        "model": model,
+        "url": base,
+        "key": settings.memory_vector_key(),
+        "dim": settings.memory_vector_dim(),
+        "local": local,
+        "timeout": BGE_TIMEOUT if local else REMOTE_TIMEOUT,
+    }
 
 
 def _http_post(url, headers, payload, timeout):
-    """发一次请求。单独留出来给测试替换，生产上只可能打到 BGE_URL。
+    """发一次请求。单独留出来给测试替换。
 
-    allow_redirects=False：回环服务不需要跳转；禁掉跳转，Authorization 头就不会被
-    带到别的主机上。
+    回环走不读代理的 session；云端允许系统代理。allow_redirects=False：禁掉跳转，
+    Authorization 头就不会被带到别的主机上。
     """
-    return _session.post(
+    host = ""
+    try:
+        host = requests.utils.urlparse(url).hostname or ""
+    except Exception:  # noqa: BLE001
+        host = ""
+    session = _loopback_session if _is_loopback(host) else _remote_session
+    return session.post(
         url, headers=headers, json=payload, timeout=timeout, allow_redirects=False
     )
 
@@ -286,6 +328,8 @@ def set_enabled(owner, enabled):
     _check_owner(owner)
     if not isinstance(enabled, bool):
         raise ValueError("enabled 必须是布尔值")
+    if enabled and not settings.memory_feature_enabled():
+        raise ValueError("长期记忆功能已在后台关闭")
     with _connect() as conn, _transaction(conn):
         _ensure_owner(conn, owner)
         conn.execute(
@@ -367,6 +411,8 @@ def recall(owner, text):
     这样本轮仍然可以调用 remember 保存新事实。敏感查询只走本地关键词，不发向量。
     """
     _check_owner(owner)
+    if not settings.memory_feature_enabled():
+        return (None, [])
     if not isinstance(text, str):
         return (None, [])
     query = text.strip()[:MAX_QUERY]
@@ -425,6 +471,8 @@ def remember(owner, revision, source, quote):
     绝不让聊天被自动记忆拖挂。
     """
     _check_owner(owner)
+    if not settings.memory_feature_enabled():
+        return False
     if isinstance(revision, bool) or not isinstance(revision, int):
         return False
     if not isinstance(source, str) or not isinstance(quote, str):
@@ -478,34 +526,58 @@ def remember(owner, revision, source, quote):
 
 # ---------- 向量（本机 BGE）与本地关键词 ----------
 
+_DIM_MIN = 8
+_DIM_MAX = 8192
+# 最近一次真实拿到的向量维度：后台状态用它显示「接口实际给的维度」。
+# 和配置不一致只提醒、不拒绝——换模型后旧记忆自动退回关键词，不会算错分。
+_last_dim = {"value": 0, "at": 0.0}
+
+
+def last_vector_dim():
+    """最近一次成功拿到的向量维度；0 = 还没成功过。"""
+    return int(_last_dim["value"])
+
+
 def _embed(text, input_type):
-    """调本机 BGE，返回 L2 归一后的 512 维向量；任何问题都返回 None（调用方降级）。"""
-    token = os.environ.get("BGE_TOKEN", "").strip()
-    if not token:
+    """调配置好的 OpenAI 兼容 /embeddings，返回 L2 归一向量；任何问题都返回 None。
+
+    · 本机回环服务沿用老约定：没有 key 就不发（避免打到需要鉴权的本地服务）；
+      云端 / 内网自建服务允许不带 key。
+    · input_type 是本机 BGE 对 query / passage 的区分，非标准字段：只在本机发，
+      免得云端接口不认。
+    """
+    conf = _vector_config()
+    if not conf["model"] or not conf["url"]:
         return None
-    headers = {
-        "Authorization": f"Bearer {token}",
-        "Content-Type": "application/json",
-    }
-    payload = {"model": BGE_MODEL, "input": [text], "input_type": input_type}
+    if conf["local"] and not conf["key"]:
+        return None
+    headers = {"Content-Type": "application/json"}
+    if conf["key"]:
+        headers["Authorization"] = f"Bearer {conf['key']}"
+    payload = {"model": conf["model"], "input": [text]}
+    if conf["local"]:
+        payload["input_type"] = input_type
     try:
-        response = _http_post(BGE_URL, headers, payload, BGE_TIMEOUT)
+        response = _http_post(conf["url"], headers, payload, conf["timeout"])
     except Exception:                          # 超时 / 忙 / 断线都只降级
         return None
     if getattr(response, "status_code", 0) != 200:
         return None
     try:
         rows = (response.json() or {}).get("data") or []
+        rows = sorted(rows, key=lambda row: row.get("index", 0))
         vector = np.asarray(rows[0]["embedding"], dtype=np.float32)
     except (AttributeError, KeyError, IndexError, TypeError, ValueError):
         return None
-    if vector.shape != (BGE_DIM,):
+    if not _DIM_MIN <= vector.size <= _DIM_MAX:
         return None
     if not np.isfinite(vector).all():         # NaN / inf 一律当没拿到向量
         return None
     norm = float(np.linalg.norm(vector))
     if norm <= 0.0:
         return None
+    _last_dim["value"] = int(vector.size)
+    _last_dim["at"] = time.time()
     return vector / norm
 
 
@@ -522,7 +594,7 @@ def _vector_from_blob(blob):
         vector = np.frombuffer(blob, dtype=np.float32)
     except (TypeError, ValueError):
         return None
-    if vector.shape != (BGE_DIM,):
+    if not _DIM_MIN <= vector.size <= _DIM_MAX:
         return None
     if not np.isfinite(vector).all():
         return None
@@ -534,6 +606,8 @@ def _vector_from_blob(blob):
 
 def _cosine(left, right):
     if left is None or right is None:
+        return 0.0
+    if left.shape != right.shape:             # 换过模型 / 维度：这条只按关键词算
         return 0.0
     return float(np.dot(left, right))
 

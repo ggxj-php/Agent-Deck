@@ -21,6 +21,10 @@ from .config import (
     EMBED_BASE_URL,
     EMBED_MAX_TOKENS,
     EMBED_MODEL,
+    MEMORY_VECTOR_API_KEY,
+    MEMORY_VECTOR_BASE_URL,
+    MEMORY_VECTOR_DIM,
+    MEMORY_VECTOR_MODEL,
     MODEL,
     PROJECT_ROOT,
     SEARCH_TRANSLATE_MODEL,
@@ -89,6 +93,13 @@ def _load():
         # 向量后端选择：local（本机向量服务）/ remote（远程云端模型）；
         # 空 = 没选过，有本机向量库配置就优先本机，否则走远程
         "embed_backend": str(raw.get("embed_backend") or ""),
+        # 长期记忆：功能总开关 + 语义向量接口（任何 OpenAI 兼容 /embeddings 都行）
+        # 开关 None = 没设过（默认开启，用户可以自己开）；False = 全站关闭
+        "memory_feature": raw.get("memory_feature"),
+        "memory_model": str(raw.get("memory_model") or ""),
+        "memory_base": str(raw.get("memory_base") or ""),
+        "memory_key": str(raw.get("memory_key") or ""),
+        "memory_dim": raw.get("memory_dim") or 0,
         # 后台改过的系统提示词（人设）。空串 = 没改过，用 config.py 里内置的那份
         "prompt": str(raw.get("prompt") or ""),
         # 当前用的人设 id（见 persona.py）。空 = 用默认人设
@@ -509,6 +520,96 @@ def set_embed_max_tokens(value):
     with _lock:
         data = _load()
         data["embed_max_tokens"] = value if value > 0 else 0
+        _write(data)
+
+
+# ---------- 长期记忆 ----------
+# 记忆的语义那一路同样是 OpenAI 兼容的 /embeddings：自建服务、内网服务、云端模型都行。
+# 后台「长期记忆」页可改，改完立刻生效（记忆是逐条算向量，不用重建索引）。
+
+MEMORY_DEFAULT_MODEL = "bge-small-zh-v1.5"
+MEMORY_DEFAULT_BASE_URL = "http://127.0.0.1:18765/v1"
+MEMORY_DEFAULT_DIM = 512
+
+
+def memory_feature_enabled():
+    """全站是否允许用户开启自动记忆。没设过 = 允许（用户自己决定开不开）。"""
+    value = _load()["memory_feature"]
+    return value is not False
+
+
+def set_memory_feature_enabled(value):
+    """全站总开关。关掉后用户不能开启、也不会召回/写入；已有数据保留。"""
+    with _lock:
+        data = _load()
+        data["memory_feature"] = bool(value)
+        _write(data)
+
+
+def memory_vector_model():
+    """记忆向量模型名。"""
+    return _load()["memory_model"] or MEMORY_VECTOR_MODEL or MEMORY_DEFAULT_MODEL
+
+
+def memory_vector_base_url():
+    """记忆向量接口的 base 地址（不带 /embeddings）。"""
+    return (
+        _load()["memory_base"]
+        or MEMORY_VECTOR_BASE_URL
+        or MEMORY_DEFAULT_BASE_URL
+    )
+
+
+def memory_vector_key():
+    """记忆向量接口的 key。留空 = 不带 Authorization（自建服务常见）。
+
+    兜底顺序：后台配置 → MEMORY_VECTOR_API_KEY → 本机 BGE 的 BGE_TOKEN
+    （默认地址就是本机回环，老部署只配了 BGE_TOKEN）。
+    """
+    return (
+        _load()["memory_key"]
+        or MEMORY_VECTOR_API_KEY
+        or os.environ.get("BGE_TOKEN", "").strip()
+    )
+
+
+def memory_vector_key_source():
+    """key 哪来的：admin（后台配的）/ env（.env 里的）/ 空（没配）。"""
+    if _load()["memory_key"]:
+        return "admin"
+    if MEMORY_VECTOR_API_KEY or os.environ.get("BGE_TOKEN", "").strip():
+        return "env"
+    return ""
+
+
+def memory_vector_dim():
+    """记忆向量的维度。要和实际接口返回的维度一致，否则那条记忆只按关键词算。"""
+    try:
+        value = int(_load()["memory_dim"])
+    except (TypeError, ValueError):
+        value = 0
+    if value > 0:
+        return value
+    return MEMORY_VECTOR_DIM if MEMORY_VECTOR_DIM > 0 else MEMORY_DEFAULT_DIM
+
+
+def memory_vector_configured():
+    """记忆向量这一路是否配置完整（模型 + 地址）。"""
+    return bool(memory_vector_model() and memory_vector_base_url())
+
+
+def update_memory_vector(model, base_url, key, dimension):
+    """改记忆向量配置。留空表示「这项不改」；dimension 传 0 表示不改。"""
+    with _lock:
+        data = _load()
+        if model:
+            data["memory_model"] = model
+        if base_url:
+            data["memory_base"] = base_url
+        if key:
+            data["memory_key"] = key
+        if dimension:
+            data["memory_dim"] = int(dimension)
         _write(data)
 
 

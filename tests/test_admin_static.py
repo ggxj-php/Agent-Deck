@@ -51,3 +51,28 @@ def test_后台向量页使用统一接口表单():
         assert hard_coded not in html
         assert hard_coded not in js
     assert "/static/admin.js?v=" in html
+
+
+def test_后台长期记忆配置页():
+    """长期记忆有独立配置页：功能开关 + 一套 OpenAI 兼容接口表单，不写死本机值。"""
+    html = _read("deck", "web", "static", "admin.html")
+    js = _read("deck", "web", "static", "admin.js")
+    assert 'data-view="memory"' in html
+    for element_id in (
+        "memory-feature",
+        "memory-feature-state",
+        "memory-vector-state",
+        "memory-model",
+        "memory-base",
+        "memory-key",
+        "memory-dim",
+        "save-memory",
+        "memory-save-state",
+    ):
+        assert f'id="{element_id}"' in html, element_id
+    assert "renderMemory" in js
+    assert "/api/admin/memory" in js
+    # 通用部署：页面不写死本机向量地址或本机模型名
+    section = html.split('data-view="memory"')[1].split("<!-- ----------")[0]
+    for hard_coded in ("bge-small-zh-v1.5", "127.0.0.1:18765"):
+        assert hard_coded not in section

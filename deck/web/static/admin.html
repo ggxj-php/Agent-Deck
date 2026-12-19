@@ -58,6 +58,9 @@
           <button type="button" class="nav-item" data-view="embed" title="向量模型">
             <span class="nav-text">向量模型</span>
           </button>
+          <button type="button" class="nav-item" data-view="memory" title="长期记忆">
+            <span class="nav-text">长期记忆</span>
+          </button>
           <button type="button" class="nav-item" data-view="tools" title="工具开关">
             <span class="nav-text">工具开关</span>
           </button>
@@ -825,6 +828,53 @@
           </p>
           <p class="hint" id="embed-local-hint" hidden></p>
           <p class="hint">向量库状态（每 5 秒自动刷新）：<span id="kb-status">还没开始建…</span></p>
+        </div>
+      </section>
+
+      <!-- ---------- 长期记忆 ---------- -->
+      <section class="view" data-view="memory" hidden>
+        <div class="card">
+          <h2>长期记忆（用户可以自己开启的自动记忆）</h2>
+
+          <label class="switch">
+            <input type="checkbox" id="memory-feature">
+            <span>允许用户开启长期记忆（关掉后谁都开不了、不召回也不写入；已有数据保留）</span>
+          </label>
+          <p class="hint" id="memory-feature-state"></p>
+
+          <p class="hint" id="memory-vector-state"></p>
+
+          <h3 class="sub">语义向量接口</h3>
+          <p class="hint">
+            记忆召回是「本地关键词 + 语义向量」两路：向量这一路可以接任何
+            OpenAI 兼容的 <code>/embeddings</code> 接口——自建服务、内网服务、云端模型都行。
+            接口地址填 base（例如 <code>http://127.0.0.1:1234/v1</code> 或
+            <code>https://dashscope.aliyuncs.com/compatible-mode/v1</code>），
+            不带 <code>/embeddings</code>。<br>
+            留空不配也能用：这时只按关键词召回，聊天不受影响。
+          </p>
+          <label>模型
+            <input id="memory-model" placeholder="按你的接口填，例如 text-embedding-v4" autocomplete="off">
+          </label>
+          <label>接口地址
+            <input id="memory-base" placeholder="例如 https://api.example.com/v1" autocomplete="off">
+          </label>
+          <label>Key
+            <input type="password" id="memory-key" placeholder="留空不改动；不需要鉴权的服务可不填"
+                   autocomplete="new-password">
+          </label>
+          <label>向量维度（留空或填 0 = 不改）
+            <input id="memory-dim" inputmode="numeric" autocomplete="off" placeholder="512">
+          </label>
+          <button type="button" id="save-memory">保存长期记忆配置</button>
+          <p class="hint" id="memory-save-state"></p>
+          <p class="hint">
+            <b>改完立刻生效，不用重启</b>：记忆是逐条算向量，没有要重建的索引。<br>
+            换模型或换维度之后，已经存下的旧条目向量和新模型不在一个空间里，这些条目
+            会<b>只按关键词</b>参与召回（不会算错分数）；用户在「我的记忆」里重新保存
+            一次，就会按新模型补上向量。<br>
+            维度填错不影响降级：接口实际返回的维度以下面的「服务状态」为准。
+          </p>
         </div>
       </section>
 

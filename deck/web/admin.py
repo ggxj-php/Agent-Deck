@@ -168,6 +168,20 @@ def _embed_effective_view():
     }
 
 
+def _memory_view():
+    """长期记忆的后台状态：功能开关 + 语义向量接口（任何 OpenAI 兼容 /embeddings）。"""
+    return {
+        "feature_enabled": settings.memory_feature_enabled(),
+        "model": settings.memory_vector_model(),
+        "base_url": settings.memory_vector_base_url(),
+        "key_source": settings.memory_vector_key_source(),
+        "dimension": settings.memory_vector_dim(),
+        "configured": settings.memory_vector_configured(),
+        # 实际接口最近一次返回的维度：和配置不一致时页面提醒，但不会因此拒绝向量
+        "last_dim": memory.last_vector_dim(),
+    }
+
+
 def _state():
     return {
         "model": settings.chat_model(),
@@ -206,6 +220,8 @@ def _state():
         "embed_max_tokens": settings.embed_max_tokens(),
         # 当前真正生效的向量后端（本机 / 远程 / 未启用），后台据此自适应展示
         "embed_effective": _embed_effective_view(),
+        # 长期记忆：全站开关 + 语义向量接口配置
+        "memory": _memory_view(),
         "kb": kb_stats(),
         # 对话上下文：模型的窗口有多大（聊天页那个百分比和自动压缩都按它算）
         "context_limit": settings.context_limit(),
@@ -718,6 +734,44 @@ def save_embed(req: EmbedRequest, request: Request):
         if req.embed_enabled is None and req.embed_max_tokens is None:
             raise HTTPException(status_code=400, detail="一个都没填，那就先不动它")
         return _state()
+
+
+# ---------- 长期记忆 ----------
+# 全站开关 + 语义向量接口。任何 OpenAI 兼容的 /embeddings 都能用：自建、内网、云端都行。
+# 改完下一次召回就生效，不用重启（记忆是逐条算向量，没有要重建的索引）。
+
+MEMORY_DIM_MIN = 8
+MEMORY_DIM_MAX = 8192
+
+
+class MemoryConfigRequest(BaseModel):
+    feature_enabled: bool | None = None
+    memory_model: str = ""
+    memory_base_url: str = ""
+    memory_key: str = ""
+    # 0 / None = 这次不改维度
+    memory_dim: int | None = None
+
+
+@router.post("/api/admin/memory")
+def save_memory_config(req: MemoryConfigRequest, request: Request):
+    _require(request)
+    base = _check_base("记忆向量模型", req.memory_base_url)
+    model = req.memory_model.strip()
+    key = req.memory_key.strip()
+    dim = req.memory_dim
+    if dim is not None and dim != 0 and not MEMORY_DIM_MIN <= dim <= MEMORY_DIM_MAX:
+        raise HTTPException(
+            status_code=400,
+            detail=f"向量维度得在 {MEMORY_DIM_MIN} ~ {MEMORY_DIM_MAX} 之间，或者填 0 不改",
+        )
+    if req.feature_enabled is None and not (model or base or key) and not dim:
+        raise HTTPException(status_code=400, detail="一个都没填，那就先不动它")
+    if req.feature_enabled is not None:
+        settings.set_memory_feature_enabled(req.feature_enabled)
+    if model or base or key or dim:
+        settings.update_memory_vector(model, base, key, dim or 0)
+    return _state()
 
 
 # ---------- 对话上下文 ----------
