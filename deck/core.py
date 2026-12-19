@@ -50,6 +50,7 @@ from .tools import active_specs, execute
 from .tools import diagram as diagram_tool
 from .tools import docs as docs_tool
 from .tools import download as download_tool
+from .tools.kb import is_placeholder_query
 from .tools.render import append_marks, strip_marks
 from .tools.sticker import IMMUNITY_MOOD, MOODS, immunity_allowed, pick_sticker
 
@@ -186,23 +187,11 @@ def _repair_search_arguments(plan, user_input):
             fallback = str(user_input or "").strip()[:128]
             if len(fallback) >= 2:
                 data["keyword"] = fallback
-    else:
-        bad = len(query) < 2 or query.casefold() in {
-            "x",
-            "a",
-            "q",
-            "query",
-            "search",
-            "test",
-            "null",
-            "none",
-            "...",
-            "。",
-        }
-        if bad:
-            fallback = str(user_input or "").strip()[:128]
-            if len(fallback) >= 2:
-                data["query"] = fallback
+    elif is_placeholder_query(query):
+        # 空值 / 占位符不查库，也**绝不**把用户原话回填进检索参数或日志：
+        # 截图里就是这样把「我是计算机专业的学生」带进检索，搜出一堆无关题解。
+        plan["_invalid_query"] = True
+        return
     fixed = json.dumps(data, ensure_ascii=False)
     if fixed == json.dumps(original, ensure_ascii=False):
         return
@@ -212,7 +201,8 @@ def _repair_search_arguments(plan, user_input):
         fn = call.get("function")
         if isinstance(fn, dict):
             fn["arguments"] = fixed
-    print(f"[kb-router] repaired {name} arguments -> {fixed[:180]}", flush=True)
+    # 只记工具名，不把查询词（可能含用户原话）写进日志。
+    print(f"[kb-router] repaired {name} arguments", flush=True)
 
 
 def _query_bag(arguments):
@@ -947,16 +937,21 @@ class DeckAgent:
         if decision.get("notice") and not decision.get("defer_notice"):
             yield {"type": "notice", "text": decision["notice"]}
         kb_route = kb_router.route(user_input)
-        # 纯文本：只给提示，让模型自己调 search_knowledge（高置信度首轮强制）。
+        # 纯记忆 / 自我介绍 / 闲聊 / 明确拒绝查库：连知识库工具都不给，也不预检索、
+        # 不提示；remember_fact 等其它工具不受影响。
+        kb_suppressed = bool(kb_route and kb_route.get("suppress"))
+        # 纯文本：只给提示，让模型自己调 search_knowledge（仅明确要求查库才强制）。
         # 图片任务：先读图/看图更重要，保留服务端预检索作为兜底。
-        auto_kb = (
-            kb_router.prefetch_context(user_input)
-            if (kb_route and (has_upload or kb_route.get("fallback")))
-            else None
+        auto_kb = None
+        if kb_route and not kb_suppressed and (has_upload or kb_route.get("fallback")):
+            auto_kb = kb_router.prefetch_context(user_input)
+        # 已经预检索并注入片段：不要再重复注入提示，也不要再下发 search_knowledge，
+        # 否则模型会「先看到资料、又被要求再搜一遍」。
+        kb_prefetched = bool(auto_kb and "【服务端知识库预检索】" in auto_kb)
+        kb_tool_blocked = kb_suppressed or kb_prefetched
+        kb_hint = (
+            "" if (not kb_route or kb_suppressed or auto_kb) else kb_route["hint"]
         )
-        kb_hint = kb_route["hint"] if (kb_route and not auto_kb) else ""
-        if kb_hint and kb_route and kb_route["level"] == "high":
-            yield {"type": "notice", "text": "知识库可能命中，提醒模型先检索。"}
         if auto_kb and "【服务端知识库预检索】" in auto_kb:
             yield {"type": "notice", "text": "已自动检索知识库，正在结合资料回答。"}
         # 兜底提示要等图片处理完、看摘要再定（带图轮条件不同），这里先留空，
@@ -1094,6 +1089,17 @@ class DeckAgent:
                                     isinstance(spec, dict)
                                     and (spec.get("function") or {}).get("name")
                                     in SKILL_TOOLS
+                                )
+                            ]
+                        if kb_tool_blocked:
+                            # 本轮不查知识库（或已经预注入资料）：工具清单里直接摘掉。
+                            specs = [
+                                spec
+                                for spec in specs
+                                if not (
+                                    isinstance(spec, dict)
+                                    and (spec.get("function") or {}).get("name")
+                                    == "search_knowledge"
                                 )
                             ]
                         # 记忆工具只在「开启 + 本轮还没保存过」时给；关闭或已保存就不再下发。
@@ -1501,6 +1507,32 @@ class DeckAgent:
                     if isinstance(function, dict):
                         function["arguments"] = MEMORY_REDACTED_ARGS
 
+                # 本轮拦截了知识库路径（纯记忆 / 自我介绍 / 闲聊 / 明确说不查库），
+                # 或者已经预检索注入资料：specs 里已摘掉 search_knowledge，但模型仍可能
+                # 凭历史伪造调用。判 blocked：不执行、不占预算；参数打码，用户原话不进
+                # SSE / 历史 / 日志。
+                if kb_tool_blocked:
+                    for plan in plans:
+                        if plan.get("name") != "search_knowledge":
+                            continue
+                        plan["blocked"] = True
+                        plan["args"] = {}
+                        plan["arguments"] = '{"query":"[已隐藏]"}'
+                        if kb_suppressed:
+                            plan["result"] = (
+                                "本轮用户没有要求查知识库（只是让你记住信息 / 自我介绍 / "
+                                "闲聊，或明确说不要查知识库）；不能调用 search_knowledge，"
+                                "直接按普通对话回应。"
+                            )
+                        else:
+                            plan["result"] = (
+                                "本轮已经预检索并注入了知识库资料；不要再调用 "
+                                "search_knowledge，直接用上面的资料回答。"
+                            )
+                        function = (plan.get("call") or {}).get("function")
+                        if isinstance(function, dict):
+                            function["arguments"] = plan["arguments"]
+
                 # 禁用态：specs 里已经摘掉技能工具，但模型仍可能凭历史/记忆伪造调用。
                 # 直接判 blocked：不执行、不占工具预算；回执告诉模型按普通对话继续。
                 if decision.get("disabled"):
@@ -1514,7 +1546,18 @@ class DeckAgent:
                             )
 
                 for plan in plans:
+                    if plan.get("blocked"):
+                        continue
                     _repair_search_arguments(plan, user_input)
+                    if plan.get("_invalid_query"):
+                        # 空值 / test 这类占位符不查库；参数里也不回填用户原话。
+                        plan["blocked"] = True
+                        plan["args"] = {}
+                        plan["result"] = (
+                            "search_knowledge 的 query 是空值或占位符（如 test / 测试），"
+                            "不能拿去检索。请用用户问题里的具体技术词重新调用一次；"
+                            "问题与知识库无关时不要调用。"
+                        )
                 # 先把所有 tool_start 发出去，前端立刻把所有卡片画出来
                 for plan in plans:
                     yield {
@@ -1526,7 +1569,7 @@ class DeckAgent:
                 # 搜索类工具硬限制：一轮最多 2 次；查询词几乎一样就直接复用上次结果
                 for plan in plans:
                     name = plan["name"]
-                    if name not in SEARCH_TOOLS:
+                    if name not in SEARCH_TOOLS or plan.get("blocked"):
                         continue
                     bag = _query_bag(plan.get("arguments"))
                     cached = search_cache.get(name) or []

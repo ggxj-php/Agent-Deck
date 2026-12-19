@@ -5,6 +5,7 @@
 """
 
 import os
+import re
 
 from . import kb
 from .config import KNOWLEDGE_DIR
@@ -113,8 +114,106 @@ EMOTION_HINTS = (
 )
 PSYCH_QUERY = " psychology emotion feeling"
 
-# 明确问“知识库/教材/书”时，不论主题都查。
+# 这些词只是“提到”资料，不等于用户要求查库；是否强制要看有没有真正的查询语气。
 EXPLICIT_HINTS = ("知识库", "教材", "课本", "书里", "第几章", "这本书", "资料库", "书库")
+# 只有「查一下知识库 / 知识库里有没有 / 根据教材讲解」这类明确指向资料的请求才强制。
+_EXPLICIT_REQUEST_HINTS = (
+    "查一下",
+    "查查",
+    "查下",
+    "查询",
+    "帮我查",
+    "搜一下",
+    "搜搜",
+    "搜索知识库",
+    "检索",
+    "翻一下",
+    "翻翻",
+    "找一下",
+    "找找",
+    "有没有",
+    "哪一章",
+    "第几章",
+    "哪一页",
+    "第几页",
+    "根据教材",
+    "按教材",
+    "照着教材",
+    "根据课本",
+    "按课本",
+    "照着课本",
+    "看教材",
+    "翻教材",
+    "教材里",
+    "课本里",
+    "讲解一下",
+)
+_EXPLICIT_QUERY_RE = re.compile(
+    r"(?:查|搜|搜索|检索|翻|调|找|看)(?:一下|一查|查|搜|下)?(?:知识库|资料库|书库|教材|课本)"
+)
+
+# 只是让助手「记住」信息 / 自我介绍 / 寒暄：不是知识型问题。这类话必须在
+# kb.relevant 之前拦截，否则「我是计算机专业的学生」也可能被当成知识库命中，
+# 触发预检索、误导提示和强制 search_knowledge（线上截图里就搜出了无关的 LeetCode）。
+MEMORY_REQUEST_HINTS = (
+    "帮我记住",
+    "帮我记一下",
+    "帮我记下",
+    "请记住",
+    "请记一下",
+    "请记下",
+    "记住",
+    "记一下",
+    "记下",
+    "帮我记",
+    "存到记忆",
+    "保存到记忆",
+    "写入记忆",
+    "记到记忆",
+)
+SELF_INTRO_HINTS = (
+    "我是",
+    "我叫",
+    "我学",
+    "我在读",
+    "我读",
+    "我的专业",
+    "我来自",
+    "我从事",
+)
+CHITCHAT_HINTS = (
+    "你好",
+    "您好",
+    "哈喽",
+    "嗨",
+    "在吗",
+    "谢谢",
+    "感谢",
+    "辛苦",
+    "哈哈",
+    "早安",
+    "午安",
+    "晚安",
+    "拜拜",
+    "再见",
+    "好的",
+    "收到",
+)
+# 明确说别查知识库 / 教材：否定优先于「知识库」这个显式提示词。
+_NO_KB_NOUNS = ("知识库", "资料库", "书库", "教材", "课本", "这本书", "书里")
+_NO_KB_NEGATION = re.compile(r"(?:别|不要|不用|无需|不必|先别)(?:再)?(?:查|搜|检索|翻|调|用|看)")
+_NO_KB_STANDALONE = (
+    "别搜了",
+    "不用搜了",
+    "不要搜了",
+    "别检索了",
+    "不用检索了",
+    "不要检索了",
+)
+
+# 网页聊天会在用户原话后面拼附件清单 / 上一轮中断检查点；这些都不是用户这轮
+# 说的话，判断意图前先按第一个标记截断（和 kb/index.py 的本地检索保持一致）。
+_NOISE_MARKERS = ("[附件 #", "【上一轮中断检查点】")
 
 # 带这些问法时，即使主题词没命中，也先试着检索；新加的文件可能没写进关键词。
 QUESTION_HINTS = (
@@ -313,7 +412,8 @@ def prefetch_context(text):
     return (
         f"{catalog}\n\n【服务端知识库预检索】已针对本轮问题自动检索知识库。"
         "以下是检索到的片段，可能不完全相关：先判断是否真能回答本轮问题；"
-        "相关就用并注明出处，不相关就忽略，不要硬套。资料不够再补 search_knowledge。\n\n" + result
+        "相关就用并注明出处，不相关就忽略，不要硬套；资料不够就直接按通用知识补充说明。\n\n"
+        + result
     )
 
 
@@ -340,20 +440,177 @@ def _is_forceable(text):
     return any(term in low for term in _dynamic_terms(dirs, files))
 
 
-def route(text):
-    """混合路由：high=可强制；medium=只提示；None=不相关。
+def _is_no_kb_request(low):
+    """用户是否明确说「别查知识库」：否定优先于 EXPLICIT_HINTS。"""
+    if any(phrase in low for phrase in _NO_KB_STANDALONE):
+        return True
+    for noun in _NO_KB_NOUNS:
+        start = 0
+        while True:
+            idx = low.find(noun, start)
+            if idx < 0:
+                break
+            before = low[max(0, idx - 10) : idx]
+            match = _NO_KB_NEGATION.search(before)
+            if match and len(before) - match.end() <= 3:
+                return True
+            after = low[idx + len(noun) : idx + len(noun) + 6]
+            if _NO_KB_NEGATION.match(after):
+                return True
+            start = idx + len(noun)
+    return False
 
-    关键：**不在关键词命中的瞬间就断定「知识库覆盖」**。先问知识库本身（一次轻量
-    检索 + 相关性门槛），库里真没有相关内容的主题（比如中文软件工程教材）就别提示
-    模型去检索，否则它会拿到一堆 leetcode / oi-wiki 片段后反复换词重搜。
+
+def _strip_noise(text):
+    """忽略服务端拼进来的附件清单 / 中断检查点及其后文，只看用户这轮说的话。"""
+    if not isinstance(text, str):
+        return ""
+    for marker in _NOISE_MARKERS:
+        cut = text.find(marker)
+        if cut >= 0:
+            text = text[:cut]
+    return text.strip()
+
+
+# 「记住我最喜欢数据结构」「记住我的教材是操作系统」只是个人事实，不能因为出现
+# 专业词 / 教材名就放行；只有真正的提问语气或任务请求才算混合请求。
+_QUESTION_TONE_HINTS = QUESTION_HINTS + (
+    "第几章",
+    "哪一章",
+    "第几页",
+    "哪一页",
+    "什么意思",
+    "说的是什么",
+    "怎么讲",
+)
+_TASK_TONE_HINTS = (
+    "帮我",
+    "帮忙",
+    "请帮",
+    "请你",
+    "请问",
+    "请教",
+    "麻烦",
+    "替我",
+    "给我",
+    "写个",
+    "写一个",
+    "写一份",
+    "实现一个",
+    "实现一下",
+    "生成",
+    "画个",
+    "画一张",
+    "做个",
+    "做一份",
+    "设计一",
+    "列一下",
+    "列出",
+    "总结一下",
+    "翻译",
+    "解释一下",
+    "分析一下",
+    "计算一下",
+    "比较一下",
+    "对比一下",
+    "推荐",
+    "优化",
+    "改成",
+    "检查",
+    "审查",
+    "讲一下",
+    "讲讲",
+    "说说",
+    "看一下",
+    "看看",
+    "教我",
+)
+
+
+def _has_question_or_task_tone(low):
+    """有没有真正的提问 / 任务语气（不是只出现专业词或资料名）。"""
+    if "?" in low or "？" in low:
+        return True
+    if any(word in low for word in _QUESTION_TONE_HINTS):
+        return True
+    return any(word in low for word in _TASK_TONE_HINTS)
+
+
+def _is_explicit_kb_request(low):
+    """是否明确要求查知识库 / 按教材讲解；只提到「教材 / 知识库」不算。"""
+    if _EXPLICIT_QUERY_RE.search(low):
+        return True
+    if not any(noun in low for noun in EXPLICIT_HINTS):
+        return False
+    return any(hint in low for hint in _EXPLICIT_REQUEST_HINTS)
+
+
+def _starts_with_self_intro(low):
+    head = low.lstrip(" \t\r\n，,。.!！?？~～、:：;；\"'“”‘’")
+    for word in SELF_INTRO_HINTS:
+        if not head.startswith(word):
+            continue
+        if word == "我是" and head[len(word) : len(word) + 1] in ("不", "否"):
+            continue
+        return True
+    return False
+
+
+def _is_pure_conversational(low):
+    """纯记忆 / 自我介绍 / 闲聊，没有真正的问题或任务。"""
+    # 「帮我记住…」里的「帮我」是记忆请求的前缀，不是任务请求；先换成「记住」
+    # 再看任务语气，免得「帮我记住我喜欢咖啡」被当成任务而不拦截。
+    rest = low
+    for phrase in ("帮我记住", "帮我记下", "帮我记一下", "帮我记"):
+        rest = rest.replace(phrase, "记住")
+    marked = (
+        any(word in rest for word in MEMORY_REQUEST_HINTS)
+        or _starts_with_self_intro(rest)
+        or any(word in rest for word in CHITCHAT_HINTS)
+    )
+    return marked and not _has_question_or_task_tone(rest)
+
+
+def _suppressed(reason):
+    """拦截本轮知识库路径：core 据此不预检索、不提示、不下发 search_knowledge。"""
+    print(f"[kb-router] suppressed intent ({reason})", flush=True)
+    return {
+        "level": "none",
+        "force": False,
+        "fallback": False,
+        "hint": "",
+        "suppress": True,
+    }
+
+
+def route(text):
+    """混合路由：high=明确要求查库，强制调用；medium=主题相关，只给可选提示；
+    None=不相关；带 suppress=True 的表示拦截本轮知识库路径（纯记忆 / 自我介绍 /
+    闲聊 / 明确拒绝查库）。
+
+    关键：**不在关键词命中的瞬间就断定「知识库覆盖」**。先排除非知识型意图，再问
+    知识库本身（一次轻量检索 + 相关性门槛）。只有用户明确要求查知识库时才强制调用
+    工具；其它情况都给模型选择权，避免它拿到一堆 leetcode / oi-wiki 片段后反复换词
+    重搜，或把「我是计算机专业的学生」这种话也拿去检索。
     """
-    text = str(text or "").strip()
-    if not is_substantive(text):
+    # 先剥掉服务端拼进来的附件清单 / 中断检查点，只看用户这轮真正说的话；
+    # 纯记忆判断必须在任何查库动作之前完成。
+    text = _strip_noise(str(text or ""))
+    if not text:
         return None
     low = text.casefold()
-    explicit = any(word.casefold() in low for word in EXPLICIT_HINTS)
-    keyword_hit = _is_high_confidence(text)
-    corpus_hit = kb.relevant(text)  # True/False；索引建索引中返回 None（不确定）
+    # 顺序很重要：明确拒绝查库 > 明确要求查库 > 纯记忆 / 自我介绍 / 闲聊。
+    # 明确查库不能被「你好，查一下知识库里的…」这种寒暄误拦；纯记忆判断仍在
+    # 任何 kb.relevant 之前完成，避免预检索。
+    if _is_no_kb_request(low):
+        return _suppressed("explicit_no_kb")
+    explicit = _is_explicit_kb_request(low)
+    if not explicit:
+        if _is_pure_conversational(low):
+            return _suppressed("memory_or_chitchat")
+        if not is_substantive(text):
+            return None
+    corpus_hit = None
     emotion = any(word in low for word in EMOTION_HINTS)
     catalog = catalog_text()
     query_rule = (
@@ -361,43 +618,40 @@ def route(text):
         "不能写 x、query、test 这类占位符。"
     )
     if explicit:
+        # 只有用户明确要求查知识库时才强制；没内容也让模型得到「没找到」。
         force = True
+        level = "high"
         hint = (
             f"{catalog}\n\n【知识库路由】用户明确要求查知识库。"
             f"请先调用 search_knowledge 检索；{query_rule}"
             "如果返回没有相关内容，就直接说明知识库没有，不要反复换词重搜。"
         )
-    elif corpus_hit is True:
-        force = True
-        hint = (
-            f"{catalog}\n\n【知识库路由】知识库里确实有相关内容。"
-            f"请先调用 search_knowledge 检索；{query_rule}"
-            "只查一次，用返回的资料回答；返回没有相关内容就直接说没有，不要硬搜。"
-        )
-    elif keyword_hit:
-        # 关键词像知识库主题，但库里没检索到（或索引还没好）：只给软提示，不逼检索
-        level = "medium"
-        why = "知识库里没有检索到相关内容" if corpus_hit is False else "知识库索引暂未就绪"
-        hint = (
-            f"{catalog}\n\n【知识库路由】{why}；不要硬套知识库资料，"
-            "直接按通用知识回答即可。确有必要可以调用 search_knowledge 查一次确认；"
-            "返回没有就停，不要换词反复搜。"
-        )
-        force = False
     else:
-        if corpus_hit is False and not keyword_hit:
+        keyword_hit = _is_high_confidence(text)
+        if not keyword_hit:
+            # 普通问题 / 无主题词：工具照常可选，但不 force、也不注入引导提示。
             return None
+        corpus_hit = kb.relevant(text)  # True/False；索引建索引中返回 None（不确定）
         force = False
-        hint = (
-            f"{catalog}\n\n【知识库路由】本轮问题可能需要知识库资料。"
-            "如果确实相关，调用 search_knowledge 时也要用具体检索词，"
-            "不能写 x、query、test 这类占位符；不相关就正常回答。"
-        )
-    level = "high" if force else "medium"
-    fallback = bool(emotion and not force)
+        level = "medium"
+        if corpus_hit is True:
+            hint = (
+                f"{catalog}\n\n【知识库路由】知识库里可能有相关内容，但本轮不强制检索。"
+                "需要时再用具体检索词调用一次 search_knowledge；不相关就按通用知识回答，"
+                "不要硬套，也不要换词反复搜。"
+            )
+        else:
+            # 弱命中：不要求检索、不预注入；模型愿意查也只能自己决定。
+            why = "知识库里没有检索到相关内容" if corpus_hit is False else "知识库索引暂未就绪"
+            hint = (
+                f"{catalog}\n\n【知识库路由】{why}；直接按通用知识回答即可，"
+                "不要硬套知识库资料，也不要反复换词重搜。"
+            )
+    # 情感预注入只在知识库确有相关内容时兜底；弱命中不预注入（避免先注入再搜）。
+    fallback = bool(emotion and not force and corpus_hit is True)
     print(
-        f"[kb-router] route level={level} force={force} corpus={corpus_hit} "
-        f"keyword={keyword_hit} fallback={fallback}",
+        f"[kb-router] route level={level} force={force} keyword={bool(_is_high_confidence(text))} "
+        f"fallback={fallback}",
         flush=True,
     )
     return {"level": level, "force": force, "fallback": fallback, "hint": hint}

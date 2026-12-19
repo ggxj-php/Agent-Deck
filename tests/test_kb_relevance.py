@@ -57,13 +57,15 @@ def test_route_downgrades_when_corpus_has_no_hit(monkeypatch):
     assert "请先调用 search_knowledge 检索" not in r["hint"]
 
 
-def test_route_forces_when_corpus_has_content(monkeypatch):
-    """知识库里真有内容（算法题）：保持原来的强制检索行为。"""
+def test_route_does_not_force_without_explicit_request(monkeypatch):
+    """知识库命中不等于强制：只有用户明确要求查库才 force，普通技术问题给工具但不逼检索。"""
     monkeypatch.setattr(kb_router.kb, "relevant", lambda text, top_k=3: True)
     r = kb_router.route("红黑树插入旋转的时间复杂度怎么算")
-    assert r["level"] == "high"
-    assert r["force"] is True
-    assert "请先调用 search_knowledge 检索" in r["hint"]
+    assert r is not None
+    assert r["level"] == "medium"
+    assert r["force"] is False
+    assert r.get("suppress") is not True
+    assert "请先调用 search_knowledge 检索" not in r["hint"]
 
 
 def test_route_explicit_kb_request_keeps_force(monkeypatch):

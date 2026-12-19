@@ -20,6 +20,43 @@ _CACHE_MAX = 200
 # 就不写缓存。用前缀判断，免得两个模块之间再多一个常量依赖。
 _BUILDING_HINT = "知识库索引正在"
 
+# 空值 / 测试词这类占位 query：一律不查库。模型偷懒拿「test」「测试」来检索时，
+# 真实检索只会带出一堆无关片段（线上截图里就是这样搜出无关 LeetCode 的）。
+PLACEHOLDER_QUERIES = frozenset(
+    {
+        "x",
+        "a",
+        "q",
+        "query",
+        "search",
+        "test",
+        "null",
+        "none",
+        "...",
+        "。",
+        "，",
+        "测试",
+        "测试查询",
+        "测试占位符勿用",
+        "测试占位符",
+        "测试占位词",
+        "测试占位",
+        "占位符勿用",
+        "placeholder",
+        "keyword",
+        "检索词",
+        "关键词",
+        "demo",
+        "sample",
+    }
+)
+
+
+def is_placeholder_query(query):
+    """query 是不是空值 / 占位符（精确匹配，避免误伤「Python 占位符语法」这类正题）。"""
+    text = str(query or "").strip().casefold()
+    return len(text) < 2 or text in PLACEHOLDER_QUERIES
+
 
 def _cache_key(query, top_k):
     try:
@@ -73,6 +110,11 @@ SPECS = [
 
 def search_knowledge(query: str, top_k: int = KB_TOP_K) -> str:
     """在知识库里检索，返回拼好的原文片段（同一问题重复调用走缓存）。"""
+    if is_placeholder_query(query):
+        return (
+            "没有检索：query 不能是空值或 test / 测试这类占位符。"
+            "请用用户问题里的具体技术词重新调用一次；问题与知识库无关时不要调用。"
+        )
     key = _cache_key(query, top_k)
     now = time.time()
     with _CACHE_LOCK:
