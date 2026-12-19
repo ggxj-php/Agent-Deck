@@ -11,7 +11,9 @@
     管跨语言——「内存取证」和 "memory forensics" 在词表上零交集，靠这一路才打得到
     英文教材。不用向量模型、不花那份钱。这一路只在英文内容里找（中文块有原查询那一路
     兜着，英文关键词落在它们身上纯是噪声）。
-  · 向量：问题和原文都算成语义向量比远近（见 embed.py）。要配 key，配了才有这一路。
+  · 向量：问题和原文都算成语义向量比远近。提供商模式见 embed.py（要配 key）；显式
+    打开本机 BGE（TAFFY_KB_BGE_DB）时走 local_bge.py：远程那路整个关掉，向量从离线
+    预编码的 SQLite 库按块序读成 float32 矩阵，查询直接 `matrix @ query`。
 
 每一路先按**自己的证据**判相关（词匹配看查询词覆盖率、英文看译词覆盖率、向量看原始
 余弦相似度），只把过关的候选送去融合；融合去重之后才截断到 top_k。这样前排候选被
@@ -27,6 +29,7 @@ import math
 import os
 import pickle
 import re
+import threading
 import time
 
 import numpy as np
@@ -45,7 +48,7 @@ from ..config import (
     KNOWLEDGE_DIR,
 )
 from ..context import text_tokens
-from . import embed, loader, translate
+from . import embed, loader, local_bge, translate
 from .lexicon import expand
 
 # 缓存结构变了就把版本号加一，旧缓存会自动失效重建
@@ -75,6 +78,10 @@ _RRF_K = 60
 _VECTOR_MIN = float(os.environ.get("KB_VECTOR_MIN", "0.64") or 0.64)
 # 算向量分数时一次处理多少行。分块是为了别一次多出几百 MB 的临时数组。
 _VECTOR_BLOCK = 8192
+# 本地模式下，查询里在索引词表上根本没有的词（OOV）按「已知词最大 idf 的这么多倍」
+# 计权。OOV 往往正是最专的那个词（专名 / 领域词），不能从覆盖率分母里悄悄消失——
+# 否则「喜欢 咖啡」里只有「喜欢」有 idf，覆盖率就成了 100%，一句闲聊也判成命中。
+_LOCAL_OOV_WEIGHT = 2.0
 
 # 跨语言补进来的词打这个折扣（见 lexicon.py）。比原文分词低一档，是为了让
 # 「同语言的命中」优先：中文提问先出中文资料，英文教材作为补充而不是反客为主。
@@ -223,12 +230,16 @@ def _query_terms(query):
     return list(terms.items())
 
 
-def _term_coverage(terms, postings, idf, chunk_idx):
+def _term_coverage(terms, postings, idf, chunk_idx, originals=()):
     """查询词对单个块的 IDF 加权覆盖率。
 
     返回 (覆盖率, 命中词里的最大 idf, 查询词里的最大 idf)。
     RRF 只看名次，完全不判断「这段到底相不相关」；这个函数给检索结果补上内容层面的
     相关度，供 knowledge/ 没覆盖的主题直接判为没找到（见 KnowledgeBase.search）。
+
+    originals 是查询里**原样**出现的词（不含 lexicon 补词），只有本地模式传：索引里
+    没有的 OOV 原词要按 _LOCAL_OOV_WEIGHT 算进分母。不传时规则跟以前完全一样，旧模式
+    的行为不受影响。
     """
     total = 0.0
     hit = 0.0
@@ -255,12 +266,14 @@ def _term_coverage(terms, postings, idf, chunk_idx):
                 max_hit = idf_term
     if total <= 0.0:
         return 0.0, max_hit, max_query
+    missing = len({term for term in originals if idf.get(term, 0.0) <= 0.0})
+    total += missing * max_query * _LOCAL_OOV_WEIGHT
     return hit / total, max_hit, max_query
 
 
-def _relevant_by_terms(terms, postings, idf, chunk_idx):
+def _relevant_by_terms(terms, postings, idf, chunk_idx, originals=()):
     """按覆盖率 + 内容词两条规则判断块是否真的相关。"""
-    coverage, max_hit, max_query = _term_coverage(terms, postings, idf, chunk_idx)
+    coverage, max_hit, max_query = _term_coverage(terms, postings, idf, chunk_idx, originals)
     if max_query <= 0.0:
         return False
     if coverage < KB_MIN_COVERAGE:
@@ -303,6 +316,44 @@ def _is_chinese(text):
     """
     letters = len(_LETTER.findall(text))
     return letters >= 20 and len(_CJK.findall(text)) * 5 >= letters
+
+
+# 用户输入里会混着附件清单和上一轮中断检查点（core.py 从网页输入拼进来的）；这些不是
+# 检索内容。本地模式从第一个标记处截断，避免把附件路径 / 断点正文发给本机向量服务。
+_NOISE_MARKERS = ("[附件 #", "【上一轮中断检查点】")
+
+# 英文检索词只认 ASCII 词（lexicon 反查时还会带出中文词，那些不归英文那一路）
+_ENGLISH_TERM = re.compile(r"[a-z][a-z0-9+#.]*")
+
+
+def _strip_noise(text):
+    """去掉附件清单 / 中断检查点标记及其后文；不是字符串就当空。"""
+    if not isinstance(text, str):
+        return ""
+    for marker in _NOISE_MARKERS:
+        cut = text.find(marker)
+        if cut >= 0:
+            text = text[:cut]
+    return text.strip()
+
+
+def _english_terms(query):
+    """本地模式的英文检索词：不花翻译的钱，直接用 lexicon 的术语对照取英文词。
+
+    lexicon 双向映射会同时给出英文词和中文词，这里只留英文——`_rank_english` 只查
+    英文内容，中文词补进去纯是噪声。
+    """
+    words = []
+    seen = set()
+    for token in expand(query):
+        token = str(token).strip().lower()
+        if token in seen or not _ENGLISH_TERM.fullmatch(token):
+            continue
+        seen.add(token)
+        words.append(token)
+        if len(words) >= 12:
+            break
+    return " ".join(words)
 
 
 def _split(text, size=KB_CHUNK_SIZE, overlap=KB_CHUNK_OVERLAP, max_tokens=0):
@@ -479,11 +530,14 @@ def _load_cache_file():
         return _SafeUnpickler(f).load()
 
 
-def _read_cache(want_vectors, embed_sig, chunk_params):
+def _read_cache(want_vectors, embed_sig, chunk_params, local=False):
     """读缓存。
 
     换了向量模型（或维度）就把存着的向量全丢掉——旧向量跟新模型不在同一个空间里，
     留着算出来的分数是错的。分块和分词还能继续用，不用重新解析一遍 PDF。
+
+    local=True（本机 BGE 模式）时向量根本不在 pkl 里：提供商模式留下的向量一律清掉，
+    纯词的分块 / 分词照旧复用（切到本地不用重解析 PDF，也不占内存存两份）。
 
     切块参数对不上就整份丢掉重切（老缓存里没这个字段，按当年的默认参数算，所以
     参数没变的话老缓存照样能用，不会白重算一遍向量）。
@@ -503,7 +557,10 @@ def _read_cache(want_vectors, embed_sig, chunk_params):
     if not _same_chunk_params(stored, chunk_params):
         return {}
     files = cache.get("files", {})
-    if want_vectors and cache.get("embed") != embed_sig:
+    if local:
+        for entry in files.values():
+            entry.pop("vectors", None)
+    elif want_vectors and cache.get("embed") != embed_sig:
         for entry in files.values():
             entry.pop("vectors", None)
     if cache.get("tokenizer") != _tokenizer_signature():
@@ -614,14 +671,16 @@ class _SparseIndex:
 class _VectorIndex:
     """向量索引：所有块的向量拼成一个大矩阵，检索时跟问题的向量算余弦。
 
-    向量建库时就归一化过了，所以点积就是余弦相似度。矩阵存 float16 省一半内存
-    （8.5 万块 × 1024 维约 174MB），算的时候分块升到 float32，避免一次多出
-    几百 MB 的临时数组。
+    向量建库时就归一化过了，所以点积就是余弦相似度。提供商模式的矩阵存 float16 省
+    一半内存（8.5 万块 × 1024 维约 174MB），算的时候分块升到 float32，避免一次多出
+    几百 MB 的临时数组。本地模式（local_bge.load_matrix）拿到的已经是预加载的 float32
+    矩阵：直接 `matrix @ query` 一次算完（实测 19ms），不再逐块重复升精度（190ms）。
     """
 
     def __init__(self, matrix):
-        self.matrix = matrix               # (块数, 维度) float16，已归一化
+        self.matrix = matrix               # (块数, 维度) 已归一化；本地是 float32
         self.size = int(matrix.shape[0])
+        self._direct = matrix.dtype == np.float32
 
     def scores(self, vector):
         """返回每个块的余弦相似度（float32 向量）。"""
@@ -631,6 +690,8 @@ class _VectorIndex:
         if not self.size or norm == 0.0:
             return out
         query /= norm
+        if self._direct:
+            return self.matrix @ query
         for start in range(0, self.size, _VECTOR_BLOCK):
             stop = min(start + _VECTOR_BLOCK, self.size)
             out[start:stop] = self.matrix[start:stop].astype(np.float32) @ query
@@ -652,6 +713,8 @@ class KnowledgeBase:
         self.max_tokens = 0      # 这次建索引用的「单条输入上限」，0 = 不限
         self.embed_note = ""     # 那个上限是怎么来的（后台显示用）
         self.vector_missing = 0  # 没算上向量的块数（多半是限流，下次重启会接着补）
+        self.local = False       # 本地 BGE 模式（TAFFY_KB_BGE_DB 打开时 build 里置真）
+        self._fill_started = threading.Event()   # 后台补缺块线程只许一个
         # 建索引的进度，后台拿 progress_snapshot() 显示（见 kb/__init__.py 的 stats）
         self.progress = {
             "stage": "还没开始",
@@ -676,7 +739,7 @@ class KnowledgeBase:
         就卡在向量那一段上，看这个数就知道是接口慢还是自己在磨蹭。
         """
         snapshot = dict(self.progress)
-        snapshot.update(embed.progress())
+        snapshot.update(local_bge.progress() if self.local else embed.progress())
         if snapshot.get("stage") != "正在建":
             snapshot["vectors"] = self.vector_count()
         started = self.progress.get("started") or 0.0
@@ -687,19 +750,33 @@ class KnowledgeBase:
         return snapshot
 
     def build(self):
-        """扫描 knowledge/ 建索引，返回块数。没变的部分走缓存，不重复解析、不重复花钱。"""
-        want_vectors = embed.enabled()
-        embed_sig = embed.signature() if want_vectors else ""
-        # 向量模型单条输入的上限：后台填了就用填的，没填自动探一次（见 kb/embed.py）。
-        # 块长按它收口——小窗口的模型（512 / 256 / 128）配 500 字的块会被静默截断或者 400。
-        probed = want_vectors
-        max_tokens = embed.max_input_tokens() if want_vectors else 0
+        """扫描 knowledge/ 建索引，返回块数。没变的部分走缓存，不重复解析、不重复花钱。
+
+        本地 BGE（TAFFY_KB_BGE_DB 打开）走另一条路：远程向量化整条关掉（不探测、不发
+        请求、不往 pkl 里存向量），分块复用纯词缓存（max_tokens=0）；建完按 self.chunks
+        顺序把离线预编码的 512 维向量读成 float32 矩阵。库里缺的块留零向量：词检索照常，
+        后台再低速补（见 kb/__init__.py 的 _fill_loop）。
+        """
+        local = local_bge.enabled()
+        self.local = local
+        remote = not local and embed.enabled()       # 数据库打开时禁用旧远程 embed
+        want_vectors = local or remote
+        embed_sig = local_bge.signature() if local else (embed.signature() if remote else "")
+        # 远程模式的单条输入上限要走网络探测；本地模式用纯词（max_tokens=0）分块，
+        # 超窗口的长块由 local_bge.fill_missing 切 320 字段再编码。
+        probed = remote
+        max_tokens = embed.max_input_tokens() if remote else 0
         # 探测没探出来时这个值不可信（分不清是「真不限」还是「没探到」），别写进指纹，
         # 免得下次探成功值一变就把整个缓存判过期、向量全白重算（见 _chunk_params）。
-        max_tokens_known = embed.max_input_tokens_known() if want_vectors else True
+        max_tokens_known = embed.max_input_tokens_known() if remote else True
         chunk_params = _chunk_params(max_tokens, max_tokens_known)
-        cached = _read_cache(want_vectors, embed_sig, chunk_params)
-        embed.reset_progress()
+        cached = _read_cache(remote, embed_sig, chunk_params, local)
+        self.vector_error = ""
+        self.vector_missing = 0
+        if local:
+            local_bge.reset_progress()
+        else:
+            embed.reset_progress()
         names = _scan()
         known = set(names)
         self.progress.update(stage="正在建", files_total=len(names), files_done=0,
@@ -720,14 +797,14 @@ class KnowledgeBase:
             signature = (stat.st_mtime, stat.st_size)
             entry = cached.get(rel_path)
 
-            # 文件变了要重来；向量这一路开着但缓存里没有向量，也得重来
+            # 文件变了要重来；远程向量这一路开着但缓存里没有向量，也得重来
             stale = not entry or entry.get("signature") != list(signature)
-            if not stale and want_vectors and "vectors" not in entry:
+            if not stale and remote and "vectors" not in entry:
                 stale = True
 
             if stale:
                 entry = None
-                if want_vectors and not vector_stopped:
+                if remote and not vector_stopped:
                     try:
                         entry = _parse(rel_path, full_path, signature, True, max_tokens)
                     except embed.EmbedConfigError as exc:
@@ -793,7 +870,12 @@ class KnowledgeBase:
         self.embed_note = embed.probe_note() if probed else ""
         # 先把带向量的缓存写到盘上，再从 files 里摘掉拼成矩阵，省得内存里存两份
         _write_cache(files, embed_sig, chunk_params)
-        self._vector = self._load_vectors(files) if want_vectors else None
+        if remote:
+            self._vector = self._load_vectors(files)
+        elif local:
+            self._load_local_vectors()
+        else:
+            self._vector = None
         self.progress["stage"] = self._done_stage(want_vectors, corpus)
         return len(corpus)
 
@@ -841,6 +923,53 @@ class KnowledgeBase:
         self.vector_missing = missing
         return _VectorIndex(matrix)
 
+    def _load_local_vectors(self):
+        """本地模式：把离线预编码库按 self.chunks 顺序读成 float32 矩阵。
+
+        库不可用（不存在 / 模型指纹不符 / 维度损坏 / 零向量）时整库拒绝：这一路关掉，
+        纯词检索照常，原因写进 vector_error 给后台看（降级不影响 BM25）。
+        """
+        matrix, missing = local_bge.load_matrix(self.chunks)
+        self.vector_missing = missing
+        if matrix is None:
+            self._vector = None
+            self.vector_error = (
+                "本机向量库不可用（库不存在 / 模型指纹不符 / 向量损坏），这次先用词检索："
+                "确认 TAFFY_KB_BGE_DB 指向离线建好的 bge-small-zh-v1.5 库"
+            )
+            return
+        self._vector = _VectorIndex(matrix)
+
+    def reload_local_vectors(self):
+        """缺块补完后重新加载一次向量矩阵；成功返回 True（调用方据此换代）。"""
+        if not self.local:
+            return False
+        matrix, missing = local_bge.load_matrix(self.chunks)
+        if matrix is None:
+            return False
+        self._vector = _VectorIndex(matrix)
+        self.vector_missing = missing
+        return True
+
+    def fill_missing_vectors(self, limit=local_bge.FILL_LIMIT):
+        """补一小批缺失的文档向量，返回本次新增条数（每条立刻落盘，见 local_bge）。"""
+        if not self.local or self._vector is None or self.vector_missing <= 0:
+            return 0
+        added = local_bge.fill_missing(self.chunks, limit)
+        if added > 0:
+            self.vector_missing = max(0, self.vector_missing - added)
+        return added
+
+    def begin_fill(self):
+        """后台补向量线程只许一个；抢到返回 True。"""
+        if self._fill_started.is_set():
+            return False
+        self._fill_started.set()
+        return True
+
+    def end_fill(self):
+        self._fill_started.clear()
+
     def search(self, query, top_k):
         """返回 [(分数, 块), ...]，按相关度从高到低，不相关的直接丢掉。
 
@@ -857,9 +986,16 @@ class KnowledgeBase:
         top_k = int(top_k or 0)
         if top_k <= 0:
             return []
+        if self.local:
+            # 用户输入里会混着附件清单 / 上一轮中断检查点（core.py 拼进来的），这些
+            # 不是检索内容：本地模式从标记处截断，免得把附件路径、断点正文发给 206。
+            query = _strip_noise(query)
+            if not query:
+                return []
 
         routes = [(self._rank_sparse(query), KB_SPARSE_WEIGHT)]
-        english = translate.to_english(query)
+        # 本地模式不花翻译的钱：英文那一路直接用 lexicon 的术语对照取英文关键词。
+        english = _english_terms(query) if self.local else translate.to_english(query)
         if english:
             routes.append((self._rank_english(english), KB_TRANSLATE_WEIGHT))
         if self._vector is not None:
@@ -879,20 +1015,25 @@ class KnowledgeBase:
         top = top[np.argsort(-scores[top])]
         return [(int(i), float(scores[i])) for i in top if scores[i] > floor]
 
-    def _term_filtered(self, terms, ranked):
+    def _term_filtered(self, terms, ranked, originals=()):
         """按查询词覆盖率 + 内容词规则筛掉凑数的候选（各路拿自己的证据来调）。"""
         index = self._index
         return [
             (i, score)
             for i, score in ranked
-            if _relevant_by_terms(terms, index.postings, index.idf, i)
+            if _relevant_by_terms(terms, index.postings, index.idf, i, originals)
         ]
 
     def _rank_sparse(self, query):
         """词匹配那路（原查询走这条，按来源加权），用查询词覆盖率判相关。"""
         terms = _query_terms(query)
         ranked = self._top(self._index.scores(terms, self._weights), 0.0)
-        return self._term_filtered(terms, ranked)
+        if not self.local:
+            return self._term_filtered(terms, ranked)
+        # 本地模式：原查询里库中没有的词（OOV）也算进覆盖率分母。否则「喜欢 咖啡」里
+        # 只有「喜欢」有 idf，一个泛词就能凑出 100% 覆盖率把不相关的内容强推出来。
+        originals = [token for token, weight in terms if weight >= 1.0]
+        return self._term_filtered(terms, ranked, originals)
 
     def _rank_english(self, query):
         """英文检索那一路：只在英文内容里找，并用**译词自己**的覆盖率当证据。
@@ -914,15 +1055,22 @@ class KnowledgeBase:
     def _rank_vector(self, query):
         """向量那路：原始余弦相似度低于 _VECTOR_MIN 的直接不参与排名。
 
-        向量服务挂了、key 填错了、返回的东西看不懂——一律返回空、把原因记下来，
-        让检索退回词匹配。知识库检索不该因为这一路出问题就整个用不了。
+        本地模式用 206 编码问题，提供商模式还是老接口。服务挂了、key 填错了、返回的
+        东西看不懂——一律返回空、把原因记下来，让检索退回词匹配。知识库检索不该因为
+        这一路出问题就整个用不了。
         """
         try:
-            vector = embed.embed_query(query)
+            vector = local_bge.embed_query(query) if self.local else embed.embed_query(query)
         except Exception as exc:
             self.vector_error = f"{type(exc).__name__}: {exc}"
             return []
-        return self._top(self._vector.scores(vector), _VECTOR_MIN - 1e-6)
+        if vector is None:
+            return []
+        try:
+            return self._top(self._vector.scores(vector), _VECTOR_MIN - 1e-6)
+        except Exception as exc:
+            self.vector_error = f"{type(exc).__name__}: {exc}"
+            return []
 
     def _fuse(self, routes, top_k):
         """RRF：每一路各按名次给分再相加。
