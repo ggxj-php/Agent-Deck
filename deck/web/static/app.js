@@ -1220,8 +1220,9 @@ function contentChunk(turn, text) {
   settleThinking(turn);
   if (!turn.content) {
     const box = el('div', 'content');
-    // 已有执行过程组时，正文先放组里；收尾再把最后一段移到组外当最终答案
-    (turn.process ? turn.process.body : turn.bubble).appendChild(box);
+    // 流式正文始终放在执行过程组外面：组默认折叠，答案在跑的时候就该看得见。
+    // 后面的工具/中间产物开始时，toolStart / addArtifact 才把上一段收进组里。
+    turn.bubble.appendChild(box);
     turn.content = { el: box, raw: '', pending: false, turn };
   }
   turn.content.raw += text;
@@ -1256,9 +1257,10 @@ function toolStart(turn, name, args) {
 
   card.append(summary, body);
   const process = ensureProcess(turn);
+  absorbStreamedContent(turn);   // 工具开始前已经流出来的正文：收进组里，别挡最终答案
   process.body.appendChild(card);
   process.tools += 1;
-  process.meta.textContent = `执行中 · ${process.tools} 个工具调用`;
+  process.meta.textContent = `执行中 · ${process.tools} 个工具`;
   // 按出现顺序存：一轮里同名工具可能调两次，用 name 当 key 后面那张会把前面顶掉
   turn.tools.push({ name, card, done: false });
   updateToBottom();
@@ -1277,11 +1279,12 @@ function toolEnd(turn, name, result) {
   updateToBottom();
 }
 
-/* 第一个思考/工具事件出现时，建一个总的“执行过程”组；运行中展开。 */
+/* 第一个思考/工具事件出现时，建一个总的“执行过程”组。
+   运行中也默认折叠成一行：标题 + 工具数 + 状态，用户自己点开才看细节。 */
 function ensureProcess(turn) {
   if (turn.process) return turn.process;
   const box = el('details', 'process');
-  box.open = true;
+  box.open = false;
   const summary = el('summary');
   const name = el('span', 'pname');
   name.textContent = '执行过程';
@@ -1291,62 +1294,71 @@ function ensureProcess(turn) {
   const body = el('div', 'process-body');
   box.append(summary, body);
   turn.bubble.appendChild(box);
-  // 建组之前已经冒出来的正文/表情也算过程，一并收进来
-  Array.from(turn.bubble.children).forEach((child) => {
-    if (child !== box && child.classList && child.classList.contains('content')) {
-      body.appendChild(child);
-    }
-  });
+  // 不在建组时吞正文：流式正文要一直留在组外看得见。
+  // 等真的有工具/中间产物开始时，才由 absorbStreamedContent 把上一段收进组。
   turn.process = { box, body, meta, name, tools: 0, artifacts: 0 };
   return turn.process;
 }
 
-/* 一轮结束后，只折这一个“执行过程”总组；最终正文/产物留在组外。 */
+/* 工具/中间产物开始时：把组外已经流出来的这一段正文、表情收进执行过程组。
+   交付物（deliverable）、Todo 卡和问答卡是给用户看的，永远留在组外。 */
+function absorbStreamedContent(turn) {
+  if (!turn || !turn.process) return;
+  // 最终答复已经落地（answer/失败/中断）之后不该再吸正文：异常迟到的工具事件
+  // 不能把组外的最终答案吞进折叠组里。
+  if (turn.finalSeen || turn.failed || turn.interrupted) return;
+  const body = turn.process.body;
+  Array.from(turn.bubble.children).forEach((child) => {
+    if (child === turn.process.box || !child.classList) return;
+    if (child.classList.contains('deliverable')) return;
+    if (child.classList.contains('content') || child.classList.contains('sticker') ||
+        (child.classList.contains('artifact') && !child.classList.contains('deliverable'))) {
+      body.appendChild(child);
+    }
+  });
+}
+
+/* 一轮结束后整理执行过程组：最终正文/交付物留在组外，别的过程内容收进组里。
+   这里只更新状态文案，绝不改 open —— 组默认折叠；用户展开过就一直开着，
+   后面的工具事件、重连收尾都不能把它强行展开或反复关掉。 */
 function collapseProcess(turn) {
   if (!turn || !turn.process) return;
   const process = turn.process;
   const allContents = Array.from(turn.bubble.querySelectorAll('.content'));
-  let finalContent = null;
-  if (allContents.length && (turn.finalSeen || (!turn.failed && !turn.interrupted))) {
-    finalContent = allContents[allContents.length - 1];
-  }
-  if (finalContent) {
-    allContents.slice(0, -1).forEach((node) => process.body.appendChild(node));
-    // 最终正文必须在组外，哪怕它是在工具之后生成、刚才落在组里
-    if (finalContent.closest('.process')) {
-      finalContent.remove();
-      turn.bubble.appendChild(finalContent);
-    }
+  const finalContent = allContents.length ? allContents[allContents.length - 1] : null;
+  // 最后一段正文是最终答复，必须在组外；历史/异常路径下若落进组里，挪出来
+  if (finalContent && finalContent.closest('.process')) {
+    finalContent.remove();
+    turn.bubble.appendChild(finalContent);
   }
   // 交付物由 event.deliverable 明确标记，前端不再猜“最后一张图”
   // 交付图一律沉到正文最下面：模型可能画完图又接着写正文/表格，
   // 卡片如果留在原位置就会卡在正文中间（历史刷新后也一样）。
-  const deliverableNodes = Array.from(turn.bubble.querySelectorAll('.artifact.deliverable'));
+  turn.bubble.querySelectorAll('.artifact.deliverable').forEach((node) => {
+    turn.bubble.appendChild(node);
+  });
   // 兜底：运行中漏在组外的中间内容，收尾时一并扫进总组
   Array.from(turn.bubble.children).forEach((child) => {
     if (child === process.box || child === finalContent) return;
-    if (child.classList && child.classList.contains('deliverable')) return;
     if (!child.classList) return;
+    if (child.classList.contains('deliverable')) return;
+    if (child.classList.contains('todo-card') || child.classList.contains('ask-card')) return;
     if (child.classList.contains('content') || child.classList.contains('sticker') ||
         child.classList.contains('artifact') || child.classList.contains('thinking') ||
         child.classList.contains('tool')) {
       process.body.appendChild(child);
     }
   });
-  deliverableNodes.forEach((node) => turn.bubble.appendChild(node));
+  // 状态和工具数照常更新，但不动折叠状态（open 只在创建时设为 false）
+  process.name.textContent = '执行过程';
   if (turn.failed || turn.interrupted) {
-    process.box.open = true;
-    process.name.textContent = '执行过程';
     process.meta.textContent = turn.failed ? '处理失败' : '已中断';
     return;
   }
-  process.box.open = false;
-  process.name.textContent = '执行过程';
   const bits = [];
-  if (process.tools) bits.push(`${process.tools} 个工具调用`);
+  if (process.tools) bits.push(`${process.tools} 个工具`);
   if (process.artifacts) bits.push(`${process.artifacts} 个产物`);
   process.meta.textContent = bits.length ? `已完成 · ${bits.join(' · ')}` : '已完成';
-  process.body.querySelectorAll('details').forEach((card) => { card.open = false; });
 }
 
 /* 表情包在正文里放一个占位符（@@sticker:0@@），markdown 渲染完再把占位符换成 <img>。
@@ -1609,6 +1621,7 @@ function addArtifact(turn, event) {
     turn.bubble.appendChild(card);
   } else {
     const process = ensureProcess(turn);
+    absorbStreamedContent(turn);   // 画中间草图前已经流出来的正文，先收进组里
     process.body.appendChild(card);
     process.artifacts += 1;
     process.meta.textContent = `执行中 · ${process.tools} 个工具 · ${process.artifacts} 个产物`;
@@ -1788,6 +1801,15 @@ function noticeBubble(turn, text, canContinue) {
 }
 
 function prettyArgs(raw) {
+  // 正常 SSE 的 arguments 是模型给的 JSON 字符串；万一上游/续传路径给了对象，
+  // 也直接排版成 JSON，别在「参数」里显示 [object Object]。
+  if (raw && typeof raw === 'object') {
+    try {
+      return JSON.stringify(raw, null, 2);
+    } catch (err) {
+      return String(raw);
+    }
+  }
   try {
     return JSON.stringify(JSON.parse(raw), null, 2);
   } catch (err) {
@@ -2276,13 +2298,6 @@ userLogoutEl.addEventListener('click', async () => {
   try {
     await fetch('/api/auth/logout', { method: 'POST' });
   } catch (err) { /* 退不了也照样跳 */ }
-  location.replace('/login');
-});
-
-sideLogoutEl.addEventListener('click', async () => {
-  try {
-    await fetch('/api/auth/logout', { method: 'POST' });
-  } catch (err) { /* 忽略 */ }
   location.replace('/login');
 });
 
@@ -3332,19 +3347,26 @@ armLeaveGuard();
 
 
 /* ---------- 侧边栏：技能列表（只读） ---------- */
+
+/* 低频入口都收在侧栏底部的「更多」菜单里；.side-foot 只保留成外层壳，
+   这样旧代码里往 .side-foot 插控件的做法不会落到菜单外面散着。 */
+function sideMoreMenu() {
+  return document.getElementById('side-more-menu') || document.querySelector('.side-foot');
+}
+
 function ensureSkillsEntry() {
   if (document.getElementById('side-skills')) return;
-  const foot = document.querySelector('.side-foot');
-  if (!foot) return;
+  const menu = sideMoreMenu();
+  if (!menu) return;
   const btn = document.createElement('button');
   btn.type = 'button';
   btn.className = 'side-link side-skills';
   btn.id = 'side-skills';
   btn.textContent = '技能';
   btn.addEventListener('click', showSkillsPanel);
-  const anchor = foot.querySelector('.side-download');
-  if (anchor && anchor.nextSibling) foot.insertBefore(btn, anchor.nextSibling);
-  else foot.prepend(btn);
+  const anchor = menu.querySelector('.side-download');
+  if (anchor && anchor.nextSibling) menu.insertBefore(btn, anchor.nextSibling);
+  else menu.prepend(btn);
 }
 
 async function showSkillsPanel() {
@@ -3385,8 +3407,8 @@ setTimeout(ensureSkillsEntry, 800);
 /* ---------- 侧边栏：远程接管浏览器 ---------- */
 function ensureTakeoverEntry() {
   if (document.getElementById('takeover-entry')) return;
-  const foot = document.querySelector('.side-foot');
-  if (!foot) return;
+  const menu = sideMoreMenu();
+  if (!menu) return;
   const btn = document.createElement('button');
   btn.type = 'button';
   btn.className = 'side-link';
@@ -3394,7 +3416,7 @@ function ensureTakeoverEntry() {
   btn.textContent = '接管浏览器';
   btn.title = '看服务器上的浏览器画面，手动点验证码/按钮';
   btn.addEventListener('click', () => window.open('/takeover', '_blank'));
-  foot.prepend(btn);
+  menu.prepend(btn);
 }
 document.addEventListener('DOMContentLoaded', ensureTakeoverEntry);
 setTimeout(ensureTakeoverEntry, 900);

@@ -1,0 +1,360 @@
+/* 大肥鱼手机侧栏：只作用于聊天页的 #sidebar，不影响后台自己的 .sidebar。
+   配色全部复用 style.css / 身份卡注入的 CSS 变量（--pink-* / --line / --ink*），
+   只有「新会话」用实底主色，其余入口统一成一套淡紫蓝的轻量样式。 */
+
+body.chat-page .sidebar {
+  width: min(84vw, 300px);
+  padding: 14px 12px calc(10px + env(safe-area-inset-bottom));
+  gap: 8px;
+  background: var(--bubble, #fff);
+  border-right: 1px solid var(--line, #e3e9f3);
+  box-shadow: 8px 0 26px rgba(74, 91, 125, 0.16);
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  grid-template-rows: max-content max-content max-content minmax(0, 1fr) max-content;
+  align-content: stretch;
+  overflow: hidden;
+}
+
+/* ---------- 头像 / 用户名 / 邀请码 ---------- */
+
+body.chat-page .sidebar .side-head {
+  grid-column: 1 / -1;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+body.chat-page .sidebar .side-avatar {
+  width: 38px;
+  height: 38px;
+  border: 1px solid var(--line, #e3e9f3);
+  border-radius: 50%;
+  object-fit: cover;
+  flex: none;
+}
+
+body.chat-page .sidebar .side-who {
+  min-width: 0;
+  flex: 1;
+  text-align: left;
+}
+
+body.chat-page .sidebar .side-name {
+  font-size: 14.5px;
+  font-weight: 600;
+  color: var(--ink, #2f3746);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+body.chat-page .sidebar .side-invite {
+  display: inline-block;
+  max-width: 100%;
+  margin-top: 3px;
+  padding: 2px 7px;
+  border: 1px solid var(--line, #e3e9f3);
+  border-radius: 8px;
+  background: var(--pink-mist, #eef2f8);
+  color: var(--ink-soft, #6b7688);
+  font: inherit;
+  font-size: 10.5px;
+  line-height: 1.4;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
+}
+
+body.chat-page .sidebar .side-invite code {
+  font-family: var(--mono, ui-monospace, monospace);
+  letter-spacing: 0.5px;
+}
+
+/* ---------- 唯一主色：新会话 ---------- */
+
+body.chat-page .sidebar .side-new {
+  grid-column: 1 / -1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  width: 100%;
+  min-height: 38px;
+  padding: 9px 10px;
+  border: 0;
+  border-radius: 11px;
+  background: var(--pink-dark, #7b8fb5);
+  color: #fff;
+  font: inherit;
+  font-size: 14px;
+  font-weight: 600;
+  cursor: pointer;
+  box-shadow: 0 2px 8px rgba(74, 91, 125, 0.18);
+  -webkit-tap-highlight-color: transparent;
+}
+
+body.chat-page .sidebar .side-new:hover { filter: brightness(1.04); }
+body.chat-page .sidebar .side-new:active { filter: brightness(0.97); }
+body.chat-page .sidebar .side-new-icon { width: 15px; height: 15px; flex: none; }
+
+/* ---------- 我的视频 / 我的记忆：并排两个轻量入口 ---------- */
+
+body.chat-page .sidebar .side-videos { grid-column: 1; }
+body.chat-page .sidebar .side-memory { grid-column: 2; }
+
+body.chat-page .sidebar .side-videos,
+body.chat-page .sidebar .side-memory {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  min-width: 0;
+  min-height: 34px;
+  padding: 8px 6px;
+  border: 1px solid var(--line, #e3e9f3);
+  border-radius: 10px;
+  background: var(--pink-mist, #eef2f8);
+  color: var(--pink-deep, #4a5b7d);
+  font-size: 12.5px;
+  line-height: 1.2;
+  text-decoration: none;
+  white-space: nowrap;
+  overflow: hidden;
+  -webkit-tap-highlight-color: transparent;
+}
+
+/* memory.css 对 #side-memory 有更具体的基础样式，这里统一回同一套轻量尺寸 */
+body.chat-page .sidebar #side-memory {
+  width: 100%;
+  font-size: 12.5px;
+}
+
+body.chat-page .sidebar .side-videos span,
+body.chat-page .sidebar .side-memory span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+body.chat-page .sidebar .side-ico {
+  width: 15px;
+  height: 15px;
+  flex: none;
+}
+
+body.chat-page .sidebar .side-videos:hover,
+body.chat-page .sidebar .side-memory:hover {
+  background: var(--pink-pale, #dfe6f2);
+  border-color: var(--pink, #8fa3c8);
+}
+
+/* ---------- 中间：会话历史（给足高度、自己滚、选中轻量） ---------- */
+
+body.chat-page .sidebar .side-list {
+  grid-column: 1 / -1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 2px;
+  margin: 0 -2px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  -webkit-overflow-scrolling: touch;
+}
+
+body.chat-page .sidebar .side-empty {
+  color: var(--ink-soft, #6b7688);
+  font-size: 12.5px;
+  text-align: center;
+  padding: 18px 0;
+}
+
+body.chat-page .sidebar .side-item {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  flex: none;
+  border-radius: 9px;
+  padding: 0 2px;
+}
+
+body.chat-page .sidebar .side-item.on {
+  background: var(--pink-mist, #eef2f8);
+}
+
+body.chat-page .sidebar .side-item-title {
+  flex: 1;
+  min-width: 0;
+  padding: 8px 8px;
+  border: 0;
+  border-radius: 9px;
+  background: transparent;
+  color: var(--ink, #2f3746);
+  font: inherit;
+  font-size: 13px;
+  line-height: 1.35;
+  text-align: left;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
+}
+
+body.chat-page .sidebar .side-item-title:hover {
+  background: var(--pink-mist, #eef2f8);
+}
+
+body.chat-page .sidebar .side-item.on .side-item-title {
+  color: var(--pink-deep, #4a5b7d);
+  font-weight: 500;
+}
+
+body.chat-page .sidebar .side-item-del {
+  flex: none;
+  width: 24px;
+  height: 24px;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--ink-soft, #6b7688);
+  font-size: 15px;
+  line-height: 1;
+  cursor: pointer;
+  opacity: 0.55;
+  -webkit-tap-highlight-color: transparent;
+}
+
+body.chat-page .sidebar .side-item-del:hover {
+  opacity: 1;
+  background: var(--pink-pale, #dfe6f2);
+  color: var(--pink-deep, #4a5b7d);
+}
+
+/* ---------- 底部：一行「更多」可开合的简洁菜单 ---------- */
+
+body.chat-page .sidebar .side-foot {
+  grid-column: 1 / -1;
+  display: block;
+  margin-top: 2px;
+  padding-top: 8px;
+  border-top: 1px solid var(--line, #e3e9f3);
+}
+
+body.chat-page .sidebar .side-more {
+  width: 100%;
+}
+
+body.chat-page .sidebar .side-more-toggle {
+  list-style: none;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  min-height: 36px;
+  margin: 0;
+  padding: 8px 10px;
+  border: 1px solid var(--line, #e3e9f3);
+  border-radius: 10px;
+  background: var(--bubble, #fff);
+  color: var(--ink-soft, #6b7688);
+  font: inherit;
+  font-size: 12.5px;
+  line-height: 1.2;
+  cursor: pointer;
+  user-select: none;
+  -webkit-tap-highlight-color: transparent;
+}
+
+body.chat-page .sidebar .side-more-toggle::-webkit-details-marker { display: none; }
+
+body.chat-page .sidebar .side-more-toggle:hover {
+  background: var(--pink-mist, #eef2f8);
+  color: var(--pink-deep, #4a5b7d);
+}
+
+body.chat-page .sidebar .side-more-chevron {
+  width: 14px;
+  height: 14px;
+  margin-left: auto;
+  flex: none;
+  transition: transform 0.16s ease;
+}
+
+body.chat-page .sidebar .side-more[open] .side-more-chevron {
+  transform: rotate(180deg);
+}
+
+body.chat-page .sidebar .side-more-menu {
+  display: none;
+}
+
+body.chat-page .sidebar .side-more[open] .side-more-menu {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
+  padding-top: 8px;
+}
+
+body.chat-page .sidebar .side-more-menu > * {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  min-width: 0;
+  min-height: 34px;
+  margin: 0;
+  padding: 7px 6px;
+  border: 1px solid var(--line, #e3e9f3);
+  border-radius: 9px;
+  background: var(--bubble, #fff);
+  color: var(--ink-soft, #6b7688);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.2;
+  text-align: center;
+  text-decoration: none;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
+}
+
+body.chat-page .sidebar .side-more-menu > *:hover,
+body.chat-page .sidebar .side-more-menu > *:focus-visible {
+  background: var(--pink-mist, #eef2f8);
+  border-color: var(--pink, #8fa3c8);
+  color: var(--pink-deep, #4a5b7d);
+}
+
+body.chat-page .sidebar .side-more-menu > .side-admin {
+  grid-column: 1 / -1;
+  order: -1;                    /* 管理员永远排最上面占满一行，下面 6 个入口两列摆齐 */
+  color: var(--pink-deep, #4a5b7d);
+  font-weight: 600;
+}
+
+/* 管理员入口只由 app.js 的 paintUser() 决定显不显示，布局规则不能把它盖回来 */
+body.chat-page .sidebar .side-more-menu > .side-admin[hidden] {
+  display: none;
+}
+
+/* style.css 里旧的四列按钮尺寸在这里全部收回菜单自己的格子 */
+body.chat-page .sidebar .side-foot .side-link {
+  flex: none;
+  min-height: 34px;
+  padding: 7px 6px;
+  font-size: 12px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  body.chat-page .sidebar .side-more-chevron { transition: none; }
+}

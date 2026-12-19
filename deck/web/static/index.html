@@ -10,7 +10,8 @@
 <link rel="stylesheet" href="/static/vendor/highlight.css">
 <link rel="stylesheet" href="/static/style.css?v=20261209-inline-deliverable">
 <link rel="stylesheet" href="/static/memory.css?v=20261219-memory">
-<link rel="preload" href="/static/app.js?v=20261213-mathfix4" as="script">
+<link rel="stylesheet" href="/static/sidebar.css?v=20261219-sidebar">
+<link rel="preload" href="/static/app.js?v=20261219-sidebar" as="script">
 <link rel="preload" href="/static/ui-text.js" as="script">
 </head>
 <body class="chat-page">
@@ -25,16 +26,34 @@
       </button>
     </div>
   </div>
-  <button type="button" class="side-new" id="side-new">＋ 新会话</button>
-  <a class="side-videos" id="side-videos" href="/videos">🎬 我的视频</a>
-  <button type="button" class="side-videos side-memory" id="side-memory">🧠 我的记忆</button>
-  <a class="side-admin" id="side-admin" href="/admin" hidden>⚙ 管理员后台</a>
+  <button type="button" class="side-new" id="side-new">
+    <svg class="side-new-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+    <span>新会话</span>
+  </button>
+  <a class="side-videos" id="side-videos" href="/videos">
+    <svg class="side-ico" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="3" fill="none" stroke="currentColor" stroke-width="1.7"/><path d="M10 9.4l4.8 2.6-4.8 2.6z" fill="currentColor" stroke="none"/></svg>
+    <span>我的视频</span>
+  </a>
+  <button type="button" class="side-videos side-memory" id="side-memory">
+    <svg class="side-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M6.5 4.5h9a2.5 2.5 0 0 1 2.5 2.5v12H8.5a2 2 0 0 1-2-2z" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/><path d="M6.5 17a2 2 0 0 1 2-2H18" fill="none" stroke="currentColor" stroke-width="1.7"/></svg>
+    <span>我的记忆</span>
+  </button>
   <div class="side-list" id="side-list"></div>
-  <div class="side-foot">
-    <button type="button" class="side-link" id="side-issue">意见反馈</button>
-    <a class="side-link side-download" href="/download" target="_blank" rel="noopener">下载 App</a>
-    <button type="button" class="side-link" id="side-pass">改密码</button>
-    <button type="button" class="side-link" id="side-logout">退出登录</button>
+  <div class="side-foot" id="side-foot">
+    <details class="side-more" id="side-more">
+      <summary class="side-more-toggle" id="side-more-toggle">
+        <svg class="side-ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="6" cy="12" r="1.6" fill="currentColor"/><circle cx="12" cy="12" r="1.6" fill="currentColor"/><circle cx="18" cy="12" r="1.6" fill="currentColor"/></svg>
+        <span>更多</span>
+        <svg class="side-more-chevron" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 9l6 6 6-6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      </summary>
+      <div class="side-more-menu" id="side-more-menu">
+        <a class="side-admin" id="side-admin" href="/admin" hidden>管理员后台</a>
+        <button type="button" class="side-link" id="side-issue">意见反馈</button>
+        <a class="side-link side-download" href="/download" target="_blank" rel="noopener">下载 App</a>
+        <button type="button" class="side-link" id="side-pass">改密码</button>
+        <button type="button" class="side-link" id="side-logout">退出登录</button>
+      </div>
+    </details>
   </div>
 </aside>
 <div class="side-scrim" id="side-scrim" hidden></div>
@@ -236,7 +255,7 @@ window.MathJax = {
 };
 </script>
 <script src="/static/ui-text.js"></script>
-<script src="/static/app.js?v=20261213-mathfix4"></script>
+<script src="/static/app.js?v=20261219-sidebar"></script>
 <script src="/static/memory.js?v=20261219-memory"></script>
 <script defer src="/static/vendor/mathjax/tex-svg.js"></script>
 </body>
