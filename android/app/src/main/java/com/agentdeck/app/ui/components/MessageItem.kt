@@ -350,28 +350,41 @@ internal data class TurnLayout(
 }
 
 /**
+ * 「过程分界」：这些块一出现，说明前面流出的正文只是过程，不再算最终回答。
+ *
+ * - 思考 / 工具：典型的「去了干别的」；
+ * - 过程图（deliverable=false）：画草图说明还要继续；
+ * - 交付图（deliverable=true）**不算**分界：`正文 A → 交付图 → 正文 B` 两段都是回答；
+ * - 提示 / 选择卡不在过程序列里（它们永远强制留在组外），不算分界。
+ */
+private fun Block.isProcessBoundary(): Boolean = when (this) {
+    is Block.Thinking, is Block.Tool -> true
+    is Block.Artifact -> !deliverable
+    else -> false
+}
+
+/**
  * 把一轮回复拆成「执行过程总组 + 组外内容」。
  *
- * 关键在最终回答怎么认：服务端在最终正文之后发一条 `answer`，[answerIndex] 就是
- * 那一刻最后一个正文块的位置。没有这个锚点（旧后端）就退回「最后一段非空正文」，
- * 但只在回合已经结束、也就是正文不会再变长的时候才敢这么猜。
+ * 规则（20261219 文档 §3，覆盖旧版「运行中全在组里 / 失败整体留组里」）：
+ * 1. 最后一次过程分界**之后**的所有块都留在组外——流式回答边生成边可见，收尾后
+ *    最后一段及之后的多段正文（含交付图）也都在组外，不再是「只留最后一块」；
+ * 2. 分界本身和它之前的过程块（思考、工具、中间正文、过程图、表情）收进组里；
+ * 3. 提示 / 选择卡 / 交付图无论在哪都强制在组外，折叠起来也能看到。
  *
- * 报错 / 中断的回合干脆不切：全部留在组里，组保持展开，用户能顺着看到卡在哪一步。
+ * 失败 / 中断不再把正文收回组里：用户正在读的字不能因为报错突然消失，
+ * 错误提示本身也会被强制留在组外，摘要显示「处理失败 / 已中断」但折叠状态归用户。
  */
-internal fun buildTurnLayout(
-    blocks: List<Block>,
-    answerIndex: Int,
-    streaming: Boolean,
-    outcome: TurnOutcome,
-): TurnLayout {
-    val failed = outcome == TurnOutcome.FAILED || outcome == TurnOutcome.INTERRUPTED
-    val finalIndex = when {
-        failed -> -1
-        answerIndex in blocks.indices && blocks[answerIndex] is Block.Text -> answerIndex
-        // 旧后端不发 answer：收尾时按「最后一段正文」兜底（运行中不能这么猜，
-        // 否则每一段流式正文都会被当成最终答案扔出组外）
-        !streaming -> blocks.indexOfLast { it is Block.Text && it.markdown.isNotBlank() }
-        else -> -1
+internal fun buildTurnLayout(blocks: List<Block>): TurnLayout {
+    val lastBoundary = blocks.indexOfLast { it.isProcessBoundary() }
+    if (lastBoundary < 0) {
+        // 纯聊天（或只有交付图）：不建组，原顺序铺开
+        return TurnLayout(
+            process = emptyList(),
+            outside = blocks.mapIndexed { index, block -> TurnBlock(index, block) },
+            toolCount = 0,
+            artifactCount = 0,
+        )
     }
 
     val process = ArrayList<TurnBlock>(blocks.size)
@@ -382,8 +395,7 @@ internal fun buildTurnLayout(
         // 最终交付物（工具调了 deliverable=true）也必须在组外：成品图被折进
         // 「执行过程」里，用户看到的就是「答完了但图没了」。
         val isDeliverable = block is Block.Artifact && block.deliverable
-        val afterAnswer = finalIndex >= 0 && index > finalIndex
-        if (forcedOutside || isDeliverable || index == finalIndex || afterAnswer) {
+        if (forcedOutside || isDeliverable || index > lastBoundary) {
             outside += TurnBlock(index, block)
         } else {
             process += TurnBlock(index, block)
@@ -392,19 +404,34 @@ internal fun buildTurnLayout(
 
     val tools = process.count { it.block is Block.Tool }
     val artifacts = process.count { it.block is Block.Artifact }
-    val hasTrace = process.any {
-        it.block is Block.Thinking || it.block is Block.Tool || it.block is Block.Artifact
-    }
-    if (!hasTrace) {
-        // 纯聊天：不建组，原顺序铺开
-        return TurnLayout(
-            process = emptyList(),
-            outside = blocks.mapIndexed { index, block -> TurnBlock(index, block) },
-            toolCount = 0,
-            artifactCount = 0,
-        )
-    }
     return TurnLayout(process, outside, tools, artifacts)
+}
+
+/**
+ * 「执行过程」摘要文案（文档 §3.1）：
+ * - 运行中：`执行中…` / `执行中 · N 个工具`（有产物再续 ` · M 个产物`）
+ * - 完成：`已完成 · N 个工具 · M 个产物`，为 0 的项省略，都没有就是 `已完成`
+ * - 失败 / 中断：`处理失败` / `已中断`
+ */
+internal fun processSummary(
+    running: Boolean,
+    outcome: TurnOutcome,
+    toolCount: Int,
+    artifactCount: Int,
+): String = when {
+    running -> buildString {
+        append("执行中")
+        if (toolCount > 0) append(" · $toolCount 个工具")
+        if (artifactCount > 0) append(" · $artifactCount 个产物")
+        if (toolCount == 0 && artifactCount == 0) append("…")
+    }
+    outcome == TurnOutcome.FAILED -> "处理失败"
+    outcome == TurnOutcome.INTERRUPTED -> "已中断"
+    else -> buildString {
+        append("已完成")
+        if (toolCount > 0) append(" · $toolCount 个工具")
+        if (artifactCount > 0) append(" · $artifactCount 个产物")
+    }
 }
 
 /**
@@ -593,10 +620,14 @@ private fun TodoBullet(status: TodoStatus, palette: DeckPalette) {
 }
 
 /**
- * 「执行过程」折叠组：运行中展开给人看正在干什么，回合结束自动收起。
+ * 「执行过程」折叠组。
+ *
+ * 20261219 文档 §3：**默认折叠（运行中也折叠）**，之后只有用户点摘要行能改。
+ * 以前那套「收尾自动收起、报错自动展开」的 LaunchedEffect 已删——用户的展开/收起
+ * 是最终状态，后续事件、重连收尾都不能覆盖它。
  *
  * 状态用 [rememberSaveable] 存：切后台被系统回收、Activity 重建回来，
- * 展开过的组不会莫名其妙弹回默认值——这正是一堆「点了没反应」的来源。
+ * 展开过的组不会莫名其妙弹回默认值。
  */
 @Composable
 private fun ProcessGroup(
@@ -609,33 +640,8 @@ private fun ProcessGroup(
     baseUrl: String,
     onPreview: (String) -> Unit,
 ) {
-    var expanded by rememberSaveable { mutableStateOf(true) }
-
-    // 收尾规则：正常跑完收成一行；报错 / 中断保持展开，方便看卡在哪。
-    // 运行中不动它——用户自己收起了就别因为新事件再弹开，新回合才重置。
-    LaunchedEffect(running, outcome) {
-        when {
-            running -> Unit
-            outcome == TurnOutcome.FAILED || outcome == TurnOutcome.INTERRUPTED -> expanded = true
-            else -> expanded = false
-        }
-    }
-    val summary = when {
-        // 运行中就要能看到「跑了几个工具、出了几张图」，和网页端 meta 一致
-        running -> buildString {
-            append("执行中")
-            if (toolCount > 0) append(" · $toolCount 个工具调用")
-            if (artifactCount > 0) append(" · $artifactCount 个产物")
-            if (toolCount == 0 && artifactCount == 0) append("…")
-        }
-        outcome == TurnOutcome.FAILED -> "处理失败"
-        outcome == TurnOutcome.INTERRUPTED -> "已中断"
-        else -> buildString {
-            append("已完成")
-            if (toolCount > 0) append(" · $toolCount 个工具调用")
-            if (artifactCount > 0) append(" · $artifactCount 个产物")
-        }
-    }
+    var expanded by rememberSaveable { mutableStateOf(false) }
+    val summary = processSummary(running, outcome, toolCount, artifactCount)
     val arrow by animateFloatAsState(
         targetValue = if (expanded) 180f else 0f,
         label = "traceArrow",
@@ -777,19 +783,10 @@ private fun AssistantMessage(
                 )
             }
             // 一轮只有一个「执行过程」总组：思考、工具、中间图卡、中间正文、表情全在里头；
-            // 最终回答 / 最终产物 / 错误 / 选择卡在外面。分组只在相关字段变化时重算。
-            val layout = remember(
-                message.blocks,
-                message.answerIndex,
-                message.streaming,
-                message.outcome,
-            ) {
-                buildTurnLayout(
-                    blocks = message.blocks,
-                    answerIndex = message.answerIndex,
-                    streaming = message.streaming,
-                    outcome = message.outcome,
-                )
+            // 流式正文 / 最终回答 / 交付物 / 错误 / 选择卡在外面。
+            // 分组只跟 blocks 有关（最后过程分界之后的一切都在组外），只按 blocks 重算。
+            val layout = remember(message.blocks) {
+                buildTurnLayout(message.blocks)
             }
             if (layout.hasProcess) {
                 ProcessGroup(

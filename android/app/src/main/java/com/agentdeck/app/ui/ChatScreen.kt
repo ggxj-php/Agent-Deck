@@ -29,6 +29,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.offset
@@ -40,11 +41,18 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.ExpandLess
+import androidx.compose.material.icons.rounded.ExpandMore
+import androidx.compose.material.icons.rounded.Memory
+import androidx.compose.material.icons.rounded.MoreHoriz
+import androidx.compose.material.icons.rounded.Movie
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.KeyboardArrowUp
 import androidx.compose.material.icons.rounded.Menu
@@ -74,6 +82,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
@@ -81,6 +90,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -115,6 +125,7 @@ fun ChatScreen(state: ChatUiState, viewModel: ChatViewModel) {
     var showAccount by remember { mutableStateOf(false) }
     var showDownloads by remember { mutableStateOf(false) }
     var showVideos by remember { mutableStateOf(false) }
+    var showMemory by remember { mutableStateOf(false) }
     var showIssues by remember { mutableStateOf(false) }
     var showSkills by remember { mutableStateOf(false) }
     var showTakeover by remember { mutableStateOf(false) }
@@ -123,7 +134,7 @@ fun ChatScreen(state: ChatUiState, viewModel: ChatViewModel) {
 
     // 返回键：抽屉开着先收抽屉；否则问一句再退出（和网页端 close 确认一个意思）
     androidx.activity.compose.BackHandler(
-        enabled = !showDownloads && !showVideos && !showIssues && !showSkills && !showTakeover,
+        enabled = !showDownloads && !showVideos && !showMemory && !showIssues && !showSkills && !showTakeover,
     ) {
         if (drawerState.isOpen) {
             scope.launch { drawerState.close() }
@@ -167,6 +178,11 @@ fun ChatScreen(state: ChatUiState, viewModel: ChatViewModel) {
 
     if (showVideos) {
         VideosScreen(palette) { showVideos = false }
+        return
+    }
+
+    if (showMemory) {
+        MemoryScreen(palette) { showMemory = false }
         return
     }
 
@@ -232,6 +248,10 @@ fun ChatScreen(state: ChatUiState, viewModel: ChatViewModel) {
                     onOpenVideos = {
                         scope.launch { drawerState.close() }
                         showVideos = true
+                    },
+                    onOpenMemory = {
+                        scope.launch { drawerState.close() }
+                        showMemory = true
                     },
                     onOpenTakeover = {
                         scope.launch { drawerState.close() }
@@ -1244,6 +1264,18 @@ private fun EmptyHero(state: ChatUiState, palette: com.agentdeck.app.ui.theme.De
 
 /* ---------------- 抽屉 ---------------- */
 
+/**
+ * 侧栏（20261219 文档 §2 改版）：
+ *
+ *   1. 身份区（头像 / 名字 / 邀请码点按复制）
+ *   2. 唯一的主色实心按钮「新会话」
+ *   3. 快捷入口一行：我的视频 | 我的记忆（并排等宽）
+ *   4. 历史会话：占满剩余高度、独立纵向滚动
+ *   5. 底部「更多」：默认折叠一行，点开把管理员后台 / 接管浏览器 / 技能 / 下载管理 /
+ *      检查更新 / 意见反馈 / 改密码 / 退出登录收进去
+ *
+ * 除「新会话」外不再用高饱和实心卡片，低频入口全在「更多」里，历史区能明显变高。
+ */
 @Composable
 private fun DrawerContent(
     state: ChatUiState,
@@ -1255,6 +1287,7 @@ private fun DrawerContent(
     onChangePassword: () -> Unit,
     onOpenDownloads: () -> Unit,
     onOpenVideos: () -> Unit,
+    onOpenMemory: () -> Unit,
     onOpenIssues: () -> Unit,
     onOpenSkills: () -> Unit,
     onOpenTakeover: () -> Unit,
@@ -1262,7 +1295,10 @@ private fun DrawerContent(
     onOpenAccount: () -> Unit,
 ) {
     val clipboard = androidx.compose.ui.platform.LocalClipboardManager.current
+    val context = LocalContext.current
     var inviteCopied by remember { mutableStateOf(false) }
+    var moreOpen by rememberSaveable { mutableStateOf(false) }
+    var confirmLogout by remember { mutableStateOf(false) }
     LaunchedEffect(inviteCopied) {
         if (inviteCopied) {
             delay(1600)
@@ -1277,7 +1313,7 @@ private fun DrawerContent(
             .statusBarsPadding()
             .padding(horizontal = 12.dp, vertical = 14.dp),
     ) {
-        // 点头像这一块进用户中心（网页端左侧栏顶部也是这个交互）
+        // 1. 身份区：点头像这一块进用户中心（网页端左侧栏顶部也是这个交互）
         Row(
             verticalAlignment = Alignment.CenterVertically,
             modifier = Modifier
@@ -1299,6 +1335,8 @@ private fun DrawerContent(
                     fontSize = 15.sp,
                     fontWeight = FontWeight.Bold,
                     color = palette.ink,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                 )
                 val invite = state.account?.inviteCode.orEmpty()
                 if (invite.isEmpty()) {
@@ -1308,6 +1346,8 @@ private fun DrawerContent(
                         text = if (inviteCopied) "邀请码已复制" else "邀请码 $invite",
                         fontSize = 11.sp,
                         color = if (inviteCopied) palette.accent else palette.inkSoft,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
                         modifier = Modifier
                             .clip(RoundedCornerShape(5.dp))
                             .clickable {
@@ -1320,113 +1360,141 @@ private fun DrawerContent(
             }
         }
 
-        Spacer(Modifier.height(14.dp))
-        Surface(
-            onClick = onNewSession,
-            shape = RoundedCornerShape(10.dp),
-            color = androidx.compose.ui.graphics.Color.Transparent,
-            border = androidx.compose.foundation.BorderStroke(
-                1.dp,
-                palette.accent.copy(alpha = 0.55f),
-            ),
-            modifier = Modifier
-                .fillMaxWidth()
-                .clip(RoundedCornerShape(10.dp)),
+        Spacer(Modifier.height(12.dp))
+        // 2. 全侧栏唯一的主色实心按钮
+        DrawerPrimaryButton(onClick = onNewSession)
+
+        Spacer(Modifier.height(10.dp))
+        // 3. 快捷入口：我的视频｜我的记忆，并排等宽、轻描边
+        Row(
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            modifier = Modifier.fillMaxWidth(),
         ) {
+            DrawerQuickButton("我的视频", Icons.Rounded.Movie, palette, onOpenVideos, Modifier.weight(1f))
+            DrawerQuickButton("我的记忆", Icons.Rounded.Memory, palette, onOpenMemory, Modifier.weight(1f))
+        }
+
+        Spacer(Modifier.height(10.dp))
+        // 4. 历史会话：占满剩余高度，自己滚动
+        if (state.sessions.isEmpty()) {
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth(),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    "还没有会话，点上面「新会话」开始",
+                    fontSize = 12.sp,
+                    color = palette.inkSoft.copy(alpha = 0.75f),
+                )
+            }
+        } else {
+            LazyColumn(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth(),
+            ) {
+                items(items = state.sessions, key = { it.id }) { session ->
+                    SessionRow(
+                        session = session,
+                        selected = session.id == state.currentSessionId,
+                        palette = palette,
+                        onClick = { onOpenSession(session.id) },
+                        onDelete = { onDeleteSession(session) },
+                    )
+                }
+            }
+        }
+
+        // 5. 底部「更多」：默认收起一行，点开是低频入口面板
+        Column(modifier = Modifier.fillMaxWidth().padding(top = 4.dp)) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.Center,
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(vertical = 10.dp),
+                    .clip(RoundedCornerShape(10.dp))
+                    .clickable { moreOpen = !moreOpen }
+                    .padding(horizontal = 4.dp, vertical = 8.dp),
             ) {
                 Icon(
-                    Icons.Rounded.Add,
+                    Icons.Rounded.MoreHoriz,
                     contentDescription = null,
-                    modifier = Modifier.size(16.dp),
-                    tint = palette.accent,
+                    modifier = Modifier.size(18.dp),
+                    tint = palette.inkSoft,
                 )
-                Spacer(Modifier.width(6.dp))
-                Text("新会话", fontSize = 13.5.sp, color = palette.accent)
-            }
-        }
-
-        Spacer(Modifier.height(14.dp))
-        LazyColumn(modifier = Modifier.weight(1f)) {
-            items(items = state.sessions, key = { it.id }) { session ->
-                SessionRow(
-                    session = session,
-                    selected = session.id == state.currentSessionId,
-                    palette = palette,
-                    onClick = { onOpenSession(session.id) },
-                    onDelete = { onDeleteSession(session) },
+                Spacer(Modifier.width(3.dp))
+                Text(
+                    text = "更多",
+                    fontSize = 12.5.sp,
+                    color = palette.inkSoft,
+                    modifier = Modifier.weight(1f),
+                )
+                Icon(
+                    imageVector = if (moreOpen) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                    contentDescription = if (moreOpen) "收起更多" else "展开更多",
+                    modifier = Modifier.size(18.dp),
+                    tint = palette.inkSoft,
                 )
             }
-        }
-
-        // 对齐网页端侧边栏这一轮新增的两个入口：技能（只读）、接管浏览器（noVNC 画面）
-        Row(
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(top = 10.dp),
-        ) {
-            DrawerFootButton("我的视频", palette, onOpenVideos, Modifier.weight(1f))
-            DrawerFootButton("技能", palette, onOpenSkills, Modifier.weight(1f))
-        }
-        Row(
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(top = 6.dp),
-        ) {
-            DrawerFootButton("接管浏览器", palette, onOpenTakeover, Modifier.weight(1f))
-            DrawerFootButton("下载管理", palette, onOpenDownloads, Modifier.weight(1f))
-        }
-        Row(
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(top = 6.dp),
-        ) {
-            DrawerFootButton("意见反馈", palette, onOpenIssues, Modifier.weight(1f))
-            DrawerFootButton("检查更新", palette, onCheckUpdate, Modifier.weight(1f))
-        }
-        Row(
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(top = 6.dp),
-        ) {
-            DrawerFootButton("改密码", palette, onChangePassword, Modifier.weight(1f))
-            var confirmLogout by remember { mutableStateOf(false) }
-            DrawerFootButton("退出登录", palette, { confirmLogout = true }, Modifier.weight(1f))
-            if (confirmLogout) {
-            AlertDialog(
-                onDismissRequest = { confirmLogout = false },
-                containerColor = Color.White,
-                title = { Text("退出登录", fontSize = 17.sp, color = palette.ink) },
-                text = {
-                    Text(
-                        "退出后需要重新输入账号密码，确定退出吗？",
-                        fontSize = 13.sp,
-                        color = palette.inkSoft,
-                    )
-                },
-                confirmButton = {
-                    androidx.compose.material3.TextButton(
-                        onClick = {
-                            confirmLogout = false
-                            onLogout()
-                        },
-                    ) { Text("退出", color = palette.accent) }
-                },
-                dismissButton = {
-                    androidx.compose.material3.TextButton(onClick = { confirmLogout = false }) {
-                        Text("取消", color = palette.inkSoft)
+            AnimatedVisibility(visible = moreOpen) {
+                // 面板自身可滚：屏幕矮的时候「更多」仍能完整操作，不会把侧栏撑离屏幕
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 330.dp)
+                        .verticalScroll(rememberScrollState())
+                        .padding(bottom = 2.dp),
+                ) {
+                    // 管理员入口只给管理员看；占满一行排在最上面，
+                    // 免得下面两列网格被挤成半行空洞
+                    if (state.account?.isAdmin == true) {
+                        DrawerWideButton(
+                            text = "管理员后台",
+                            palette = palette,
+                            onClick = {
+                                val intent = android.content.Intent(
+                                    android.content.Intent.ACTION_VIEW,
+                                    android.net.Uri.parse(state.serverUrl.trimEnd('/') + "/admin"),
+                                ).addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+                                runCatching { context.startActivity(intent) }
+                            },
+                        )
+                        Spacer(Modifier.height(6.dp))
                     }
-                },
-            )
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        DrawerFootButton("接管浏览器", palette, onOpenTakeover, Modifier.weight(1f))
+                        DrawerFootButton("技能", palette, onOpenSkills, Modifier.weight(1f))
+                    }
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(top = 6.dp),
+                    ) {
+                        DrawerFootButton("下载管理", palette, onOpenDownloads, Modifier.weight(1f))
+                        DrawerFootButton("检查更新", palette, onCheckUpdate, Modifier.weight(1f))
+                    }
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(top = 6.dp),
+                    ) {
+                        DrawerFootButton("意见反馈", palette, onOpenIssues, Modifier.weight(1f))
+                        DrawerFootButton("改密码", palette, onChangePassword, Modifier.weight(1f))
+                    }
+                    Spacer(Modifier.height(6.dp))
+                    DrawerWideButton(
+                        text = "退出登录",
+                        palette = palette,
+                        danger = true,
+                        onClick = { confirmLogout = true },
+                    )
+                }
             }
         }
         Text(
@@ -1435,12 +1503,124 @@ private fun DrawerContent(
             color = palette.inkSoft.copy(alpha = 0.7f),
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(top = 8.dp),
+                .padding(top = 6.dp),
             textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+        )
+    }
+
+    if (confirmLogout) {
+        AlertDialog(
+            onDismissRequest = { confirmLogout = false },
+            containerColor = Color.White,
+            title = { Text("退出登录", fontSize = 17.sp, color = palette.ink) },
+            text = {
+                Text(
+                    "退出后需要重新输入账号密码，确定退出吗？",
+                    fontSize = 13.sp,
+                    color = palette.inkSoft,
+                )
+            },
+            confirmButton = {
+                androidx.compose.material3.TextButton(
+                    onClick = {
+                        confirmLogout = false
+                        onLogout()
+                    },
+                ) { Text("退出", color = palette.accent) }
+            },
+            dismissButton = {
+                androidx.compose.material3.TextButton(onClick = { confirmLogout = false }) {
+                    Text("取消", color = palette.inkSoft)
+                }
+            },
         )
     }
 }
 
+/** 侧栏唯一的主按钮：实心主色渐变（新会话）。 */
+@Composable
+private fun DrawerPrimaryButton(onClick: () -> Unit) {
+    val palette = LocalPalette.current
+    val shape = RoundedCornerShape(12.dp)
+    Surface(
+        onClick = onClick,
+        shape = shape,
+        color = Color.Transparent,
+        modifier = Modifier
+            .fillMaxWidth()
+            .shadow(4.dp, shape)
+            .clip(shape)
+            .background(
+                Brush.linearGradient(listOf(palette.accent, palette.pinkDeep)),
+                shape,
+            ),
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.Center,
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(vertical = 11.dp),
+        ) {
+            Icon(
+                Icons.Rounded.Add,
+                contentDescription = null,
+                modifier = Modifier.size(18.dp),
+                tint = Color.White,
+            )
+            Spacer(Modifier.width(6.dp))
+            Text(
+                text = "新会话",
+                fontSize = 14.sp,
+                fontWeight = FontWeight.Medium,
+                color = Color.White,
+            )
+        }
+    }
+}
+
+/** 快捷入口：轻描边 + 小图标，和视频/记忆并排等宽。 */
+@Composable
+private fun DrawerQuickButton(
+    text: String,
+    icon: ImageVector,
+    palette: com.agentdeck.app.ui.theme.DeckPalette,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Surface(
+        onClick = onClick,
+        shape = RoundedCornerShape(10.dp),
+        color = palette.bubble,
+        border = androidx.compose.foundation.BorderStroke(1.dp, palette.line),
+        modifier = modifier,
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.Center,
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(vertical = 9.dp, horizontal = 6.dp),
+        ) {
+            Icon(
+                icon,
+                contentDescription = null,
+                modifier = Modifier.size(15.dp),
+                tint = palette.accent,
+            )
+            Spacer(Modifier.width(5.dp))
+            Text(
+                text = text,
+                fontSize = 12.5.sp,
+                color = palette.ink,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+    }
+}
+
+/** 「更多」里的小按钮（两列网格用）。 */
 @Composable
 private fun DrawerFootButton(
     text: String,
@@ -1459,6 +1639,36 @@ private fun DrawerFootButton(
             fontSize = 12.5.sp,
             color = palette.inkSoft,
             textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(vertical = 9.dp, horizontal = 4.dp),
+        )
+    }
+}
+
+/** 「更多」里占满一行的入口（管理员后台 / 退出登录）。 */
+@Composable
+private fun DrawerWideButton(
+    text: String,
+    palette: com.agentdeck.app.ui.theme.DeckPalette,
+    onClick: () -> Unit,
+    danger: Boolean = false,
+) {
+    Surface(
+        onClick = onClick,
+        shape = RoundedCornerShape(10.dp),
+        color = if (danger) palette.pinkMist else palette.softFill,
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Text(
+            text = text,
+            fontSize = 12.5.sp,
+            color = if (danger) MaterialTheme.colorScheme.error else palette.inkSoft,
+            textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(vertical = 9.dp),

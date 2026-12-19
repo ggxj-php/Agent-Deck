@@ -1,7 +1,6 @@
 package com.agentdeck.app.ui.components
 
 import com.agentdeck.app.ui.Block
-import com.agentdeck.app.ui.TurnOutcome
 import com.agentdeck.app.ui.sinkDeliverableCards
 import com.agentdeck.app.ui.UiMessage
 import com.agentdeck.app.ui.Role
@@ -17,13 +16,7 @@ import org.junit.Test
  */
 class TurnLayoutSinkTest {
 
-    private fun layoutOf(blocks: List<Block>, answerIndex: Int = -1, streaming: Boolean = false) =
-        buildTurnLayout(
-            blocks = blocks,
-            answerIndex = answerIndex,
-            streaming = streaming,
-            outcome = TurnOutcome.DONE,
-        )
+    private fun layoutOf(blocks: List<Block>) = buildTurnLayout(blocks)
 
     private fun outsideText(layout: TurnLayout): List<String> = layout.outside.map { item ->
         when (val block = item.block) {
@@ -50,7 +43,7 @@ class TurnLayoutSinkTest {
             ),
             answerIndex = 2,
         )
-        val layout = layoutOf(sinkDeliverableCards(message).blocks, answerIndex = 2)
+        val layout = layoutOf(sinkDeliverableCards(message).blocks)
         // 这一轮没有思考/工具，不建「执行过程」组，全部按原顺序铺开：卡片必须在最后
         assertEquals(
             listOf("text:三、BCE ", "text:四、分析类属", "art:aaaaaaaaaaaaaaaa!"),
@@ -74,7 +67,7 @@ class TurnLayoutSinkTest {
             answerIndex = 3,
         )
         val sunk = sinkDeliverableCards(message)
-        val layout = layoutOf(sunk.blocks, answerIndex = sunk.answerIndex)
+        val layout = layoutOf(sunk.blocks)
         assertEquals(
             listOf("text:正文一", "text:正文二", "art:aaaaaaaaaaaaaaaa!", "art:bbbbbbbbbbbbbbbb!"),
             outsideText(layout),
@@ -89,7 +82,7 @@ class TurnLayoutSinkTest {
             Block.Text("正文"),
             Block.Artifact(id = "aaaaaaaaaaaaaaaa", title = "成品", deliverable = true),
         )
-        val layout = layoutOf(blocks, answerIndex = 1)
+        val layout = layoutOf(blocks)
         assertTrue(layout.process.any { it.block is Block.Artifact && !(it.block as Block.Artifact).deliverable })
         assertEquals(listOf("text:正文", "art:aaaaaaaaaaaaaaaa!"), outsideText(layout))
     }
@@ -107,12 +100,7 @@ class TurnLayoutSinkTest {
                 ),
             )
         )
-        val layout = buildTurnLayout(
-            blocks = sunk.blocks,
-            answerIndex = sunk.answerIndex,
-            streaming = false,
-            outcome = TurnOutcome.INTERRUPTED,
-        )
+        val layout = buildTurnLayout(sunk.blocks)
         assertEquals("art:aaaaaaaaaaaaaaaa!", outsideText(layout).last())
     }
 }

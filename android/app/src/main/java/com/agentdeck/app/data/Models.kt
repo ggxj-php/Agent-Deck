@@ -60,6 +60,28 @@ data class ApkInfo(
     val updatedAt: Long = 0L,
 )
 
+/**
+ * 一条个人记忆（`/api/memory` 里的 `items[]`）。
+ * [text] 只会出现在「我的记忆」面板里，不往日志/外发请求里带。
+ */
+data class MemoryItem(
+    val id: Long = 0L,
+    val text: String = "",
+)
+
+/**
+ * `/api/memory` 的完整快照（GET/PUT/PATCH/DELETE 的成功返回体都是它）。
+ *
+ * [scope] 来自响应头 `X-Memory-Scope`：写请求必须原样带回，服务端用它拦旧面板 /
+ * 旧账号的写操作（不匹配返回 412）。
+ */
+data class MemorySnapshot(
+    val enabled: Boolean = false,
+    val revision: Long = 0L,
+    val items: List<MemoryItem> = emptyList(),
+    val scope: String = "",
+)
+
 /** 侧边栏的一条会话。 */
 data class SessionSummary(
     val id: String,

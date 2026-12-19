@@ -83,6 +83,30 @@ internal fun parseTodoItems(array: JSONArray?): List<TodoItem> {
 }
 
 /**
+ * 解析 `/api/memory` 的快照。纯函数，单测直接用文档里的 JSON 原文钉字段名。
+ *
+ * 空文本条目直接丢掉（服务端校验过不该出现，万一有也不该在界面占一行）。
+ * [scope] 由调用方从响应头 `X-Memory-Scope` 传入。
+ */
+internal fun parseMemorySnapshot(text: String, scope: String = ""): MemorySnapshot {
+    val obj = JSONObject(text)
+    val array = obj.optJSONArray("items")
+    val items = if (array == null) emptyList() else {
+        (0 until array.length()).mapNotNull { index ->
+            val item = array.optJSONObject(index) ?: return@mapNotNull null
+            val body = item.optString("text").trim()
+            if (body.isEmpty()) null else MemoryItem(id = item.optLong("id"), text = body)
+        }
+    }
+    return MemorySnapshot(
+        enabled = obj.optBoolean("enabled", false),
+        revision = obj.optLong("revision", 0L),
+        items = items,
+        scope = scope,
+    )
+}
+
+/**
  * 与 Agent Deck 后端通信。
  *
  * - 登录态走 HttpOnly cookie，由 [PersistentCookieJar] 加密持久化；
@@ -713,22 +737,82 @@ class DeckApi(context: android.content.Context) {
     }
 
     private suspend fun call(method: String, path: String, body: String?): String =
-        withContext(Dispatchers.IO) {
-            val builder = Request.Builder()
-                .url(baseUrl + path)
-                .header("Accept", "application/json")
-                .header("User-Agent", USER_AGENT)
-            when (method) {
-                "GET" -> builder.get()
-                "DELETE" -> builder.delete()
-                "PATCH" -> builder.patch((body ?: "{}").toRequestBody(jsonMedia))
-                else -> builder.post((body ?: "{}").toRequestBody(jsonMedia))
-            }
-            client.newCall(builder.build()).execute().use { response ->
-                if (!response.isSuccessful) throw errorFrom(response)
-                response.body?.string().orEmpty()
-            }
+        callRaw(method, path, body).body
+
+    /** 一次接口调用的结果：响应体 + 响应头（记忆接口要从 `X-Memory-Scope` 里拿作用域）。 */
+    private data class ApiReply(val body: String, val headers: okhttp3.Headers)
+
+    private suspend fun callRaw(
+        method: String,
+        path: String,
+        body: String?,
+        headers: Map<String, String> = emptyMap(),
+    ): ApiReply = withContext(Dispatchers.IO) {
+        val builder = Request.Builder()
+            .url(baseUrl + path)
+            .header("Accept", "application/json")
+            .header("User-Agent", USER_AGENT)
+        headers.forEach { (name, value) -> builder.header(name, value) }
+        when (method) {
+            "GET" -> builder.get()
+            "DELETE" -> builder.delete()
+            "PATCH" -> builder.patch((body ?: "{}").toRequestBody(jsonMedia))
+            "PUT" -> builder.put((body ?: "{}").toRequestBody(jsonMedia))
+            else -> builder.post((body ?: "{}").toRequestBody(jsonMedia))
         }
+        client.newCall(builder.build()).execute().use { response ->
+            if (!response.isSuccessful) throw errorFrom(response)
+            ApiReply(response.body?.string().orEmpty(), response.headers)
+        }
+    }
+
+    // ---------------- 个人记忆（20261219 文档 §5） ----------------
+
+    /** 读当前账号的记忆快照；响应头里带 `X-Memory-Scope`，写操作要用。 */
+    suspend fun memory(): MemorySnapshot {
+        val reply = callRaw("GET", "/api/memory", null)
+        return parseMemorySnapshot(reply.body, reply.headers["X-Memory-Scope"].orEmpty())
+    }
+
+    /** 开/关记忆（关闭保留已有条目，只是不再召回/保存）。 */
+    suspend fun setMemoryEnabled(enabled: Boolean, scope: String): MemorySnapshot =
+        memoryWrite("PUT", "/api/memory", JSONObject().put("enabled", enabled).toString(), scope)
+
+    /** 编辑一条记忆（单条最多 160 字，服务端还会校验）。 */
+    suspend fun editMemory(id: Long, text: String, scope: String): MemorySnapshot =
+        memoryWrite("PATCH", "/api/memory/$id", JSONObject().put("text", text).toString(), scope)
+
+    /** 删除一条记忆。 */
+    suspend fun deleteMemory(id: Long, scope: String): MemorySnapshot =
+        memoryWrite("DELETE", "/api/memory/$id", null, scope)
+
+    /** 清空全部记忆（保留开关状态）。 */
+    suspend fun clearMemory(scope: String): MemorySnapshot =
+        memoryWrite("DELETE", "/api/memory", null, scope)
+
+    /**
+     * 记忆写请求：必须带 `X-Memory-Action: 1` + 最近一次 GET 带回的 `X-Memory-Scope`，
+     * 服务端据此挡掉旧面板 / 旧账号的写入（不匹配是 412）。
+     */
+    private suspend fun memoryWrite(
+        method: String,
+        path: String,
+        body: String?,
+        scope: String,
+    ): MemorySnapshot {
+        val reply = callRaw(
+            method,
+            path,
+            body,
+            mapOf(
+                "X-Memory-Action" to "1",
+                "X-Memory-Scope" to scope,
+            ),
+        )
+        // 写操作的成功返回也是最新快照：界面必须以它为准，不本地猜
+        val nextScope = reply.headers["X-Memory-Scope"].orEmpty().ifEmpty { scope }
+        return parseMemorySnapshot(reply.body, nextScope)
+    }
 
     private fun errorFrom(response: Response): DeckException {
         val raw = runCatching { response.body?.string() }.getOrNull().orEmpty()
