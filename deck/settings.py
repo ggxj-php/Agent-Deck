@@ -12,6 +12,7 @@
 import json
 import os
 import threading
+from urllib.parse import urlsplit
 
 from .config import (
     API_KEY,
@@ -99,7 +100,13 @@ def _load():
         "memory_model": str(raw.get("memory_model") or ""),
         "memory_base": str(raw.get("memory_base") or ""),
         "memory_key": str(raw.get("memory_key") or ""),
+        # 后台 Key 绑定的接口地址；空 = 来源不清晰（老配置），不盲用
+        "memory_key_base": str(raw.get("memory_key_base") or ""),
+        # 显式清过 Key：之后不再回退环境变量 / BGE_TOKEN
+        "memory_key_cleared": bool(raw.get("memory_key_cleared")),
         "memory_dim": raw.get("memory_dim") or 0,
+        # 语义向量开关：None / True = 启用；False = 仅关键词模式
+        "memory_semantic": raw.get("memory_semantic"),
         # 后台改过的系统提示词（人设）。空串 = 没改过，用 config.py 里内置的那份
         "prompt": str(raw.get("prompt") or ""),
         # 当前用的人设 id（见 persona.py）。空 = 用默认人设
@@ -122,12 +129,15 @@ def _write(data):
 
     临时文件一开始就用 0600 建，别先建再 chmod——那中间会有一段窗口期，含明文 key
     的临时文件是 0644，别的用户能读到。（Windows 上本来就认不了这个权限位。）
+    替换成功后整份新缓存直接顶替旧缓存，读侧不会看到改了一半的配置。
     """
+    global _cache
     tmp = SETTINGS_PATH + ".tmp"
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w", encoding="utf-8") as fp:
         json.dump(data, fp, ensure_ascii=False, indent=2)
     os.replace(tmp, SETTINGS_PATH)
+    _cache = data
 
 
 # ---------- 共享约束 ----------
@@ -526,90 +536,232 @@ def set_embed_max_tokens(value):
 # ---------- 长期记忆 ----------
 # 记忆的语义那一路同样是 OpenAI 兼容的 /embeddings：自建服务、内网服务、云端模型都行。
 # 后台「长期记忆」页可改，改完立刻生效（记忆是逐条算向量，不用重建索引）。
+#
+# 凭据只跟确定的接口地址走：换地址不带走旧 Key、同地址留空保留、显式清空不回退环境；
+# 每次读取都从同一份 _load() 快照算出全部字段，避免并发更新拼出「新地址 + 旧 Key」。
 
 MEMORY_DEFAULT_MODEL = "bge-small-zh-v1.5"
 MEMORY_DEFAULT_BASE_URL = "http://127.0.0.1:18765/v1"
 MEMORY_DEFAULT_DIM = 512
 
 
+def validate_memory_base(value):
+    """校验并规范记忆向量 base 地址；空串表示未配置。
+
+    拒绝带用户名 / 密码、query、fragment、没有主机或非 http(s) 的地址：这些轻则
+    把秘密写进后台状态 / 向量身份，重则让请求打到意外的主机。调用方需处理 ValueError。
+    """
+    raw = (value or "").strip()
+    if not raw:
+        return ""
+    if any(char.isspace() for char in raw):
+        raise ValueError("记忆向量接口地址不能包含空白字符")
+    if "?" in raw or "#" in raw:
+        raise ValueError("记忆向量接口地址不能带 query 或 fragment")
+    try:
+        parsed = urlsplit(raw)
+        host = parsed.hostname
+        _ = parsed.port
+    except ValueError as exc:
+        raise ValueError("记忆向量接口地址格式不正确") from exc
+    if parsed.scheme not in ("http", "https") or not host:
+        raise ValueError("记忆向量接口地址要以 http:// 或 https:// 开头，并带主机名")
+    if "@" in parsed.netloc or parsed.username is not None or parsed.password is not None:
+        raise ValueError("记忆向量接口地址不能包含用户名或密码")
+    base = raw.rstrip("/")
+    if base.casefold().endswith("/embeddings"):
+        base = base[: -len("/embeddings")].rstrip("/")
+    return base
+
+
+def _clean_memory_base(value):
+    """读取历史 / 环境配置时的安全规范化：非法地址一律当空，不把秘密带进状态或身份。"""
+    try:
+        return validate_memory_base(value)
+    except ValueError:
+        return ""
+
+
+def memory_vector_state():
+    """一次读盘得到长期记忆当前生效的完整配置（含 Key，只给内部调用方用）。
+
+    模型、地址、Key 来源、维度、功能开关都来自同一次 _load() 快照，不会出现
+    「地址已经是新的、Key 还是旧的」这种混搭。Key 的归属规则：
+      · 后台 Key 只属于保存它时的地址（memory_key_base），地址不符就不用；
+      · 老配置里没有 memory_key_base 的 Key 来源不清晰，同样不用；
+      · MEMORY_VECTOR_API_KEY 只给环境配置的地址；BGE_TOKEN 只给原默认本机服务；
+      · 显式清空后（memory_key_cleared）不再回退任何环境 Key。
+    """
+    data = _load()
+    model = data.get("memory_model") or MEMORY_VECTOR_MODEL or MEMORY_DEFAULT_MODEL
+    # 后台或环境一旦给了地址，就只认它：非法地址按空处理（不悄悄回退到默认服务）。
+    raw_base = str(data.get("memory_base") or "").strip() or str(
+        MEMORY_VECTOR_BASE_URL or MEMORY_DEFAULT_BASE_URL
+    ).strip()
+    base = _clean_memory_base(raw_base)
+    default_base = _clean_memory_base(MEMORY_DEFAULT_BASE_URL)
+    local = bool(base) and base == default_base
+
+    cleared = bool(data.get("memory_key_cleared"))
+    admin_key = str(data.get("memory_key") or "")
+    admin_key_base = _clean_memory_base(data.get("memory_key_base") or "")
+
+    key = ""
+    key_source = ""
+    if not cleared:
+        if base and admin_key and admin_key_base and admin_key_base == base:
+            key, key_source = admin_key, "admin"
+        else:
+            env_base = _clean_memory_base(
+                MEMORY_VECTOR_BASE_URL or MEMORY_DEFAULT_BASE_URL
+            )
+            bge_token = os.environ.get("BGE_TOKEN", "").strip()
+            if base and MEMORY_VECTOR_API_KEY and env_base == base:
+                key, key_source = MEMORY_VECTOR_API_KEY, "env"
+            elif base and base == default_base and bge_token:
+                key, key_source = bge_token, "env"
+
+    try:
+        dimension = int(data.get("memory_dim") or 0)
+    except (TypeError, ValueError):
+        dimension = 0
+    if dimension <= 0:
+        dimension = MEMORY_VECTOR_DIM if MEMORY_VECTOR_DIM > 0 else MEMORY_DEFAULT_DIM
+
+    return {
+        "feature_enabled": data.get("memory_feature") is not False,
+        "semantic_enabled": data.get("memory_semantic") is not False,
+        "model": model,
+        "base": base,
+        "base_url": base,
+        "url": f"{base}/embeddings" if base else "",
+        "key": key,
+        "key_source": key_source,
+        "dimension": dimension,
+        "local": local,
+        # 默认本机服务没有 Key 就不发请求；其他 OpenAI 兼容服务允许不带 Key。
+        "configured": bool(model and base and (key or not local)),
+    }
+
+
 def memory_feature_enabled():
     """全站是否允许用户开启自动记忆。没设过 = 允许（用户自己决定开不开）。"""
-    value = _load()["memory_feature"]
-    return value is not False
+    return _load().get("memory_feature") is not False
 
 
 def set_memory_feature_enabled(value):
     """全站总开关。关掉后用户不能开启、也不会召回/写入；已有数据保留。"""
     with _lock:
-        data = _load()
+        data = dict(_load())
         data["memory_feature"] = bool(value)
+        _write(data)
+
+
+def memory_vector_enabled():
+    """语义向量是否启用；False = 仅关键词模式（召回 / 保存 / 编辑都不发向量请求）。"""
+    return _load().get("memory_semantic") is not False
+
+
+def set_memory_vector_enabled(value):
+    """只关语义向量、保留关键词召回；已有文本与向量数据都保留。"""
+    with _lock:
+        data = dict(_load())
+        data["memory_semantic"] = bool(value)
         _write(data)
 
 
 def memory_vector_model():
     """记忆向量模型名。"""
-    return _load()["memory_model"] or MEMORY_VECTOR_MODEL or MEMORY_DEFAULT_MODEL
+    return memory_vector_state()["model"]
 
 
 def memory_vector_base_url():
     """记忆向量接口的 base 地址（不带 /embeddings）。"""
-    return (
-        _load()["memory_base"]
-        or MEMORY_VECTOR_BASE_URL
-        or MEMORY_DEFAULT_BASE_URL
-    )
+    return memory_vector_state()["base_url"]
 
 
 def memory_vector_key():
-    """记忆向量接口的 key。留空 = 不带 Authorization（自建服务常见）。
-
-    兜底顺序：后台配置 → MEMORY_VECTOR_API_KEY → 本机 BGE 的 BGE_TOKEN
-    （默认地址就是本机回环，老部署只配了 BGE_TOKEN）。
-    """
-    return (
-        _load()["memory_key"]
-        or MEMORY_VECTOR_API_KEY
-        or os.environ.get("BGE_TOKEN", "").strip()
-    )
+    """记忆向量接口当前生效的 key（绑定当前地址）；空 = 不带 Authorization。"""
+    return memory_vector_state()["key"]
 
 
 def memory_vector_key_source():
     """key 哪来的：admin（后台配的）/ env（.env 里的）/ 空（没配）。"""
-    if _load()["memory_key"]:
-        return "admin"
-    if MEMORY_VECTOR_API_KEY or os.environ.get("BGE_TOKEN", "").strip():
-        return "env"
-    return ""
+    return memory_vector_state()["key_source"]
 
 
 def memory_vector_dim():
     """记忆向量的维度。要和实际接口返回的维度一致，否则那条记忆只按关键词算。"""
-    try:
-        value = int(_load()["memory_dim"])
-    except (TypeError, ValueError):
-        value = 0
-    if value > 0:
-        return value
-    return MEMORY_VECTOR_DIM if MEMORY_VECTOR_DIM > 0 else MEMORY_DEFAULT_DIM
+    return memory_vector_state()["dimension"]
 
 
 def memory_vector_configured():
-    """记忆向量这一路是否配置完整（模型 + 地址）。"""
-    return bool(memory_vector_model() and memory_vector_base_url())
+    """语义向量这一路当前是否真的可用（模型 + 地址，本机默认服务还必须有 Key）。"""
+    return memory_vector_state()["configured"]
 
 
-def update_memory_vector(model, base_url, key, dimension):
-    """改记忆向量配置。留空表示「这项不改」；dimension 传 0 表示不改。"""
+def update_memory_vector(
+    model,
+    base_url,
+    key,
+    dimension,
+    clear_key=False,
+    feature_enabled=None,
+    semantic_enabled=None,
+):
+    """改记忆配置。留空表示「这项不改」；dimension 传 0 表示不改。
+
+    整次更新在同一个锁里完成：复制缓存 → 应用全部改动 → 一次写盘并替换缓存，
+    所以后台一次保存不会出现「开关已开、地址还是旧的」的中间状态。
+
+    凭据只属于确定的接口地址：
+      · 同地址留空 Key = 保留原 Key；只改模型 / 维度不影响 Key；
+      · 换地址（协议 / 主机 / 端口 / 路径任一变化）= 旧后台 Key 立即作废、不跟过去；
+      · 这次同时给了新 Key = 绑定到新地址；
+      · clear_key=True = 显式清空并记下标记，之后不回退环境 / BGE_TOKEN。
+      · feature_enabled / semantic_enabled 传 None 表示不改，传 bool 表示同时更新。
+    """
+    model = (model or "").strip()
+    base_url = validate_memory_base(base_url)
+    key = (key or "").strip()
+    if clear_key and key:
+        raise ValueError("清除 Key 和填写新 Key 不能同时进行")
+    if dimension:
+        try:
+            dimension = int(dimension)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("向量维度必须是整数") from exc
+    else:
+        dimension = 0
     with _lock:
-        data = _load()
-        if model:
-            data["memory_model"] = model
+        data = dict(_load())
+        old_raw = str(data.get("memory_base") or "").strip() or str(
+            MEMORY_VECTOR_BASE_URL or MEMORY_DEFAULT_BASE_URL
+        ).strip()
+        old_base = _clean_memory_base(old_raw)
+        if feature_enabled is not None:
+            data["memory_feature"] = bool(feature_enabled)
+        if semantic_enabled is not None:
+            data["memory_semantic"] = bool(semantic_enabled)
         if base_url:
             data["memory_base"] = base_url
+        new_base = base_url or old_base
         if key:
             data["memory_key"] = key
+            data["memory_key_base"] = new_base
+            data["memory_key_cleared"] = False
+        elif clear_key:
+            data["memory_key"] = ""
+            data["memory_key_base"] = ""
+            data["memory_key_cleared"] = True
+        elif base_url and new_base != old_base:
+            # 换了接口：旧 Key 只属于旧接口，不能留给新接口
+            data["memory_key"] = ""
+            data["memory_key_base"] = ""
+        if model:
+            data["memory_model"] = model
         if dimension:
-            data["memory_dim"] = int(dimension)
+            data["memory_dim"] = dimension
         _write(data)
 
 

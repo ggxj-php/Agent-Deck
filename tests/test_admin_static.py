@@ -73,6 +73,30 @@ def test_后台长期记忆配置页():
     assert "renderMemory" in js
     assert "/api/admin/memory" in js
     # 通用部署：页面不写死本机向量地址或本机模型名
-    section = html.split('data-view="memory"')[1].split("<!-- ----------")[0]
+    section = html.split('<section class="view" data-view="memory"', 1)[1].split(
+        "<!-- ----------", 1
+    )[0]
     for hard_coded in ("bge-small-zh-v1.5", "127.0.0.1:18765"):
         assert hard_coded not in section
+
+
+def test_后台长期记忆有清key和仅关键词选项():
+    """后台必须能清掉已保存的 Key、能单独关语义向量（只按关键词），都不回显 Key。"""
+    html = _read("deck", "web", "static", "admin.html")
+    js = _read("deck", "web", "static", "admin.js")
+    for element_id in (
+        "memory-semantic",
+        "clear-memory-key",
+    ):
+        assert f'id="{element_id}"' in html, element_id
+    # 前端提交的字段名和后台请求体一致
+    assert "memory_semantic_enabled" in js
+    assert "memory_key_clear" in js
+    # 页面说明「仅关键词 / 清 Key」这两个动作
+    section = html.split('<section class="view" data-view="memory"', 1)[1].split(
+        "<!-- ----------", 1
+    )[0]
+    assert "仅关键词" in section
+    assert "清除" in section
+    # 改过前端脚本就要换缓存版本号，免得用户拿到旧的 admin.js
+    assert "/static/admin.js?v=20261219-memory-isolation" in html

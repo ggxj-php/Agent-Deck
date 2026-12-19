@@ -170,14 +170,16 @@ def _embed_effective_view():
 
 def _memory_view():
     """长期记忆的后台状态：功能开关 + 语义向量接口（任何 OpenAI 兼容 /embeddings）。"""
+    state = settings.memory_vector_state()
     return {
-        "feature_enabled": settings.memory_feature_enabled(),
-        "model": settings.memory_vector_model(),
-        "base_url": settings.memory_vector_base_url(),
-        "key_source": settings.memory_vector_key_source(),
-        "dimension": settings.memory_vector_dim(),
-        "configured": settings.memory_vector_configured(),
-        # 实际接口最近一次返回的维度：和配置不一致时页面提醒，但不会因此拒绝向量
+        "feature_enabled": state["feature_enabled"],
+        "semantic_enabled": state["semantic_enabled"],
+        "model": state["model"],
+        "base_url": state["base_url"],
+        "key_source": state["key_source"],
+        "dimension": state["dimension"],
+        "configured": state["configured"],
+        # 只显示当前模型 + 地址实际返回的维度；别的服务返回的维度不串过来
         "last_dim": memory.last_vector_dim(),
     }
 
@@ -751,12 +753,19 @@ class MemoryConfigRequest(BaseModel):
     memory_key: str = ""
     # 0 / None = 这次不改维度
     memory_dim: int | None = None
+    # None = 不改语义向量开关；False = 仅关键词模式（召回 / 保存 / 编辑都不发向量请求）
+    memory_semantic_enabled: bool | None = None
+    # True = 显式清除后台保存的向量 Key（之后不回退环境 / BGE_TOKEN）
+    memory_key_clear: bool = False
 
 
 @router.post("/api/admin/memory")
 def save_memory_config(req: MemoryConfigRequest, request: Request):
     _require(request)
-    base = _check_base("记忆向量模型", req.memory_base_url)
+    try:
+        base = settings.validate_memory_base(req.memory_base_url)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     model = req.memory_model.strip()
     key = req.memory_key.strip()
     dim = req.memory_dim
@@ -765,12 +774,28 @@ def save_memory_config(req: MemoryConfigRequest, request: Request):
             status_code=400,
             detail=f"向量维度得在 {MEMORY_DIM_MIN} ~ {MEMORY_DIM_MAX} 之间，或者填 0 不改",
         )
-    if req.feature_enabled is None and not (model or base or key) and not dim:
+    if req.memory_key_clear and key:
+        raise HTTPException(
+            status_code=400, detail="清除 Key 和填写新 Key 只能选一个"
+        )
+    if (
+        req.feature_enabled is None
+        and req.memory_semantic_enabled is None
+        and not req.memory_key_clear
+        and not (model or base or key)
+        and not dim
+    ):
         raise HTTPException(status_code=400, detail="一个都没填，那就先不动它")
-    if req.feature_enabled is not None:
-        settings.set_memory_feature_enabled(req.feature_enabled)
-    if model or base or key or dim:
-        settings.update_memory_vector(model, base, key, dim or 0)
+    # 一次锁内写盘：开关与地址 / Key / 维度一起生效，不留下「开关已开、旧地址还在」的中间态
+    settings.update_memory_vector(
+        model,
+        base,
+        key,
+        dim or 0,
+        clear_key=req.memory_key_clear,
+        feature_enabled=req.feature_enabled,
+        semantic_enabled=req.memory_semantic_enabled,
+    )
     return _state()
 
 

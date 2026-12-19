@@ -80,7 +80,9 @@ const memoryVectorStateEl = document.getElementById('memory-vector-state');
 const memoryModelEl = document.getElementById('memory-model');
 const memoryBaseEl = document.getElementById('memory-base');
 const memoryKeyEl = document.getElementById('memory-key');
+const memorySemanticEl = document.getElementById('memory-semantic');
 const memoryDimEl = document.getElementById('memory-dim');
+const clearMemoryKeyEl = document.getElementById('clear-memory-key');
 const saveMemoryEl = document.getElementById('save-memory');
 const memorySaveStateEl = document.getElementById('memory-save-state');
 
@@ -705,21 +707,26 @@ function renderMemory(cfg) {
   memoryFeatureStateEl.textContent = cfg.feature_enabled
     ? '现在允许用户开启；每个账号自己决定，默认关闭，只处理开启之后新发的本人文字。'
     : '现在全站关闭：用户无法开启，已有记忆不会被召回，也不会自动写入。';
+  if (memorySemanticEl) memorySemanticEl.checked = cfg.semantic_enabled !== false;
   memoryModelEl.value = cfg.model || '';
   memoryBaseEl.value = cfg.base_url || '';
   memoryDimEl.value = cfg.dimension || '';
   if (!memoryVectorStateEl) return;
   const bits = [];
-  bits.push(cfg.configured
-    ? '语义向量接口已配置'
-    : '语义向量接口未配齐，当前只按关键词召回（聊天照常）');
-  if (cfg.key_source === 'admin') bits.push('key 来自后台');
-  else if (cfg.key_source === 'env') bits.push('key 来自 .env / 服务环境');
-  else bits.push('未配置 key（不需要鉴权的服务可以留空）');
-  if (cfg.last_dim) {
-    bits.push(`接口最近返回 ${cfg.last_dim} 维`);
-    if (cfg.dimension && cfg.last_dim !== cfg.dimension) {
-      bits.push('和配置的维度不一致，建议把维度改成实际值');
+  if (cfg.semantic_enabled === false) {
+    bits.push('语义向量已关闭，当前仅关键词召回（不发任何向量请求）');
+  } else {
+    bits.push(cfg.configured
+      ? '语义向量接口已配置（配置齐 ≠ 已验证可用，实际连通与维度以最近一次真实调用为准）'
+      : '语义向量接口未配齐，当前只按关键词召回（聊天照常）');
+    if (cfg.key_source === 'admin') bits.push('key 来自后台（只用于当前接口地址）');
+    else if (cfg.key_source === 'env') bits.push('key 来自 .env / 服务环境（只用于对应地址）');
+    else bits.push('未配置 key（不需要鉴权的服务可以留空）');
+    if (cfg.last_dim) {
+      bits.push(`接口最近返回 ${cfg.last_dim} 维`);
+      if (cfg.dimension && cfg.last_dim !== cfg.dimension) {
+        bits.push('和配置的维度不一致，建议把维度改成实际值');
+      }
     }
   }
   memoryVectorStateEl.textContent = `服务状态：${bits.join('；')}。`;
@@ -1959,20 +1966,35 @@ if (saveMemoryEl) saveMemoryEl.addEventListener('click', async () => {
   const key = memoryKeyEl.value.trim();
   const rawDim = memoryDimEl.value.trim();
   let dim = 0;
-  if (rawDim !== '') {
-    dim = parseInt(rawDim, 10);
-    if (!Number.isFinite(dim) || dim < 8 || dim > 8192) {
-      if (memorySaveStateEl) memorySaveStateEl.textContent = '向量维度得在 8 ~ 8192 之间，或者留空';
+  // 和后端一致：留空或填 0 = 这次不改维度；必须是纯整数（"8abc" 不能当 8）。
+  if (rawDim !== '' && rawDim !== '0') {
+    if (!/^\d+$/.test(rawDim)) {
+      if (memorySaveStateEl) {
+        memorySaveStateEl.textContent = '向量维度只能填整数（留空或填 0 = 不改）';
+      }
+      return;
+    }
+    dim = Number(rawDim);
+    if (dim < 8 || dim > 8192) {
+      if (memorySaveStateEl) {
+        memorySaveStateEl.textContent = '向量维度得在 8 ~ 8192 之间，留空或填 0 = 不改';
+      }
       return;
     }
   }
   const prev = (lastState && lastState.memory) || {};
+  const semanticNow = memorySemanticEl ? Boolean(memorySemanticEl.checked) : true;
+  const prevSemantic = prev.semantic_enabled !== false;
   const body = { memory_model: model, memory_base_url: base, memory_key: key };
   if (dim) body.memory_dim = dim;
   if (Boolean(memoryFeatureEl.checked) !== Boolean(prev.feature_enabled)) {
     body.feature_enabled = memoryFeatureEl.checked;
   }
-  const changed = body.feature_enabled !== undefined || key ||
+  if (semanticNow !== prevSemantic) {
+    body.memory_semantic_enabled = semanticNow;
+  }
+  const changed = body.feature_enabled !== undefined ||
+    body.memory_semantic_enabled !== undefined || key ||
     model !== (prev.model || '') || base !== (prev.base_url || '') ||
     (dim && dim !== (prev.dimension || 0));
   if (!changed) {
@@ -1993,6 +2015,27 @@ if (saveMemoryEl) saveMemoryEl.addEventListener('click', async () => {
     flash((err && err.message) || '保存失败', false);
   } finally {
     saveMemoryEl.disabled = false;
+  }
+});
+
+if (clearMemoryKeyEl) clearMemoryKeyEl.addEventListener('click', async () => {
+  if (!window.confirm('确定清除后台保存的记忆向量 Key？清除后不会回退到环境变量 / BGE_TOKEN。')) {
+    return;
+  }
+  clearMemoryKeyEl.disabled = true;
+  if (memorySaveStateEl) memorySaveStateEl.textContent = '正在清除 Key…';
+  try {
+    render(await api('/api/admin/memory', { memory_key_clear: true }));
+    memoryKeyEl.value = '';
+    if (memorySaveStateEl) {
+      memorySaveStateEl.textContent = '已清除后台保存的 Key；不会回退到环境变量 / BGE_TOKEN。';
+    }
+    flash('记忆向量 Key 已清除', true);
+  } catch (err) {
+    if (memorySaveStateEl) memorySaveStateEl.textContent = (err && err.message) || '清除失败';
+    flash((err && err.message) || '清除失败', false);
+  } finally {
+    clearMemoryKeyEl.disabled = false;
   }
 });
 

@@ -19,3 +19,15 @@ def test_密钥会被打码():
         for item in group["items"]:
             if item["secret"] and item["value"]:
                 assert "…" in item["value"] or item["value"].startswith("sk-***")
+
+
+def test_记忆向量密钥打码且列出语义开关():
+    items = {
+        item["key"]: item
+        for group in config_report.report()["groups"]
+        for item in group["items"]
+    }
+    assert items["memory_vector_key"]["secret"] is True
+    # 「只按关键词」是可运维的开关，配置总览要能看到当前状态
+    assert "memory_semantic" in items
+    assert items["memory_semantic"]["value"] in ("启用", "仅关键词")

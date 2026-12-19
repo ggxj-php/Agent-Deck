@@ -11,7 +11,6 @@
 """
 from types import SimpleNamespace
 
-import numpy as np
 import pytest
 from fastapi import HTTPException
 
@@ -130,23 +129,43 @@ def test_全站关闭后不能开启_不召回_不写入(cfg):
     assert memory.set_enabled(1, False)["enabled"] is False
 
 
-def test_换维度后旧条目只按关键词(cfg, monkeypatch):
+def test_同地址换模型不同实际维度后旧条目只按关键词(cfg, monkeypatch):
+    """同地址换模型、接口实际返回的维度也变了：旧向量身份对不上，只按关键词。
+
+    生产召回走完整的向量请求路径（不会经过 ``memory._embed`` 这个兼容入口），
+    所以这里替换的是 HTTP 出口，顺带证明用例全程走假传输、不会误连外网。
+    """
+    settings.update_memory_vector("small-model", "https://api.example.com/v1", "sk-test", 8)
+
+    calls = []
+
+    def post(url, headers, payload, timeout):
+        calls.append({"url": url, "payload": dict(payload)})
+        dim = 8 if payload["model"] == "small-model" else 512
+        vector = [0.0] * dim
+        vector[0] = 1.0
+        return _Resp(200, {"data": [{"index": 0, "embedding": vector}]})
+
+    monkeypatch.setattr(memory, "_http_post", post)
+
     memory.set_enabled(1, True)
     revision = memory.snapshot(1)["revision"]
-    monkeypatch.setattr(memory, "_embed", lambda text, kind: np.array([1.0] + [0.0] * 7, dtype=np.float32))
     assert memory.remember(1, revision, "用户住在杭州", "用户住在杭州") is True
+    assert [call["payload"]["model"] for call in calls] == ["small-model"]
+    assert memory.last_vector_dim() == 8
 
-    # 换成 512 维模型：旧条目向量长度对不上，只按关键词参与，不抛异常
-    settings.update_memory_vector("big-model", "https://api.example.com/v1", "k", 512)
-    query = np.zeros(512, dtype=np.float32)
-    query[0] = 1.0
-    monkeypatch.setattr(memory, "_embed", lambda text, kind: query)
-
+    # 同一个地址只换模型和维度：旧条目向量身份对不上，只按关键词参与
+    settings.update_memory_vector("big-model", "", "", 512)
     revision, texts = memory.recall(1, "杭州")
     assert texts == ["用户住在杭州"]
 
     revision, texts = memory.recall(1, "毫不相干的天气")
     assert texts == []
+
+    # 两次查询确实发给了新模型（假传输），维度也按新接口实际返回的算
+    assert [call["payload"]["model"] for call in calls[1:]] == ["big-model", "big-model"]
+    assert all(call["url"].startswith("https://api.example.com/") for call in calls)
+    assert memory.last_vector_dim() == 512
 
 
 def test_保存接口校验与状态字段(cfg, monkeypatch):
@@ -195,4 +214,14 @@ def test_后台状态包含记忆配置(cfg):
     assert info["model"] == memory.BGE_MODEL
     assert info["base_url"].startswith("http")
     assert info["dimension"] == memory.BGE_DIM
+    assert info["semantic_enabled"] is True
+    # 默认本机 BGE 服务没有 Key 就不会真的发请求，状态不能谎称已就绪
+    assert info["key_source"] == ""
+    assert info["configured"] is False
+
+
+def test_默认本机配好Key后状态就绪(cfg, monkeypatch):
+    monkeypatch.setenv("BGE_TOKEN", "test-token")
+    info = admin_mod._state()["memory"]
+    assert info["key_source"] == "env"
     assert info["configured"] is True

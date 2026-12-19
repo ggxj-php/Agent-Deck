@@ -15,6 +15,7 @@
 版本号（revision）是不透明的整数：开关、编辑、删除、清空和成功保存都会让它加一，
 旧轮次拿着过期版本号回写会被事务拒绝（保存期间用户关掉或清空也不会复活）。
 """
+import hashlib
 import os
 import re
 import sqlite3
@@ -66,6 +67,7 @@ CREATE TABLE IF NOT EXISTS memory_items (
     owner      INTEGER NOT NULL REFERENCES memory_owners(owner) ON DELETE CASCADE,
     text       TEXT    NOT NULL,
     vector     BLOB,
+    vector_origin TEXT,
     created_at REAL    NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_memory_items_owner ON memory_items(owner, id);
@@ -130,33 +132,31 @@ _remote_session = requests.Session()
 
 
 def _is_loopback(host):
-    """地址是不是本机回环（本机向量服务的特征）。"""
+    """地址是不是本机回环（只用来决定要不要绕过系统代理，不参与凭据判定）。"""
     name = (host or "").strip().strip("[]").casefold()
-    return name in {"127.0.0.1", "localhost", "::1"} or name.startswith("127.")
+    return name in {"127.0.0.1", "localhost", "::1"}
+
+
+def _conf_from_state(state):
+    """把一次后台配置快照转成发请求用的向量配置（不再读第二次配置）。"""
+    local = bool(state["local"])
+    return {
+        "model": state["model"],
+        "url": state["url"],
+        "key": state["key"],
+        "dim": state["dimension"],
+        "local": local,
+        "timeout": BGE_TIMEOUT if local else REMOTE_TIMEOUT,
+    }
 
 
 def _vector_config():
     """当前记忆向量配置：模型、完整 URL、key、维度、是否本机、超时。
 
-    全部实时从后台设置读（改完下一次召回就生效，不用重启）。
+    全部实时从后台设置读（改完下一次召回就生效，不用重启），且来自同一次配置
+    快照：并发换地址时不会出现「新地址配旧 Key」。
     """
-    model = settings.memory_vector_model()
-    base = settings.memory_vector_base_url().rstrip("/")
-    if not base.casefold().endswith("/embeddings"):
-        base = base + "/embeddings"
-    try:
-        host = requests.utils.urlparse(base).hostname or ""
-    except Exception:  # noqa: BLE001
-        host = ""
-    local = _is_loopback(host)
-    return {
-        "model": model,
-        "url": base,
-        "key": settings.memory_vector_key(),
-        "dim": settings.memory_vector_dim(),
-        "local": local,
-        "timeout": BGE_TIMEOUT if local else REMOTE_TIMEOUT,
-    }
+    return _conf_from_state(settings.memory_vector_state())
 
 
 def _http_post(url, headers, payload, timeout):
@@ -200,6 +200,13 @@ def _connect():
         with _schema_lock:
             if path not in _schema_ready:
                 conn.executescript(_SCHEMA)
+                # 老库没有向量身份列：补上，旧行保持 NULL（只按关键词，绝不重发历史）
+                columns = {
+                    row["name"]
+                    for row in conn.execute("PRAGMA table_info(memory_items)")
+                }
+                if "vector_origin" not in columns:
+                    conn.execute("ALTER TABLE memory_items ADD COLUMN vector_origin TEXT")
                 _schema_ready.add(path)
         yield conn
     finally:
@@ -355,16 +362,17 @@ def edit(owner, item_id, text):
         if item is None:
             raise KeyError(item_id)
         row = _owner_row(conn, owner)
-        if row is None or not row["enabled"]:
+        if row is None or not row["enabled"] or not settings.memory_feature_enabled():
             raise ValueError("记忆已关闭，不能编辑")
-    vector = _embed(cleaned, "passage")       # 网络不占着写锁
+    vector, origin = _embed_request(cleaned, "passage")   # 网络不占着写锁
     with _connect() as conn, _transaction(conn):
         row = _owner_row(conn, owner)
-        if row is None or not row["enabled"]:
+        if row is None or not row["enabled"] or not settings.memory_feature_enabled():
             raise ValueError("记忆已关闭，不能编辑")
         changed = conn.execute(
-            "UPDATE memory_items SET text = ?, vector = ? WHERE owner = ? AND id = ?",
-            (cleaned, _vector_blob(vector), owner, item_id),
+            "UPDATE memory_items SET text = ?, vector = ?, vector_origin = ? "
+            "WHERE owner = ? AND id = ?",
+            (cleaned, _vector_blob(vector), origin, owner, item_id),
         )
         if changed.rowcount != 1:
             raise KeyError(item_id)
@@ -425,9 +433,15 @@ def recall(owner, text):
                 return (None, [])
             revision = row["revision"]
             items = [
-                {"id": item["id"], "text": item["text"], "vector": item["vector"]}
+                {
+                    "id": item["id"],
+                    "text": item["text"],
+                    "vector": item["vector"],
+                    "origin": item["vector_origin"],
+                }
                 for item in conn.execute(
-                    "SELECT id, text, vector FROM memory_items WHERE owner = ? ORDER BY id",
+                    "SELECT id, text, vector, vector_origin FROM memory_items "
+                    "WHERE owner = ? ORDER BY id",
                     (owner,),
                 )
             ]
@@ -438,13 +452,23 @@ def recall(owner, text):
 
     query_terms = _terms(query)
     # 长文只拿开头一小段去向量化，绝不把整段用户原文发给 206。
-    query_vector = (
-        _embed(query[:EMBED_QUERY_CHARS], "query") if not _sensitive(query) else None
-    )
+    query_vector, query_origin = None, None
+    if not _sensitive(query):
+        query_vector, query_origin = _embed_request(
+            query[:EMBED_QUERY_CHARS], "query"
+        )
     ranked = []
     for item in items:
         coverage = _coverage(query_terms, _terms(item["text"]))
-        similarity = _cosine(query_vector, _vector_from_blob(item["vector"]))
+        similarity = 0.0
+        # 只跟「同一模型 + 同一接口地址」算出来的向量比语义；老库 / 换模型 / 换地址
+        # 的旧向量身份对不上，只按关键词参与，绝不重发历史正文去补向量。
+        if (
+            query_vector is not None
+            and query_origin
+            and item["origin"] == query_origin
+        ):
+            similarity = _cosine(query_vector, _vector_from_blob(item["vector"]))
         # 低相关宁可不注入：关键词覆盖够、或向量足够近，才算候选。
         if coverage < KW_MIN_COVERAGE and similarity < VEC_MIN_SIM:
             continue
@@ -456,7 +480,12 @@ def recall(owner, text):
     try:
         with _connect() as conn:
             row = _owner_row(conn, owner)
-            if row is None or not row["enabled"] or row["revision"] != revision:
+            if (
+                row is None
+                or not row["enabled"]
+                or row["revision"] != revision
+                or not settings.memory_feature_enabled()
+            ):
                 return (None, [])
     except sqlite3.Error:
         return (None, [])
@@ -496,11 +525,16 @@ def remember(owner, revision, source, quote):
     except sqlite3.Error:
         return False
 
-    vector = _embed(quote, "passage")        # 网络放在事务外面
+    vector, origin = _embed_request(quote, "passage")   # 网络放在事务外面
     try:
         with _connect() as conn, _transaction(conn):
             row = _owner_row(conn, owner)
-            if row is None or not row["enabled"] or row["revision"] != revision:
+            if (
+                row is None
+                or not row["enabled"]
+                or row["revision"] != revision
+                or not settings.memory_feature_enabled()
+            ):
                 return False                  # 期间被关闭 / 清空 / 改过，旧轮次作废
             existing = conn.execute(
                 "SELECT id FROM memory_items WHERE owner = ? AND text = ? LIMIT 1",
@@ -514,9 +548,9 @@ def remember(owner, revision, source, quote):
             if count >= MAX_ITEMS:
                 return False
             conn.execute(
-                "INSERT INTO memory_items(owner, text, vector, created_at) "
-                "VALUES (?, ?, ?, ?)",
-                (owner, quote, _vector_blob(vector), time.time()),
+                "INSERT INTO memory_items(owner, text, vector, vector_origin, "
+                "created_at) VALUES (?, ?, ?, ?, ?)",
+                (owner, quote, _vector_blob(vector), origin, time.time()),
             )
             _bump_revision(conn, owner)
         return True
@@ -524,33 +558,69 @@ def remember(owner, revision, source, quote):
         return False
 
 
-# ---------- 向量（本机 BGE）与本地关键词 ----------
+# ---------- 向量（默认本机 BGE / OpenAI 兼容）与本地关键词 ----------
 
 _DIM_MIN = 8
 _DIM_MAX = 8192
-# 最近一次真实拿到的向量维度：后台状态用它显示「接口实际给的维度」。
-# 和配置不一致只提醒、不拒绝——换模型后旧记忆自动退回关键词，不会算错分。
-_last_dim = {"value": 0, "at": 0.0}
+# 向量身份 = 模型 + 实际请求地址的稳定摘要。只有身份完全一致的向量才互相比语义；
+# 用摘要避免把完整 URL / 可能混入的秘密写进库和后台状态。
+# 最近一次真实拿到的向量也带身份：后台状态只显示当前配置对应服务的维度，不串台。
+_last_vector_lock = threading.Lock()
+_last_vector = {"dim": 0, "identity": "", "at": 0.0}
+
+
+def _identity_of(conf):
+    """一条向量的身份：模型 + 实际请求 URL 的稳定摘要。"""
+    raw = f"{conf['model']}\n{conf['url']}".encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
+
+
+def _normalize_vector(vector):
+    """1 维、有限、范数有限且非零 → 单位向量；异常形状 / 溢出 / 非有限值一律 None。"""
+    if not isinstance(vector, np.ndarray) or vector.ndim != 1:
+        return None
+    if not _DIM_MIN <= vector.size <= _DIM_MAX:
+        return None
+    if not np.isfinite(vector).all():         # NaN / inf 一律当没拿到向量
+        return None
+    try:
+        with np.errstate(over="raise", invalid="raise", divide="raise"):
+            norm = float(np.linalg.norm(vector))
+            if not np.isfinite(norm) or norm <= 0.0:
+                return None
+            normalized = (vector / norm).astype(np.float32, copy=False)
+    except (FloatingPointError, OverflowError, ValueError):
+        return None
+    if not np.isfinite(normalized).all():
+        return None
+    return normalized
 
 
 def last_vector_dim():
-    """最近一次成功拿到的向量维度；0 = 还没成功过。"""
-    return int(_last_dim["value"])
+    """最近一次成功拿到的向量维度（限当前模型 + 地址）；0 = 还没成功过。"""
+    current = _identity_of(_vector_config())
+    with _last_vector_lock:
+        stored_identity = _last_vector.get("identity") or ""
+        stored_dim = int(_last_vector.get("dim") or 0)
+    if stored_identity and stored_identity == current:
+        return stored_dim
+    return 0
 
 
-def _embed(text, input_type):
-    """调配置好的 OpenAI 兼容 /embeddings，返回 L2 归一向量；任何问题都返回 None。
+def _embed_request(text, input_type):
+    """用同一份配置快照判断全站 / 语义开关并发请求，返回 (vector, origin)。
 
-    · 本机回环服务沿用老约定：没有 key 就不发（避免打到需要鉴权的本地服务）；
-      云端 / 内网自建服务允许不带 key。
-    · input_type 是本机 BGE 对 query / passage 的区分，非标准字段：只在本机发，
-      免得云端接口不认。
+    全站关闭、语义向量关闭、默认本机无 key、超时、返回异常 / 形状不对 / 溢出，
+    一律返回 (None, None)，绝不让聊天失败，也绝不向禁用或旧地址发请求。
     """
-    conf = _vector_config()
+    state = settings.memory_vector_state()
+    if not state["feature_enabled"] or not state["semantic_enabled"]:
+        return None, None
+    conf = _conf_from_state(state)
     if not conf["model"] or not conf["url"]:
-        return None
+        return None, None
     if conf["local"] and not conf["key"]:
-        return None
+        return None, None
     headers = {"Content-Type": "application/json"}
     if conf["key"]:
         headers["Authorization"] = f"Bearer {conf['key']}"
@@ -560,25 +630,29 @@ def _embed(text, input_type):
     try:
         response = _http_post(conf["url"], headers, payload, conf["timeout"])
     except Exception:                          # 超时 / 忙 / 断线都只降级
-        return None
+        return None, None
     if getattr(response, "status_code", 0) != 200:
-        return None
+        return None, None
     try:
         rows = (response.json() or {}).get("data") or []
         rows = sorted(rows, key=lambda row: row.get("index", 0))
         vector = np.asarray(rows[0]["embedding"], dtype=np.float32)
-    except (AttributeError, KeyError, IndexError, TypeError, ValueError):
-        return None
-    if not _DIM_MIN <= vector.size <= _DIM_MAX:
-        return None
-    if not np.isfinite(vector).all():         # NaN / inf 一律当没拿到向量
-        return None
-    norm = float(np.linalg.norm(vector))
-    if norm <= 0.0:
-        return None
-    _last_dim["value"] = int(vector.size)
-    _last_dim["at"] = time.time()
-    return vector / norm
+    except (AttributeError, KeyError, IndexError, TypeError, ValueError, OverflowError):
+        return None, None
+    normalized = _normalize_vector(vector)
+    if normalized is None:
+        return None, None
+    identity = _identity_of(conf)
+    with _last_vector_lock:
+        _last_vector.update(
+            {"dim": int(normalized.size), "identity": identity, "at": time.time()}
+        )
+    return normalized, identity
+
+
+def _embed(text, input_type):
+    """兼容入口：只返回归一向量（关闭 / 异常时 None）；内部统一走 _embed_request。"""
+    return _embed_request(text, input_type)[0]
 
 
 def _vector_blob(vector):
@@ -594,14 +668,7 @@ def _vector_from_blob(blob):
         vector = np.frombuffer(blob, dtype=np.float32)
     except (TypeError, ValueError):
         return None
-    if not _DIM_MIN <= vector.size <= _DIM_MAX:
-        return None
-    if not np.isfinite(vector).all():
-        return None
-    norm = float(np.linalg.norm(vector))
-    if norm <= 0.0:
-        return None
-    return vector / norm
+    return _normalize_vector(vector)
 
 
 def _cosine(left, right):
