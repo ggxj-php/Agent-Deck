@@ -13,6 +13,10 @@
     兜着，英文关键词落在它们身上纯是噪声）。
   · 向量：问题和原文都算成语义向量比远近（见 embed.py）。要配 key，配了才有这一路。
 
+每一路先按**自己的证据**判相关（词匹配看查询词覆盖率、英文看译词覆盖率、向量看原始
+余弦相似度），只把过关的候选送去融合；融合去重之后才截断到 top_k。这样前排候选被
+判不相关时后面的候补能补上来，低分 / 凑数的候选也不会白占 top_k 名额。
+
 任何一路出问题（没配、接口挂了、返回的东西看不懂）都只是少一路，检索照常返回：
 英文那路退回原查询，向量那路退回纯词匹配，不影响可用。
 
@@ -65,8 +69,10 @@ _EPSILON = 0.25
 _CANDIDATES = 100
 # RRF 的平滑常数。越大越不看重名次差异，60 是常用取值。
 _RRF_K = 60
-# 余弦低于这个值就当没匹配上，别把一堆弱相关的内容硬塞给模型
-_VECTOR_MIN = 0.30
+# 余弦低于这个值就当没匹配上，别把一堆弱相关的内容硬塞给模型。这是向量那一路**自己的
+# 证据门槛**（跟 RRF 名次无关）：先按原始相似度把噪声挡在排名之外，再拿剩下的去融合。
+# 0.64 是暂定值，等全库实测再校准；临时想改可以设 KB_VECTOR_MIN，不用动代码。
+_VECTOR_MIN = float(os.environ.get("KB_VECTOR_MIN", "0.64") or 0.64)
 # 算向量分数时一次处理多少行。分块是为了别一次多出几百 MB 的临时数组。
 _VECTOR_BLOCK = 8192
 
@@ -571,9 +577,11 @@ class _SparseIndex:
                 idf_sum += value
                 if value < 0:
                     negative.append(term)
-            fallback = _EPSILON * idf_sum / len(self.idf)
-            for term in negative:
-                self.idf[term] = fallback
+            # 空词表（所有块都没分出一个词）时 idf 是空的：没有词可打分，别再除以 0。
+            if self.idf:
+                fallback = _EPSILON * idf_sum / len(self.idf)
+                for term in negative:
+                    self.idf[term] = fallback
 
     def scores(self, terms, weights):
         """只累加命中查询词的块，返回 float32 分数向量（长度 size）。
@@ -581,7 +589,9 @@ class _SparseIndex:
         terms 是 [(词, 权重), ...]，权重用来压低跨语言补进来的那些词。
         """
         out = np.zeros(self.size, dtype=np.float32)
-        if not self.size:
+        if not self.size or self.avgdl <= 0.0:
+            # 没有块，或者所有块都没分出一个词：没有可匹配 / 可归一化的东西，
+            # 直接全零返回（avgdl 为 0 时拿去当除数会得到 nan）。
             return out
 
         norm = 1.0 - _B + _B * self.doc_len / self.avgdl
@@ -834,11 +844,18 @@ class KnowledgeBase:
     def search(self, query, top_k):
         """返回 [(分数, 块), ...]，按相关度从高到低，不相关的直接丢掉。
 
-        原查询那一路永远都在：英文检索和向量都只是往结果里补，不会把同语言的命中
-        挤掉。反过来，后两路翻不出来 / 没配 key 的时候就只剩原查询一路，行为跟以前
-        一样。
+        每一路先用**自己的证据**把不相关的候选剔掉，再融合、去重、截断取前 top_k：
+          · 原查询那一路看查询词覆盖率（同语言命中，规则跟以前一样）；
+          · 英文那一路看译词在英文块里的覆盖率；
+          · 向量那一路看原始余弦相似度（见 _VECTOR_MIN）。
+        过滤发生在截断之前：前排候选被判不相关时，后面的候补能补足 top_k，低分 /
+        凑数的候选也不会占掉名额。反过来，后两路翻不出来 / 没配 key 的时候就只剩
+        原查询一路，行为跟以前一样。
         """
         if self._index is None:
+            return []
+        top_k = int(top_k or 0)
+        if top_k <= 0:
             return []
 
         routes = [(self._rank_sparse(query), KB_SPARSE_WEIGHT)]
@@ -850,30 +867,8 @@ class KnowledgeBase:
 
         if len(routes) == 1:
             ranked = [(score, self.chunks[i]) for i, score in routes[0][0]]
-            return self._relevant_only(query, self._dedupe(ranked), top_k)
-        return self._relevant_only(query, self._fuse(routes, top_k), top_k)
-
-    def _relevant_only(self, query, ranked, top_k):
-        """只留内容层面真的相关的块；全都不相关就返回空，让调用方说「没找到」。
-
-        knowledge/ 没覆盖的主题（典型：中文软件工程教材）以前会硬凑出 leetcode /
-        oi-wiki 的片段，模型信以为真、反复换词重搜。这里按查询词覆盖率挡掉。
-        """
-        if not ranked:
-            return []
-        index = self._index
-        if index is None:
-            return ranked[:top_k]
-        terms = _query_terms(query)
-        kept = []
-        for score, chunk in ranked:
-            pos = self._pos.get(id(chunk))
-            if pos is None:
-                kept.append((score, chunk))
-                continue
-            if _relevant_by_terms(terms, index.postings, index.idf, pos):
-                kept.append((score, chunk))
-        return kept[:top_k]
+            return self._dedupe(ranked)[:top_k]
+        return self._fuse(routes, top_k)
 
     def _top(self, scores, floor):
         """取分数最高的一批，返回 [(块下标, 分数), ...]，从高到低。"""
@@ -884,24 +879,40 @@ class KnowledgeBase:
         top = top[np.argsort(-scores[top])]
         return [(int(i), float(scores[i])) for i in top if scores[i] > floor]
 
+    def _term_filtered(self, terms, ranked):
+        """按查询词覆盖率 + 内容词规则筛掉凑数的候选（各路拿自己的证据来调）。"""
+        index = self._index
+        return [
+            (i, score)
+            for i, score in ranked
+            if _relevant_by_terms(terms, index.postings, index.idf, i)
+        ]
+
     def _rank_sparse(self, query):
-        """词匹配那路（原查询走这条，按来源加权）。"""
-        return self._top(self._index.scores(_query_terms(query), self._weights), 0.0)
+        """词匹配那路（原查询走这条，按来源加权），用查询词覆盖率判相关。"""
+        terms = _query_terms(query)
+        ranked = self._top(self._index.scores(terms, self._weights), 0.0)
+        return self._term_filtered(terms, ranked)
 
     def _rank_english(self, query):
-        """英文检索那一路：只在英文内容里找。
+        """英文检索那一路：只在英文内容里找，并用**译词自己**的覆盖率当证据。
 
         中文块有原查询那一路兜着，英文关键词对它们没有意义——中文资料里混着不少英文
         术语（data、structure、memory 这种），拿英文检索词去打分它们也排得挺靠前，
         同一段内容于是两路各得一次分，把真正的英文教材挤下去。所以这里按 _is_chinese
         把中文块直接清零。
+
+        判相关也只用译词本身：原来把英文路的候选拿去按**原查询**判，零词面重合的英文
+        命中会被整路误杀（原查询是中文，英文块上覆盖率为 0）。lexicon 反查补出来的
+        中文词是给别处用的，不掺进这里的证据。
         """
-        scores = self._index.scores(_query_terms(query), None)
+        terms = [(token, 1.0) for token in _segment(query)]
+        scores = self._index.scores(terms, None)
         scores[self._chinese] = 0.0
-        return self._top(scores, 0.0)
+        return self._term_filtered(terms, self._top(scores, 0.0))
 
     def _rank_vector(self, query):
-        """向量那路。
+        """向量那路：原始余弦相似度低于 _VECTOR_MIN 的直接不参与排名。
 
         向量服务挂了、key 填错了、返回的东西看不懂——一律返回空、把原因记下来，
         让检索退回词匹配。知识库检索不该因为这一路出问题就整个用不了。
@@ -920,7 +931,8 @@ class KnowledgeBase:
         余弦 0~1），直接相加就得反复调系数；换成名次天然可比，也不怕某一路恰好
         分数特别大把其它路整个盖住。
 
-        routes 是 [(名次列表, 权重), ...]；只有一路时名次顺序原样保留。
+        routes 是 [(名次列表, 权重), ...]，进来前已经各自按证据滤过；融合、去重之后
+        才截断到 top_k。
         """
         fused = {}
         for ranked, weight in routes:

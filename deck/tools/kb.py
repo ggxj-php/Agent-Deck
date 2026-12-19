@@ -3,6 +3,7 @@
 import threading
 import time
 
+from .. import kb as kb_state
 from .. import sandbox
 from ..config import KB_TOP_K
 from ..kb import search
@@ -14,6 +15,11 @@ _CACHE_LOCK = threading.Lock()
 _CACHE_TTL = 600
 _CACHE_MAX = 200
 
+# 建索引期间 search() 返回的提示（见 kb/__init__.py 的 BUILDING_PROMPT）。这句只对
+# 「当时」有效：索引还没好，缓存下来会让建好之后同一个问题继续吃旧提示，所以识别出来
+# 就不写缓存。用前缀判断，免得两个模块之间再多一个常量依赖。
+_BUILDING_HINT = "知识库索引正在"
+
 
 def _cache_key(query, top_k):
     try:
@@ -21,7 +27,15 @@ def _cache_key(query, top_k):
         session = sandbox.current_session()
     except Exception:  # noqa: BLE001
         owner = session = ""
-    return (owner, session, str(query or "").strip().casefold(), int(top_k or 0))
+    # 带上进程内索引代次：索引一旦重建完成，旧索引下查到的结果就作废，同题会重新检索
+    # （否则会把过期片段缓存到 TTL 到期，跟新索引对不上）。
+    return (
+        owner,
+        session,
+        str(query or "").strip().casefold(),
+        int(top_k or 0),
+        kb_state.generation(),
+    )
 
 
 SPECS = [
@@ -69,6 +83,9 @@ def search_knowledge(query: str, top_k: int = KB_TOP_K) -> str:
                 "不要再换词反复搜，也不要把不相关片段硬套。）"
             )
     result = search(query, top_k)
+    if result.startswith(_BUILDING_HINT):
+        # 索引还没就绪：这条提示只是一次性的状态，不能进缓存（见 _BUILDING_HINT）。
+        return result
     with _CACHE_LOCK:
         if len(_CACHE) >= _CACHE_MAX:
             for old in sorted(_CACHE, key=lambda k: _CACHE[k][0])[: _CACHE_MAX // 4]:
