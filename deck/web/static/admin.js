@@ -73,11 +73,6 @@ const saveEmbedEl = document.getElementById('save-embed');
 const embedEffectiveEl = document.getElementById('embed-effective');
 const embedEffectiveStateEl = document.getElementById('embed-effective-state');
 const embedEffectiveNoteEl = document.getElementById('embed-effective-note');
-const embedEffBackendEl = document.getElementById('embed-eff-backend');
-const embedEffModelEl = document.getElementById('embed-eff-model');
-const embedEffBaseEl = document.getElementById('embed-eff-base');
-const embedEffDimEl = document.getElementById('embed-eff-dim');
-const embedEffFingerprintEl = document.getElementById('embed-eff-fingerprint');
 const embedBackendEl = document.getElementById('embed-backend');
 const embedBackendStateEl = document.getElementById('embed-backend-state');
 const embedLocalFieldsEl = document.getElementById('embed-local-fields');
@@ -676,7 +671,7 @@ function embedSelectionText(eff, selected) {
 /* 生效向量区块：所有值都来自 /api/admin/state 的 embed_effective，前端不写死
    模型名、接口、维度或当前状态；本机 / 远程 / 未启用都走同一套渲染。 */
 function paintEmbedEffective(eff) {
-  if (!embedEffectiveEl || !embedEffBackendEl) return;
+  if (!embedEffectiveEl) return;
   if (!eff || typeof eff !== 'object') {
     embedEffectiveEl.hidden = true;
     embedVisibility('remote');
@@ -689,11 +684,6 @@ function paintEmbedEffective(eff) {
   if (embedBackendEl) embedBackendEl.value = selected;
   embedVisibility(selected);
   const label = embedBackendLabel(eff.backend);
-  embedEffBackendEl.value = label;
-  embedEffModelEl.value = eff.model || '—';
-  embedEffBaseEl.value = eff.base_url || '—';
-  embedEffDimEl.value = eff.dimension ? `${eff.dimension} 维` : '—';
-  embedEffFingerprintEl.value = eff.fingerprint || '—';
   if (eff.active) {
     const source = eff.source === 'env'
       ? '（由服务端环境配置提供）'
