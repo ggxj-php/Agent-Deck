@@ -772,9 +772,13 @@ class KnowledgeBase:
         backend = settings.embed_backend()
         local = backend == "local" and local_bge.enabled()
         self.local = local
+        # 总开关关掉时仍保留本机模式的检索规则（不触发付费翻译），只是不加载/补齐向量。
+        local_vectors = local and settings.embed_switch() is not False
         remote = backend == "remote" and embed.enabled()
-        want_vectors = local or remote
-        embed_sig = local_bge.signature() if local else (embed.signature() if remote else "")
+        want_vectors = local_vectors or remote
+        embed_sig = local_bge.signature() if local_vectors else (
+            embed.signature() if remote else ""
+        )
         # 远程模式的单条输入上限要走网络探测；本地模式用纯词（max_tokens=0）分块，
         # 超窗口的长块由 local_bge.fill_missing 切 320 字段再编码。
         probed = remote
@@ -885,7 +889,7 @@ class KnowledgeBase:
         _write_cache(files, embed_sig, chunk_params)
         if remote:
             self._vector = self._load_vectors(files)
-        elif local:
+        elif local_vectors:
             self._load_local_vectors()
         else:
             self._vector = None

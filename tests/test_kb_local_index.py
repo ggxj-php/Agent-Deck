@@ -145,6 +145,27 @@ def test_admin_remote_backend_overrides_configured_local_db(tmp_path, monkeypatc
     assert all("vectors" in entry for entry in cache["files"].values())
 
 
+def test_local_switch_off_keeps_local_rules_without_vectors(tmp_path, monkeypatch):
+    """关闭向量总开关：仍按本机模式的检索规则（不触发付费翻译），只是不加载向量。"""
+    _prepare_build(tmp_path, monkeypatch)
+    _enable_local(monkeypatch, tmp_path, np.stack([_basis(0)]), 0)
+    monkeypatch.setattr(
+        local_bge, "load_matrix", lambda chunks: pytest.fail("关闭向量后不应加载本机向量")
+    )
+    monkeypatch.setattr(kb_index.settings, "embed_backend", lambda: "local")
+    monkeypatch.setattr(kb_index.settings, "embed_switch", lambda: False)
+
+    kb = kb_index.KnowledgeBase()
+    assert kb.build() == 1
+
+    assert kb.local is True
+    assert kb._vector is None
+    assert kb.vector_count() == 0
+    cache = _cache()
+    assert cache["chunk"]["max_tokens"] == 0
+    assert all("vectors" not in entry for entry in cache["files"].values())
+
+
 def test_local_build_with_unverified_db_still_searches_words(tmp_path, monkeypatch):
     """库签名不符 / 损坏：整库拒绝，但 BM25 照常可用。"""
     _prepare_build(tmp_path, monkeypatch)

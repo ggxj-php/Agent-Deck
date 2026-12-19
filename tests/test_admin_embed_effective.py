@@ -20,10 +20,12 @@ def _patch_range(monkeypatch, *, active=True, model="runtime-remote-model",
     monkeypatch.setattr(embed, "signature", lambda: signature)
 
 
-def _patch_backend(monkeypatch, *, backend="local", local_available=True, preference=""):
+def _patch_backend(monkeypatch, *, backend="local", local_available=True, preference="",
+                   switch=None):
     monkeypatch.setattr(admin_mod.settings, "embed_backend", lambda: backend)
     monkeypatch.setattr(admin_mod.settings, "embed_local_available", lambda: local_available)
     monkeypatch.setattr(admin_mod.settings, "embed_backend_pref", lambda: preference)
+    monkeypatch.setattr(admin_mod.settings, "embed_switch", lambda: switch)
 
 
 def test_本机后端的展示值随运行配置变化(monkeypatch):
@@ -38,6 +40,7 @@ def test_本机后端的展示值随运行配置变化(monkeypatch):
 
     assert view["backend"] == "local"
     assert view["active"] is True
+    assert view["switch"] is None
     assert view["selected"] == "local"
     assert view["editable"] is False
     assert view["local_available"] is True
@@ -70,6 +73,7 @@ def test_远程后端的展示值来自当前设置且保留本机配置(monkeyp
 
     assert view["backend"] == "remote"
     assert view["active"] is True
+    assert view["switch"] is None
     assert view["selected"] == "remote"
     assert view["editable"] is True
     assert view["local_available"] is True
@@ -92,6 +96,7 @@ def test_远程配置未启用时展示未启用但可编辑(monkeypatch):
 
     assert view["backend"] == "remote"
     assert view["active"] is False
+    assert view["switch"] is None
     assert view["selected"] == "remote"
     assert view["editable"] is True
     assert view["model"] == ""
@@ -108,10 +113,30 @@ def test_本机未配置时不能切到本机后端(monkeypatch):
 
     assert view["backend"] == "local"
     assert view["active"] is False
+    assert view["switch"] is None
     assert view["selected"] == "local"
     assert view["local_available"] is False
     assert view["model"] == ""
     assert view["local"]["available"] is False
+
+
+def test_关闭总开关时本机后端显示未启用(monkeypatch):
+    monkeypatch.setattr(local_bge, "MODEL", "runtime-local-model")
+    monkeypatch.setattr(local_bge, "BGE_URL", "http://127.0.0.1:12345/v1/embeddings")
+    monkeypatch.setattr(local_bge, "DIM", 768)
+    monkeypatch.setattr(local_bge, "signature", lambda: "runtime-local-fingerprint")
+    _patch_range(monkeypatch, active=False, model="", base="", signature="")
+    _patch_backend(monkeypatch, backend="local", local_available=True,
+                   preference="local", switch=False)
+
+    view = admin_mod._embed_effective_view()
+
+    assert view["backend"] == "local"
+    assert view["active"] is False
+    assert view["switch"] is False
+    assert view["local_available"] is True
+    assert view["model"] == "runtime-local-model"
+    assert view["local"]["model"] == "runtime-local-model"
 
 
 def test_保存可切到远程并同时保存远程配置(monkeypatch):
@@ -175,6 +200,27 @@ def test_本机未配置时保存切到本机被拒(monkeypatch):
     assert exc.value.status_code == 400
     assert "本机向量服务" in exc.value.detail
     assert touched == []
+
+
+def test_本机模式下关闭总开关会持久化(monkeypatch):
+    monkeypatch.setattr(admin_mod, "_require", lambda request: None)
+    monkeypatch.setattr(admin_mod, "_state", lambda: {"ok": True})
+    monkeypatch.setattr(admin_mod.settings, "embed_local_available", lambda: True)
+    touched = {}
+    monkeypatch.setattr(admin_mod.settings, "set_embed_backend",
+                        lambda value: touched.__setitem__("backend", value))
+    monkeypatch.setattr(admin_mod.settings, "set_embed_enabled",
+                        lambda value: touched.__setitem__("enabled", value))
+    monkeypatch.setattr(admin_mod.settings, "update_embed",
+                        lambda *a: touched.__setitem__("update", a))
+
+    result = admin_mod.save_embed(
+        admin_mod.EmbedRequest(embed_backend="local", embed_enabled=False),
+        SimpleNamespace(),
+    )
+
+    assert result == {"ok": True}
+    assert touched == {"enabled": False, "backend": "local"}
 
 
 def test_非法向量后端被拒(monkeypatch):

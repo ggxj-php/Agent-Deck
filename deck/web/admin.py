@@ -87,6 +87,7 @@ def _embed_effective_view():
     remote_model = settings.embed_model() or ""
     remote_base = settings.embed_base_url() or ""
     remote_active = bool(settings.embed_on())
+    switch = settings.embed_switch()
     local_view = {
         "available": local_available,
         "model": local_bge.MODEL if local_available else "",
@@ -104,10 +105,11 @@ def _embed_effective_view():
         "source": settings.embed_base_source(),
     }
     if backend == "local":
-        active = local_available
+        active = local_available and switch is not False
         return {
             "backend": "local",
             "active": active,
+            "switch": switch,
             "selected": "local",
             "editable": False,
             "local_available": local_available,
@@ -124,6 +126,7 @@ def _embed_effective_view():
     return {
         "backend": "remote",
         "active": remote_active,
+        "switch": switch,
         "selected": "remote",
         "editable": True,
         "local_available": local_available,

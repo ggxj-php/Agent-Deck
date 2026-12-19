@@ -46,6 +46,8 @@ def test_后台向量页按生效配置自适应展示():
     assert "data.embed_effective" in js
     assert "embed_backend" in js
     assert "onEmbedBackendChange" in js
+    # 向量总开关在本机 / 远程两种后端下都应可见，放在远程字段块之外
+    assert html.index('id="embed-enabled"') < html.index('id="embed-remote-fields"')
     # 自适应展示：模型名 / 本机地址不在页面代码里写死
     for hard_coded in ("bge-small-zh-v1.5", "127.0.0.1:18765"):
         assert hard_coded not in html

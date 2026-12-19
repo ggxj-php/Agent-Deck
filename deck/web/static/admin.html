@@ -753,6 +753,12 @@
         <div class="card">
           <h2>向量模型（知识库检索）</h2>
 
+          <label class="switch">
+            <input type="checkbox" id="embed-enabled">
+            <span>启用向量检索（关掉就只用「原查询词 + 英文检索词」两路，不花钱）</span>
+          </label>
+          <p class="hint" id="embed-switch-state"></p>
+
           <!-- 当前生效的向量后端：后端实时取值，本地 / 远程 / 未启用都走同一块自适应展示 -->
           <div id="embed-effective" hidden>
             <p class="hint" id="embed-effective-state"></p>
@@ -791,11 +797,6 @@
           </div>
 
           <div id="embed-remote-fields" hidden>
-            <label class="switch">
-              <input type="checkbox" id="embed-enabled">
-              <span>启用向量检索（关掉就只用「原查询词 + 英文检索词」两路，不花钱）</span>
-            </label>
-            <p class="hint" id="embed-switch-state"></p>
             <label>模型
               <input id="embed-model" placeholder="text-embedding-v4" autocomplete="off">
             </label>

@@ -601,21 +601,31 @@ async function load(message) {
   }
 }
 
-/* 向量那一路的总开关：勾上 = 开。状态分三种——没设过（跟配置走）、明确开着、明确关着 */
+/* 向量总开关的勾选状态：当前生效，或用户显式开着（远程配置未配齐时也算开着）。
+   没设过（switch=None）且有本机向量服务时，自动视为启用。 */
+function embedSwitchChecked(state) {
+  const eff = state && state.embed_effective;
+  if (eff && typeof eff === 'object') {
+    return Boolean(eff.active || eff.switch === true);
+  }
+  return Boolean(state && state.embed_on);
+}
+
+/* 向量那一路的总开关：本机 / 远程共用。关闭后检索只用原查询词 + 英文检索词两路。 */
 function renderEmbedSwitch(state) {
-  const on = Boolean(state.embed_on);
-  const set = state.embed_switch;
-  embedEnabledEl.checked = on;
-  if (set === null || set === undefined) {
-    embedSwitchStateEl.textContent = on
-      ? '现在跟着配置走：三样都配齐了，这一路在用。想彻底关掉就取消勾选再保存。'
-      : '现在跟着配置走：还没配齐（或者缺 key），这一路没用上。';
-  } else if (set) {
-    embedSwitchStateEl.textContent = on
-      ? '开关开着，这一路在用。'
-      : '开关开着，但模型 / 地址 / key 还没配齐，实际用不了。';
-  } else {
+  const eff = state && state.embed_effective;
+  embedEnabledEl.checked = embedSwitchChecked(state);
+  if (!embedSwitchStateEl) return;
+  if (eff && eff.active) {
+    embedSwitchStateEl.textContent = '开关开着，这一路在用。';
+  } else if (state && state.embed_switch === false) {
     embedSwitchStateEl.textContent = '开关关着，这一路整个不用（检索只走原查询词 + 英文检索词）。';
+  } else if (eff && eff.backend === 'local') {
+    embedSwitchStateEl.textContent = '本机向量服务尚未配置，无法启用。';
+  } else if (eff && eff.backend === 'remote') {
+    embedSwitchStateEl.textContent = '远程向量配置还没配齐或未启用，这一路没用上。';
+  } else {
+    embedSwitchStateEl.textContent = '向量检索当前未启用。';
   }
 }
 
@@ -690,7 +700,7 @@ function paintEmbedEffective(eff) {
       : (eff.source === 'admin' ? '（由后台配置提供）' : '');
     embedEffectiveStateEl.textContent = `当前生效：${label}${source}`;
   } else {
-    embedEffectiveStateEl.textContent = `当前未启用：${label} 尚未配置或已关闭`;
+    embedEffectiveStateEl.textContent = `当前未启用：${label}（开关关着或尚未配置）`;
   }
   const local = (eff.local && typeof eff.local === 'object') ? eff.local : {};
   if (embedLocalModelEl) embedLocalModelEl.value = local.model || '—';
@@ -706,8 +716,10 @@ function onEmbedBackendChange() {
   if (!embedBackendEl) return;
   const selected = embedBackendEl.value === 'local' ? 'local' : 'remote';
   embedVisibility(selected);
-  if (selected === 'remote' && embedEnabledEl && !embedEnabledEl.checked) {
-    embedEnabledEl.checked = true;
+  if (embedSwitchStateEl) {
+    embedSwitchStateEl.textContent = embedEnabledEl && embedEnabledEl.checked
+      ? '开关开着；保存并重启服务后按当前后端配置生效。'
+      : '开关关着，这一路整个不用（检索只走原查询词 + 英文检索词）。';
   }
   embedSelectionText(lastState && lastState.embed_effective, selected);
 }
@@ -1889,15 +1901,14 @@ saveEmbedEl.addEventListener('click', async () => {
     ? (previous.selected || (previous.backend === 'local' ? 'local' : 'remote'))
     : '';
   const backendChanged = Boolean(lastState) && backend !== previousBackend;
+  const previousChecked = lastState ? embedSwitchChecked(lastState) : false;
+  const switchChanged = Boolean(lastState) && embedEnabledEl.checked !== previousChecked;
   const body = { embed_backend: backend };
   let maxChanged = false;
   if (backend === 'remote') {
     body.embed_model = changed(embedModelEl, lastState.embed_model || '');
     body.embed_base_url = changed(embedBaseEl, lastState.embed_base_url || '');
     body.embed_key = embedKeyEl.value.trim();
-    // 开关只有真的拨动过才提交；没动就保持「跟着配置走」，别把它钉死
-    const switchChanged = Boolean(lastState) &&
-      embedEnabledEl.checked !== Boolean(lastState.embed_on);
     // 单条输入上限同理：留空 / 0 = 自动探测。没动过就别提交，免得把填好的值冲成 0
     const rawMax = embedMaxTokensEl.value.trim();
     const maxNow = lastState ? (lastState.embed_max_tokens || 0) : 0;
@@ -1921,9 +1932,12 @@ saveEmbedEl.addEventListener('click', async () => {
     }
     if (switchChanged) body.embed_enabled = embedEnabledEl.checked;
     if (maxChanged) body.embed_max_tokens = maxValue;
-  } else if (!backendChanged) {
-    flash('什么都没改', false);
-    return;
+  } else {
+    if (!backendChanged && !switchChanged) {
+      flash('什么都没改', false);
+      return;
+    }
+    if (switchChanged) body.embed_enabled = embedEnabledEl.checked;
   }
   saveEmbedEl.disabled = true;
   try {
@@ -1935,6 +1949,10 @@ saveEmbedEl.addEventListener('click', async () => {
     } else if (backendChanged) {
       const label = backend === 'local' ? '本机向量服务' : '远程云端向量模型';
       saved = `向量后端已保存为「${label}」，重启服务并重建索引后生效`;
+    } else if (switchChanged) {
+      saved = embedEnabledEl.checked
+        ? '向量检索已启用，重启服务后生效'
+        : '向量检索已关闭，重启服务后生效';
     }
     flash(saved, true);
   } catch (err) {
