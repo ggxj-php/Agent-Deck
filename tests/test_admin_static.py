@@ -19,35 +19,33 @@ def test_分析结果容器是markdown渲染():
     assert ".analysis-md table" in css
 
 
-def test_后台向量页按生效配置自适应展示():
-    """当前向量后端由接口返回，页面不写死本机模型 / 地址 / 状态。"""
+def test_后台向量页使用统一接口表单():
+    """本机与云端都按 OpenAI 兼容接口填写，不再有后端类型选择框。"""
     html = _read("deck", "web", "static", "admin.html")
     js = _read("deck", "web", "static", "admin.js")
     for element_id in (
+        "embed-enabled",
+        "embed-switch-state",
         "embed-effective",
         "embed-effective-state",
         "embed-effective-note",
-        "embed-backend",
-        "embed-backend-state",
-        "embed-local-fields",
-        "embed-local-model",
-        "embed-local-base",
-        "embed-local-dim",
-        "embed-local-fingerprint",
-        "embed-remote-fields",
+        "embed-model",
+        "embed-base",
+        "embed-key",
+        "embed-max-tokens",
+        "embed-local-hint",
+        "save-embed",
         "kb-status",
     ):
         assert f'id="{element_id}"' in html, element_id
-    # 旧的远程配置控件保留，非本地模式下仍可编辑
-    for element_id in ("embed-enabled", "embed-model", "embed-base", "save-embed"):
-        assert f'id="{element_id}"' in html, element_id
+    assert 'id="embed-backend"' not in html
+    assert "embed-backend-row" not in html
+    assert "embed-local-fields" not in html and "embed-remote-fields" not in html
     assert "embed_effective" in js
     assert "paintEmbedEffective" in js
     assert "data.embed_effective" in js
-    assert "embed_backend" in js
-    assert "onEmbedBackendChange" in js
-    # 向量总开关在本机 / 远程两种后端下都应可见，放在远程字段块之外
-    assert html.index('id="embed-enabled"') < html.index('id="embed-remote-fields"')
+    assert "embedBackendEl" not in js
+    assert "embed-backend" not in js
     # 自适应展示：模型名 / 本机地址不在页面代码里写死
     for hard_coded in ("bge-small-zh-v1.5", "127.0.0.1:18765"):
         assert hard_coded not in html

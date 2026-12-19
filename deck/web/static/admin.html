@@ -765,38 +765,7 @@
             <p class="hint" id="embed-effective-note"></p>
           </div>
 
-          <!-- 向量后端选择：本机 / 云端；模型和接口字段随当前选择自适应显示 -->
-          <div id="embed-backend-row">
-            <label>向量后端
-              <select id="embed-backend">
-                <option value="local">本机向量服务（OpenAI 兼容接口）</option>
-                <option value="remote">远程云端向量模型（OpenAI 兼容接口）</option>
-              </select>
-            </label>
-            <p class="hint" id="embed-backend-state"></p>
-            <div id="embed-local-fields" hidden>
-              <label>模型
-                <input id="embed-local-model" readonly autocomplete="off">
-              </label>
-              <label>接口地址
-                <input id="embed-local-base" readonly autocomplete="off">
-              </label>
-              <label>维度
-                <input id="embed-local-dim" readonly autocomplete="off">
-              </label>
-              <label>向量指纹
-                <input id="embed-local-fingerprint" readonly autocomplete="off">
-              </label>
-              <p class="hint">
-                本机向量服务通过回环隧道访问，兼容 OpenAI 的 <code>/embeddings</code> 接口；
-                模型 / 接口 / 维度由服务端环境配置提供，这里实时读取、只读展示。
-                要换成云端模型，把向量后端切到「远程云端向量模型」并填写远程配置；
-                本机模式下不使用远程 Key，也不产生远程 embedding 调用。
-              </p>
-            </div>
-          </div>
-
-          <div id="embed-remote-fields" hidden>
+          <!-- 统一按 OpenAI 兼容接口填写：本机向量服务与云端模型共用这一套表单 -->
             <label>模型
               <input id="embed-model" placeholder="text-embedding-v4" autocomplete="off">
             </label>
@@ -816,14 +785,18 @@
             <p class="hint">
               这是给知识库检索用的，跟上面聊天 / 图片那两套没关系。<br>
               检索是三路一起用的：<b>原查询词匹配</b>管精确词（STM32F103、I2C、IEEE754 这种）；
-              <b>英文检索词</b>会把中文问题翻成英文关键词去查英文教材（用上面那个「检索翻译模型」）；
+              <b>英文检索词</b>会把中文问题里的术语扩成英文关键词去查英文教材；
               <b>向量</b>管语义——换个说法、近义表达只有它认得出。<br>
               前两路不要钱，所以这一路留空也能用，配上只是更准。<br>
               上面的「启用向量检索」开关是总闸：关掉就彻底不用这一路（连配好的 key 也不调）；
               开着但模型 / 地址 / key 没配齐，一样用不了。<br>
-              任何 OpenAI 兼容的 <code>/embeddings</code> 接口都能用。<br>
-              索引维度按 <code>EMBED_DIM</code> 校验（当前 <span id="embed-dim">?</span> 维），
-              对不上会直接报错。<b>改完要重启服务才生效</b>（开关也算），而且会重新向量化一遍全库。<br>
+              任何 OpenAI 兼容的 <code>/embeddings</code> 接口都能用：接口地址填 base 地址
+              （例如以 <code>/v1</code> 结尾，不需要带 <code>/embeddings</code>）。<br>
+              本机向量服务与云端模型共用这套配置：填本机服务的模型和接口就走本机向量库，
+              换成其他模型 / 接口就按云端模型保存。<br>
+              索引维度按当前模型配置（当前 <span id="embed-dim">?</span> 维）校验，
+              对不上会直接报错；换不同维度的模型时需同步调整服务端维度配置。
+              <b>改完要重启服务才生效</b>（开关也算），而且会重新向量化一遍全库。<br>
               <b>「单条输入上限」是给小块模型的</b>：分块本来是按字数切的（500 字），跟你这个
               向量模型能吃多长没关系。中文 500 字差不多 400~600 token，碰上 512 / 256 / 128
               窗口的小模型就会超——轻则被它静默截断（块尾巴永远搜不到、还不报错），重则整个
@@ -844,14 +817,13 @@
               <code>EMBED_WORKERS</code>（并发几路，默认 8，被限流就调小）、
               <code>EMBED_TIMEOUT</code>（单次等几秒，默认 60）。上面那行会写出<b>已经跑了多久、多少块/秒</b>，
               照着这个数就能判断是接口慢还是自己这边慢。
-            </p>
-          </div>
-
+          </p>
           <button type="button" id="save-embed">保存向量模型</button>
           <p class="hint" id="embed-save-note">
-            保存后需要重启服务并重建索引才生效。切换本机 / 远程后端或更换模型、维度时，
+            保存后需要重启服务并重建索引才生效。切换本机 / 云端模型或更换模型、维度时，
             向量空间不同，首次会按新配置重新构建向量。
           </p>
+          <p class="hint" id="embed-local-hint" hidden></p>
           <p class="hint">向量库状态（每 5 秒自动刷新）：<span id="kb-status">还没开始建…</span></p>
         </div>
       </section>

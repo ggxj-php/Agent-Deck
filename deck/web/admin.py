@@ -73,6 +73,32 @@ def _require(request):
     return _admin(request)
 
 
+def _embed_base_key(url):
+    """接口地址归一化：忽略末尾斜杠和可选的 /embeddings 后缀，用于识别本机服务。"""
+    text = (url or "").strip().rstrip("/")
+    if text.casefold().endswith("/embeddings"):
+        text = text[: -len("/embeddings")]
+    return text.casefold()
+
+
+def _local_embed_base():
+    """本机向量服务的 OpenAI 兼容 base 地址（不带 /embeddings）。"""
+    text = local_bge.BGE_URL.strip().rstrip("/")
+    if text.casefold().endswith("/embeddings"):
+        text = text[: -len("/embeddings")]
+    return text.rstrip("/")
+
+
+def _is_local_embed_request(model, base_url):
+    """提交的模型 / 接口是否就是本机向量服务（同一套 OpenAI 兼容接口的快捷路径）。"""
+    if not settings.embed_local_available() or not model or not base_url:
+        return False
+    return (
+        model.strip().casefold() == local_bge.MODEL.strip().casefold()
+        and _embed_base_key(base_url) == _embed_base_key(local_bge.BGE_URL)
+    )
+
+
 def _embed_effective_view():
     """当前保存的向量后端配置，全部从运行配置实时取值，不含任何密钥。
 
@@ -91,7 +117,7 @@ def _embed_effective_view():
     local_view = {
         "available": local_available,
         "model": local_bge.MODEL if local_available else "",
-        "base_url": local_bge.BGE_URL if local_available else "",
+        "base_url": _local_embed_base() if local_available else "",
         "dimension": local_bge.DIM,
         "fingerprint": local_bge.signature() if local_available else "",
     }
@@ -645,8 +671,6 @@ class EmbedRequest(BaseModel):
     embed_model: str = ""
     embed_base_url: str = ""
     embed_key: str = ""
-    # 向量后端选择：local / remote；None = 这次不改后端
-    embed_backend: str | None = None
     # 总开关：None = 这次不动它（前端不传就是这个）
     embed_enabled: bool | None = None
     # 单条输入上限（token）：None = 这次不动；0 = 回到自动探测
@@ -661,13 +685,6 @@ EMBED_TOKENS_MAX = 1_000_000
 @router.post("/api/admin/embed")
 def save_embed(req: EmbedRequest, request: Request):
     _require(request)
-    backend = None
-    if req.embed_backend is not None:
-        backend = req.embed_backend.strip().lower()
-        if backend not in settings.EMBED_BACKENDS:
-            raise HTTPException(status_code=400, detail="向量后端只能是 local 或 remote")
-        if backend == "local" and not settings.embed_local_available():
-            raise HTTPException(status_code=400, detail="本机向量服务尚未配置，不能切换到本机向量后端")
     base = _check_base("向量模型", req.embed_base_url)
     model = req.embed_model.strip()
     key = req.embed_key.strip()
@@ -684,17 +701,23 @@ def save_embed(req: EmbedRequest, request: Request):
         settings.set_embed_max_tokens(req.embed_max_tokens)
     if req.embed_enabled is not None:
         settings.set_embed_enabled(req.embed_enabled)
-    if backend is not None:
-        settings.set_embed_backend(backend)
-        if backend == "local":
+    if model or base:
+        # 本机向量服务也是 OpenAI 兼容接口：模型和接口与本机配置一致时走本机
+        # 独立向量库路径；其他任何模型 / 地址都按远程云端模型保存。
+        if _is_local_embed_request(model, base):
+            settings.set_embed_backend("local")
             return _state()
+        settings.set_embed_backend("remote")
+        settings.update_embed(model, base, key)
+        return _state()
+    if key:
+        settings.update_embed("", "", key)
+        return _state()
     if not (model or base or key):
         # 只拨了开关 / 只改了上限也算改过，别当成「什么都没填」拒掉
-        if req.embed_enabled is None and req.embed_max_tokens is None and backend is None:
+        if req.embed_enabled is None and req.embed_max_tokens is None:
             raise HTTPException(status_code=400, detail="一个都没填，那就先不动它")
         return _state()
-    settings.update_embed(model, base, key)
-    return _state()
 
 
 # ---------- 对话上下文 ----------
