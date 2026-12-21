@@ -542,7 +542,8 @@ def extract_images(path: str, images: str = "all", pages: str = "all",
     if not os.path.isfile(full):
         return f"错误：文件不存在 {path}"
     ext = os.path.splitext(full)[1].lower()
-    out_full = safe_path(out_dir)
+    # out_dir 是模型可控的写目标：走写路径校验，不能落进共享技能目录 / 别人工作区。
+    out_full = safe_path(out_dir, write=True)
     os.makedirs(out_full, exist_ok=True)
     entries = []
     if ext == ".pdf":

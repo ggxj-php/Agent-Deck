@@ -1,0 +1,8 @@
+[Unit]
+Description=Temporary execution workspace for Agent Deck
+
+[Mount]
+What=tmpfs
+Where=/run/taffyexec
+Type=tmpfs
+Options=size=64M,nr_inodes=8192,mode=0700,nodev,nosuid

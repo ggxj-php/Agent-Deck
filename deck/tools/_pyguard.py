@@ -10,6 +10,11 @@ import os
 import runpy
 import sys
 
+# 受控联网：沙箱内唯一的回环代理（由 /opt/egress_bridge.py 提供）。
+PROXY_HOSTS = ("127.0.0.1", "localhost")
+PROXY_PORT = 18080
+PROXY_URL = "http://127.0.0.1:18080"
+
 # 这些事件直接禁止，不区分路径
 FORBIDDEN = (
     "os.system", "os.exec", "os.posix_spawn", "os.spawn", "os.fork", "os.forkpty",
@@ -70,6 +75,10 @@ def main():
     # 技能脚本（workspace/skills/ 下）允许起子进程：PPT 生成那套要靠外部命令。
     # 这是管理员从仓库装的受信任代码，和模型现写的脚本区别对待。
     skill_mode = os.environ.get("DSH_SKILL_SCRIPT") == "1"
+    # 受控联网：只有执行器在已授权联网的任务里才会经回环桥注入这个代理地址。
+    network_mode = (
+        os.environ.get("HTTPS_PROXY") or os.environ.get("https_proxy")
+    ) == PROXY_URL
     script = sys.argv[2]
     sys.argv = sys.argv[2:]      # 让脚本看到自己的参数，跟直接 python 它一样
 
@@ -111,8 +120,47 @@ def main():
     except Exception:                        # noqa: BLE001
         pass
 
+    if network_mode:
+        # 联网脚本要读同一个公网 CA（SSL_CERT_FILE），只精确放行这一份文件。
+        ca = os.environ.get("SSL_CERT_FILE", "")
+        if ca:
+            full_ca = _norm(ca)
+            if full_ca:
+                roots.add(full_ca)
+
     def deny(what):
         raise PermissionError(f"安全拦截：{what}。助手的代码只准在 workspace 里活动")
+
+    def _proxy_address(address):
+        """只接受连到任务专属回环代理 127.0.0.1:18080 的地址。"""
+        if not isinstance(address, tuple) or len(address) < 2:
+            return False
+        if address[0] not in PROXY_HOSTS:
+            return False
+        try:
+            return int(address[1]) == PROXY_PORT
+        except (TypeError, ValueError):
+            return False
+
+    def _network_event_allowed(event, args):
+        """新入口的受控放行：urllib / HTTPS 代理客户端，且只连回环代理。"""
+        if event == "socket.__new__":
+            return True
+        if event == "socket.getaddrinfo":
+            host = args[0] if args else None
+            return host in PROXY_HOSTS or host in ("", None)
+        if event == "socket.connect":
+            return _proxy_address(args[1] if len(args) > 1 else None)
+        if event == "urllib.Request":
+            url = args[0] if args else ""
+            return isinstance(url, str) and url.lower().startswith("https://")
+        if event == "http.client.connect":
+            host = args[1] if len(args) > 1 else None
+            port = args[2] if len(args) > 2 else None
+            return host in PROXY_HOSTS and port == PROXY_PORT
+        if event.startswith("http.client."):
+            return True      # send / close 等只作用于已连上的代理连接
+        return False
 
     def hook(event, args):
         if event == "import":
@@ -121,6 +169,7 @@ def main():
                        or any(name.startswith(m + ".") for m in BLOCKED_MODULES))
             if blocked and skill_mode and name.split(".")[0] in ("subprocess", "socket", "ctypes", "_ctypes"):
                 return          # 技能脚本：允许 import，实际动作另有审计
+            if blocked:
                 # 抛 ImportError 而不是 PermissionError：标准库里有些 import 是
                 # try ... except ImportError 的（比如 ntpath 试 _winapi、pathlib 试 nt），
                 # 抛别的异常会把正常库的 import 链整个炸掉。
@@ -141,6 +190,13 @@ def main():
             if not any(_inside(full, r) for r in roots):
                 deny(f"试图读 workspace 以外的文件：{path}")
             return
+
+        if network_mode and (event.startswith("socket.")
+                             or event.startswith("urllib.")
+                             or event.startswith("http.client.")):
+            if _network_event_allowed(event, args):
+                return
+            deny(f"调用 {event} 被禁止（联网脚本只能使用受控 HTTPS 代理）")
 
         for prefix in FORBIDDEN:
             if not event.startswith(prefix):

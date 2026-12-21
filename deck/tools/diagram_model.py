@@ -18,6 +18,7 @@ import subprocess
 import tempfile
 from dataclasses import dataclass, field
 
+from .. import diagram_execution
 from . import source_guard, usecase_review
 
 
@@ -49,6 +50,14 @@ def _dbg(text):
 
 
 def _run_c_generic(code):
+    """编译并运行 C 结构断言。
+
+    部署显式打开隔离后只走 ``deck/diagram_execution.py``（服务端生成的 C 字符串 +
+    固定编译选项，受限临时单元里编译执行，不复制用户工作区、无技能挂载、不回写）。
+    适配器自己 fail closed，这里**绝不回退宿主 gcc**；关闭开关时保留旧开发行为。
+    """
+    if diagram_execution.isolation_enabled():
+        return diagram_execution.run_c_check(code, mode="diagram")
     gcc = shutil.which("gcc")
     if not gcc:
         return {"ok": True, "skipped": True, "reason": "gcc 不可用"}

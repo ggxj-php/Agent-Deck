@@ -89,11 +89,8 @@ SPECS = [
 
 def list_files(path: str = ".") -> str:
     """列出工作区某个目录下的内容"""
-    from .. import sandbox
-
-    rel = os.path.normpath(str(path or "."))
-    if rel in ("browser", "." + os.sep + "browser") and sandbox.current_owner() is not None:
-        path = os.path.join("browser", str(sandbox.current_owner()))
+    # browser/ 现在由 sandbox.safe_path 统一映射到本人的 browser/<uid>/，
+    # 这里不再手工拼前缀（以前会拼成 browser/browser，读不到东西）。
     full = safe_path(path)
     if not os.path.isdir(full):
         return f"错误：{path} 不是目录"
@@ -130,7 +127,8 @@ def read_file(path: str, offset: int = 0, length: int = 0) -> str:
 
 def write_file(path: str, content: str) -> str:
     """写入（覆盖）工作区内的文本文件，父目录会自动创建"""
-    full = safe_path(path)
+    # 写路径显式声明：共享技能目录只读，跨用户 / 链接逃逸也必须在这里被拒绝。
+    full = safe_path(path, write=True)
     parent = os.path.dirname(full)
     if parent:
         os.makedirs(parent, exist_ok=True)
@@ -141,7 +139,8 @@ def write_file(path: str, content: str) -> str:
 
 def delete_file(path: str, recursive: bool = False) -> str:
     """删除工作区内的文件或目录；删目录要显式 recursive=True"""
-    full = safe_path(path)
+    # 删除也是写操作：共享技能目录、其他用户目录、链接逃逸一律拒绝。
+    full = safe_path(path, write=True)
     if os.path.normcase(full) == os.path.normcase(sandbox.user_workspace()):
         return "错误：不能删除 workspace 根目录"
     if os.path.isfile(full):

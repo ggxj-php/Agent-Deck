@@ -1,0 +1,10 @@
+[Unit]
+RequiresMountsFor=/run/taffyexec
+
+[Service]
+Environment=TAFFY_EXEC_MODE=systemd
+Environment=TAFFY_EXEC_BASE=/run/taffyexec
+Environment=TAFFY_EXEC_UID_REGISTRY=/var/lib/taffyexec/uids.json
+Environment=TAFFY_GIT_STORE=/var/lib/taffyexec/git
+Environment=TAFFY_PUBLIC_ORIGIN=https://example.invalid
+Environment=TAFFY_EXEC_NODE=/usr/bin/node

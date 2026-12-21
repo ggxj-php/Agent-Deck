@@ -2,12 +2,16 @@
 import base64
 import io
 import json
+import os
 import time
+from pathlib import Path
 
 import pytest
 from PIL import Image
 
 from deck import uploads
+
+MB = 1024 * 1024
 
 
 @pytest.fixture(autouse=True)
@@ -75,19 +79,149 @@ def test_重新编码会剥掉_EXIF(isolated):
     assert 0x010F not in tags, "EXIF 没剥干净，设备信息会泄露"
 
 
-def test_过期会被清掉(isolated):
-    refs, _ = uploads.save([image_url()])
-    assert refs
-    index_path = isolated / "index.json"
-    index = json.loads(index_path.read_text(encoding="utf-8"))
-    for item in index.values():
-        item["ts"] = time.time() - uploads.TTL_SECONDS - 60
-    index_path.write_text(json.dumps(index), encoding="utf-8")
+# ---------------- 定时清理：只看文件 mtime + 单个 20 MiB ----------------
 
-    uploads.sweep()
-    stored = isolated / "uploads" / refs[0]["path"].split("/", 1)[1]
-    assert not stored.exists()
-    assert uploads.data_url(refs[0]["id"]) == ""
+def _add_upload(fid, size, *, mtime, ts=None, owner=None):
+    """造一条「索引 + 稀疏文件」的附件记录，返回文件路径（truncate，不真占盘）。"""
+    udir = uploads.upload_dir(owner)
+    os.makedirs(udir, exist_ok=True)
+    path = os.path.join(udir, fid + ".bin")
+    with open(path, "wb") as fp:
+        fp.truncate(size)
+    os.utime(path, (mtime, mtime))
+    index = _stored_index()
+    index[fid] = {"file": fid + ".bin", "ts": time.time() if ts is None else ts,
+                  "owner": owner, "kind": "file", "name": fid + ".bin",
+                  "size": size, "ext": ".bin"}
+    _write_index(index)
+    return path
+
+
+def _stored_index():
+    path = Path(uploads.INDEX_PATH)
+    return json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+
+
+def _write_index(index):
+    Path(uploads.INDEX_PATH).write_text(json.dumps(index, ensure_ascii=False), encoding="utf-8")
+
+
+def test_过期的超大附件才清掉(isolated):
+    old = time.time() - uploads.TTL_SECONDS - 60
+    big = _add_upload("bigfile", 21 * MB, mtime=old)
+    small = _add_upload("smallfile", 1 * MB, mtime=old)
+
+    assert uploads.sweep() == 1
+    assert not os.path.exists(big)                 # 过期 + 够大 → 删
+    assert os.path.exists(small)                   # 过期但小 → 留着
+    assert set(_stored_index()) == {"smallfile"}   # 小附件的索引也留着
+    assert uploads.data_url("smallfile")           # 还读得回来
+    assert uploads.data_url("bigfile") == ""
+
+
+def test_只看文件mtime不看上传时间(isolated):
+    now = time.time()
+    old = now - uploads.TTL_SECONDS - 60
+    _add_upload("ts_new", 21 * MB, mtime=old, ts=now)        # 上传时间新、文件旧 → 删
+    _add_upload("ts_old", 21 * MB, mtime=now - 60, ts=old)   # 上传时间旧、文件新 → 留
+
+    assert uploads.sweep() == 1
+    assert set(_stored_index()) == {"ts_old"}
+    assert os.path.exists(os.path.join(uploads.upload_dir(), "ts_old.bin"))
+
+
+def test_正好72小时算到期(isolated):
+    now = time.time()
+    _add_upload("exact", 21 * MB, mtime=now - uploads.TTL_SECONDS)
+    _add_upload("fresh", 21 * MB, mtime=now - uploads.TTL_SECONDS + 3600)
+
+    assert uploads.sweep() == 1
+    assert set(_stored_index()) == {"fresh"}
+
+
+def test_文件没了就清掉孤儿索引(isolated):
+    now = time.time()
+    _add_upload("gone", 21 * MB, mtime=now)
+    os.remove(os.path.join(uploads.upload_dir(), "gone.bin"))
+
+    assert uploads.sweep() == 1
+    assert _stored_index() == {}
+
+
+def test_符号链接不碰也不跟进去删(isolated):
+    old = time.time() - uploads.TTL_SECONDS - 60
+    udir = uploads.upload_dir()
+    os.makedirs(udir, exist_ok=True)
+    target = isolated / "outside.bin"
+    with open(target, "wb") as fp:
+        fp.truncate(21 * MB)
+    os.utime(target, (old, old))
+    os.symlink(str(target), os.path.join(udir, "link.bin"))
+    _write_index({"link": {"file": "link.bin", "ts": old, "owner": None,
+                           "kind": "file", "size": 21 * MB}})
+
+    assert uploads.sweep() == 0
+    assert target.exists()                         # 链接指的文件没被顺藤摸瓜删掉
+    assert os.path.islink(os.path.join(udir, "link.bin"))
+    assert "link" in _stored_index()
+
+
+def test_上传目录是链接就跳过(isolated, monkeypatch):
+    old = time.time() - uploads.TTL_SECONDS - 60
+    real = isolated / "real_uploads"
+    real.mkdir()
+    stored = real / "big.bin"
+    with open(stored, "wb") as fp:
+        fp.truncate(21 * MB)
+    os.utime(stored, (old, old))
+    link = isolated / "linked_uploads"
+    os.symlink(str(real), str(link))
+    monkeypatch.setattr(uploads, "upload_dir", lambda owner=None: str(link))
+    _write_index({"big": {"file": "big.bin", "ts": old, "owner": None, "kind": "file"}})
+
+    assert uploads.sweep() == 0
+    assert stored.exists()
+    assert "big" in _stored_index()
+
+
+def test_带路径的文件名不认(isolated):
+    old = time.time() - uploads.TTL_SECONDS - 60
+    victim = isolated / "victim.bin"
+    with open(victim, "wb") as fp:
+        fp.truncate(21 * MB)
+    os.utime(victim, (old, old))
+    _write_index({"escape": {"file": "../victim.bin", "ts": old, "owner": None,
+                             "kind": "file"}})
+
+    assert uploads.sweep() == 0
+    assert victim.exists()
+    assert "escape" in _stored_index()
+
+
+def test_读不动时保留索引(isolated, monkeypatch):
+    old = time.time() - uploads.TTL_SECONDS - 60
+    path = _add_upload("locked", 21 * MB, mtime=old)
+    real_lstat = os.lstat
+
+    def fake_lstat(target, *args, **kwargs):
+        if str(target) == path:
+            raise PermissionError(13, "denied")
+        return real_lstat(target, *args, **kwargs)
+
+    monkeypatch.setattr(os, "lstat", fake_lstat)
+
+    assert uploads.sweep() == 0
+    assert os.path.exists(path)
+    assert "locked" in _stored_index()
+
+
+def test_重复运行不再删且计数准确(isolated):
+    old = time.time() - uploads.TTL_SECONDS - 60
+    _add_upload("a", 20 * MB, mtime=old)
+    _add_upload("b", 30 * MB, mtime=old)
+
+    assert uploads.sweep() == 2
+    assert uploads.sweep() == 0
 
 
 def test_标记文本带路径和摘要():

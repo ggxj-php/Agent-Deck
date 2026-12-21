@@ -99,4 +99,4 @@ def test_后台长期记忆有清key和仅关键词选项():
     assert "仅关键词" in section
     assert "清除" in section
     # 改过前端脚本就要换缓存版本号，免得用户拿到旧的 admin.js
-    assert "/static/admin.js?v=20261219-memory-isolation" in html
+    assert "/static/admin.js?v=20261220-exec-policy" in html

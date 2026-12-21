@@ -141,6 +141,7 @@ let pendingFiles = [];            // 已上传、还没发出去的文件 [{id,n
 const FILE_MAX_COUNT = 6;
 const FILE_MAX_BYTES = 20 * 1024 * 1024;
 const attachBarEl = document.getElementById('attach-bar');
+const gitApprovalsEl = document.getElementById('git-approvals');
 const ctxBarEl = document.getElementById('ctx-bar');
 const ctxFillEl = document.getElementById('ctx-fill');
 const ctxTextEl = document.getElementById('ctx-text');
@@ -151,6 +152,15 @@ let me = null;             // 当前登录用户
 let sessions = [];         // 侧边栏的会话列表
 let busy = false;
 let pendingImages = []; // 已经选好、还没发出去的多张图片（data URL 列表）
+
+/* Git 一次性审批（待确认操作）：只给网页登录本人明确同意/拒绝。
+   批准不是「现在就替用户执行」，而是让助手重新执行同一操作时恰好放行一次；
+   因此这里绝不自动确认、也绝不替用户发任何模型消息。 */
+let gitApprovals = [];          // 当前会话仍待确认的操作摘要
+let gitApprovalEpoch = 0;       // 每次刷新/切会话递增：旧会话迟到的回包直接丢
+let gitApprovalTick = null;     // 过期倒计时（每秒一次）
+let gitApprovalInflight = false; // 同一时刻只拉一次
+let gitApprovalAgain = false;   // 拉取途中又有触发：结束后补拉一次
 
 /* 历史分页：只影响聊天区展示，不影响服务端模型上下文。 */
 const HISTORY_PAGE_SIZE = 30;
@@ -2105,6 +2115,7 @@ async function loadTodoSnapshot(id) {
 function applyHistorySession(id, data) {
   sessionId = id;
   sessionStorage.setItem(STORAGE_KEY, sessionId);
+  _clearGitApprovals();       // 切会话先把上一个会话的待确认清掉
   messagesEl.innerHTML = '';
   historyTodoEl = null;
   loadTodoSnapshot(id);
@@ -2123,6 +2134,7 @@ function applyHistorySession(id, data) {
   pinToBottom();            // 切会话后稳稳吸底
   statusEl.textContent = onlineText();
   maybeAttachLive(id);      // 这一轮要是还在后台跑，把直播流接回来
+  refreshGitApprovals();    // 重开 / 切回会话都重新拉一次待确认操作
 }
 
 async function switchSession(id) {
@@ -2145,6 +2157,7 @@ async function switchSession(id) {
         if (sessionId === id) {
           sessionId = null;
           sessionStorage.removeItem(STORAGE_KEY);
+          _clearGitApprovals();
         }
         statusEl.textContent = t('sessionGone');
         if (!sessionId) {
@@ -2179,6 +2192,7 @@ sideNewEl.addEventListener('click', async () => {
   messagesEl.innerHTML = '';
   resetHistoryPager();
   sessionId = null;
+  _clearGitApprovals();
   paintContext(null);
   try {
     await ensureSession(true);
@@ -2635,6 +2649,274 @@ async function refreshContext() {
   }
 }
 
+/* ---------------- Git 一次性审批：输入区上方的待确认卡片 ----------------
+   模型跑 Git 工具时，服务端会先生成一条待确认记录（按钮只属于网页本人）。
+   这里只做展示和提交：动作、项目、远端、目标提交、分支、文件、剩余有效期全部
+   用 textContent 渲染；切会话 / 离线 / 过期立刻清掉；旧会话迟到的回包按
+   epoch + sessionId 丢掉，不能串到新会话上。批准后要用户自己让助手重新执行
+   同一操作才会生效，本文件不会自动发送任何模型消息。 */
+
+const GIT_APPROVAL_ACTION_TEXT = {
+  push: '推送',
+  pull: '拉取',
+  restore: '恢复文件',
+  remote: '设置远端',
+};
+
+function _gitApprovalAction(action) {
+  return GIT_APPROVAL_ACTION_TEXT[action] || String(action || 'Git 操作');
+}
+
+function _gitShortCommit(value) {
+  const text = String(value || '');
+  if (!text) return '—';
+  return text.length > 12 ? `${text.slice(0, 12)}…` : text;
+}
+
+function _gitRemainText(seconds) {
+  const left = Math.max(0, Math.ceil(Number(seconds) || 0));
+  const minutes = Math.floor(left / 60);
+  return `${minutes}:${String(left % 60).padStart(2, '0')}`;
+}
+
+function _gitApprovalRemaining(item, now = Date.now()) {
+  if (!item || !item._expiresAt) return 0;
+  return Math.max(0, Math.ceil((item._expiresAt - now) / 1000));
+}
+
+function _clearGitApprovals() {
+  gitApprovals = [];
+  gitApprovalEpoch += 1;         // 旧会话 / 旧请求的回包就此作废
+  gitApprovalAgain = false;
+  if (gitApprovalTick) {
+    clearInterval(gitApprovalTick);
+    gitApprovalTick = null;
+  }
+  if (gitApprovalsEl) {
+    gitApprovalsEl.innerHTML = '';
+    gitApprovalsEl.hidden = true;
+  }
+}
+
+async function refreshGitApprovals() {
+  if (!sessionId) {
+    _clearGitApprovals();
+    return;
+  }
+  if (gitApprovalInflight) {
+    gitApprovalAgain = true;
+    return;
+  }
+  if (navigator.onLine === false) {
+    _clearGitApprovals();        // 离线：先清掉，别把旧待办留在屏幕上
+    return;
+  }
+  const asked = sessionId;
+  const epoch = gitApprovalEpoch + 1;
+  gitApprovalEpoch = epoch;
+  gitApprovalInflight = true;
+  try {
+    const resp = await fetch(
+      `/api/sessions/${encodeURIComponent(asked)}/git-approvals`,
+      { cache: 'no-store' });
+    // 切了会话 / 又有更新的刷新：这份回包已经过期，不能画出来
+    if (epoch !== gitApprovalEpoch || sessionId !== asked) return;
+    if (!resp.ok) {
+      if (resp.status === 404) {
+        gitApprovals = [];
+        paintGitApprovals();
+      }
+      return;
+    }
+    const data = await resp.json();
+    if (epoch !== gitApprovalEpoch || sessionId !== asked) return;
+    // 服务端明确回带 session_id：对不上就是串号，整份丢弃
+    if (!data || data.session_id !== asked) return;
+    const now = Date.now();
+    gitApprovals = (Array.isArray(data.approvals) ? data.approvals : [])
+      .map((item) => ({
+        ...item,
+        _expiresAt: now + Math.max(0, Number(item.expires_in) || 0) * 1000,
+      }));
+    paintGitApprovals();
+  } catch (err) {
+    if (epoch === gitApprovalEpoch && sessionId === asked
+        && navigator.onLine === false) {
+      _clearGitApprovals();
+    }
+  } finally {
+    gitApprovalInflight = false;
+    if (gitApprovalAgain) {
+      gitApprovalAgain = false;
+      refreshGitApprovals();
+    }
+  }
+}
+
+function _gitApprovalFact(label, value) {
+  const row = el('div', 'ga-fact');
+  const key = el('span', 'ga-fact-label');
+  key.textContent = label;
+  const val = el('span', 'ga-fact-value');
+  val.textContent = value;       // 一律纯文本：动作/路径/远端/文件名都不当 HTML
+  row.append(key, val);
+  return row;
+}
+
+function _buildGitApprovalCard(item) {
+  const card = el('div', 'git-approval-card');
+  card.dataset.approvalId = String(item.approval_id || '');
+
+  const head = el('div', 'ga-head');
+  const action = el('span', 'ga-action');
+  action.textContent = _gitApprovalAction(item.action);
+  const remain = el('span', 'ga-remain');
+  remain.dataset.role = 'remain';
+  remain.textContent = `剩 ${_gitRemainText(_gitApprovalRemaining(item))}`;
+  head.append(action, remain);
+  card.appendChild(head);
+
+  if (item.remote) {
+    // 远端是用户最需要核对的：单独一行、加粗放大
+    const remote = el('div', 'ga-remote');
+    remote.textContent = String(item.remote);
+    card.appendChild(remote);
+  }
+
+  const facts = el('div', 'ga-facts');
+  facts.appendChild(_gitApprovalFact('项目', item.path || '—'));
+  if (!item.remote) facts.appendChild(_gitApprovalFact('远端', '—'));
+  facts.appendChild(_gitApprovalFact('分支', item.branch || '—'));
+  facts.appendChild(_gitApprovalFact('目标提交', _gitShortCommit(item.target)));
+  const files = Array.isArray(item.files) ? item.files : [];
+  let filesText = '—';
+  if (files.length) {
+    filesText = files.slice(0, 4).join('、');
+    if (files.length > 4) filesText += ` 等 ${files.length} 个文件`;
+  }
+  facts.appendChild(_gitApprovalFact('文件', filesText));
+  card.appendChild(facts);
+
+  const hint = el('div', 'ga-hint');
+  hint.textContent = '同意只对这一次有效；批准后要让助手再次执行同一操作才会生效，内容变了要重新批准。';
+  card.appendChild(hint);
+
+  const actions = el('div', 'ga-actions');
+  const allow = el('button', 'ga-allow');
+  allow.type = 'button';
+  allow.textContent = '同意一次';
+  const deny = el('button', 'ga-deny');
+  deny.type = 'button';
+  deny.textContent = '拒绝';
+  allow.addEventListener('click', () => decideGitApproval(item, true, allow, deny));
+  deny.addEventListener('click', () => decideGitApproval(item, false, allow, deny));
+  actions.append(allow, deny);
+  card.appendChild(actions);
+  return card;
+}
+
+function _tickGitApprovals() {
+  if (!gitApprovalsEl || !gitApprovals.length) return;
+  const now = Date.now();
+  const before = gitApprovals.length;
+  gitApprovals = gitApprovals.filter(
+    (item) => _gitApprovalRemaining(item, now) > 0);
+  if (gitApprovals.length !== before) {
+    paintGitApprovals();         // 过期立刻撤掉（服务端也已作废）
+    return;
+  }
+  gitApprovalsEl.querySelectorAll('.git-approval-card').forEach((card) => {
+    const item = gitApprovals.find(
+      (row) => String(row.approval_id) === card.dataset.approvalId);
+    const label = card.querySelector('[data-role="remain"]');
+    if (item && label) {
+      label.textContent = `剩 ${_gitRemainText(_gitApprovalRemaining(item, now))}`;
+    }
+  });
+}
+
+function paintGitApprovals() {
+  if (!gitApprovalsEl) return;
+  gitApprovalsEl.innerHTML = '';
+  if (!gitApprovals.length || !sessionId) {
+    gitApprovalsEl.hidden = true;
+    if (gitApprovalTick) {
+      clearInterval(gitApprovalTick);
+      gitApprovalTick = null;
+    }
+    return;
+  }
+  gitApprovals.forEach((item) => {
+    gitApprovalsEl.appendChild(_buildGitApprovalCard(item));
+  });
+  gitApprovalsEl.hidden = false;
+  if (!gitApprovalTick) {
+    gitApprovalTick = setInterval(_tickGitApprovals, 1000);
+  }
+}
+
+async function decideGitApproval(item, approved, allowBtn, denyBtn) {
+  const asked = sessionId;
+  const epoch = gitApprovalEpoch;
+  if (!asked || !item || !item.approval_id) return;
+  const buttons = [allowBtn, denyBtn].filter(Boolean);
+  buttons.forEach((btn) => { btn.disabled = true; });
+  try {
+    const resp = await fetch(
+      `/api/sessions/${encodeURIComponent(asked)}/git-approvals/` +
+      encodeURIComponent(item.approval_id),
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Git-Approval': '1',
+        },
+        body: JSON.stringify({ approved: approved === true }),
+      });
+    // 提交期间切了会话：结果不能画到新会话上，也不弹旧会话的提示
+    if (epoch !== gitApprovalEpoch || sessionId !== asked) return;
+    let data = null;
+    try { data = await resp.json(); } catch (err) { data = null; }
+    if (!resp.ok) {
+      const detail = (data && data.detail) || `HTTP ${resp.status}`;
+      statusEl.textContent = `审批失败：${detail}`;
+      if (resp.status === 404 || resp.status === 410) {
+        await refreshGitApprovals();   // 已失效：以服务端为准刷新
+      } else {
+        buttons.forEach((btn) => { btn.disabled = false; });
+      }
+      return;
+    }
+    gitApprovals = gitApprovals.filter(
+      (row) => row.approval_id !== item.approval_id);
+    paintGitApprovals();
+    if (approved === true) {
+      // 明确告诉用户：这一下只是「同意」，真正执行还得让助手再跑一次同一操作
+      statusEl.textContent =
+        '已同意这一次；请让助手再次执行同一操作才会生效，操作内容有变化需要重新批准。';
+    } else {
+      statusEl.textContent = '已拒绝这次操作，不会执行。';
+    }
+    // 不自动确认、不自动重发：要不要让助手重试由用户自己决定
+  } catch (err) {
+    if (epoch === gitApprovalEpoch && sessionId === asked) {
+      statusEl.textContent = '审批没提交成功，请检查网络后重试';
+      buttons.forEach((btn) => { btn.disabled = false; });
+    }
+  }
+}
+
+/* 离线 / 回到前台：离线立刻清空；回前台重新对一次服务端（可能已过期或被处理） */
+window.addEventListener('offline', () => { _clearGitApprovals(); });
+window.addEventListener('online', () => {
+  if (sessionId) refreshGitApprovals();
+});
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'visible' && sessionId) {
+    refreshGitApprovals();
+  }
+});
+
 /* ---------------- SSE ---------------- */
 
 /* 手机切后台、信号抖动的时候，这条流可能悄无声息地断掉：
@@ -2782,6 +3064,8 @@ function handleEvent(turn, event) {
       break;
     case 'tool_end':
       toolEnd(turn, event.name, event.result);
+      // Git 工具跑完可能刚生成待确认记录：工具结果一到就拉一次
+      refreshGitApprovals();
       // 工具跑完还要等模型下一轮：先挂个「正在想…」，别让界面空着
       showLoading(turn);
       break;
@@ -2951,6 +3235,7 @@ function finishTurnCleanup(turn) {
   pickPlusEl.disabled = false;
   statusEl.textContent = onlineText();
   refreshContext();     // 这一轮又添了几条，顺便把上下文占用刷新一下
+  refreshGitApprovals(); // 回合结束：等确认的 Git 操作可能刚出现
   loadSessions();       // 首句聊完，标题会从「新会话」变成那句话
   inputEl.focus();
 }
@@ -3222,6 +3507,7 @@ newChatEl.addEventListener('click', async () => {
   messagesEl.innerHTML = '';
   resetHistoryPager();
   sessionId = null;
+  _clearGitApprovals();
   paintContext(null);      // 新会话，占用归零
   updateToBottom();
   try {
@@ -3362,6 +3648,7 @@ armLeaveGuard();
     }
     renderSessionList();
     refreshContext();  // 刷新页面后把上下文用了几成接回来
+    refreshGitApprovals();  // 重开会话：有待确认的 Git 操作就摆出来
   } catch (err) {
     statusEl.textContent = t('offline');
   }

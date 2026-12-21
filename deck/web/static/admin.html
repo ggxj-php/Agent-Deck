@@ -7,6 +7,46 @@
 <title>助手后台</title>
 <link rel="icon" href="/static/avatar.jpg" id="page-icon">
 <link rel="stylesheet" href="/static/style.css">
+<style>
+/* 执行与联网权限：沿用后台粉色卡片和现有控件，只在窄屏换行 */
+#exec-policy-panel { margin: 14px 0 0; }
+.ep-toggle {
+  display: inline-flex; align-items: center; justify-content: space-between; gap: 10px;
+  border: 1px solid var(--line, #f0d9e6); border-radius: 12px;
+  padding: 9px 14px; background: #fffafc; color: var(--ink);
+  font: inherit; font-size: 13.5px; font-weight: 600; cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
+}
+.ep-toggle:hover { border-color: #f0b9d5; color: #d63f86; }
+.ep-toggle .ep-caret { color: #9a8a94; font-size: 11px; transition: transform .18s ease; }
+.ep-toggle[aria-expanded="true"] .ep-caret { transform: rotate(180deg); }
+#exec-policy-body {
+  margin-top: 10px; padding: 12px; border: 1px dashed var(--line, #f0d9e6);
+  border-radius: 12px; background: #fffafd;
+}
+.ep-subhead { margin: 14px 0 6px; font-size: 13px; font-weight: 600; color: #8a7680; }
+.ep-grid { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 18px; }
+.ep-select { display: inline-flex; flex-direction: column; gap: 4px; font-size: 12.5px; color: #8a7680; }
+body.admin .card #ep-extended-hosts { min-height: 96px; max-height: 240px; font-size: 14px; }
+.ep-note { margin: 10px 0 0; font-size: 12.5px; line-height: 1.7; color: var(--ink-soft); }
+.ep-field { margin: 12px 0; }
+.ep-field-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 10px; font-size: 13px; }
+.ep-field-head b { font-weight: 600; }
+.ep-inherit { font-size: 12px; color: #8a7680; }
+.ep-field-actions { display: flex; align-items: center; gap: 8px; margin-top: 5px; }
+.ep-field-actions select { flex: 1 1 auto; min-width: 0; }
+.ep-field-actions .user-op { flex: none; }
+#user-policy-modal select {
+  width: 100%; margin-top: 0; padding: 10px 12px;
+  border: 1px solid var(--line, #f0d9e6); border-radius: 12px;
+  background: #fff8fc; color: var(--ink); font: inherit; font-size: 16px; outline: none;
+}
+#user-policy-modal select:focus { border-color: var(--pink-dark); background: #fff; }
+@media (max-width: 480px) {
+  .ep-toggle { width: 100%; }
+  .ep-grid { flex-direction: column; align-items: stretch; }
+}
+</style>
 </head>
 <body class="admin">
 
@@ -177,6 +217,63 @@
             每个用户都有唯一的邀请码，注册时填谁的码就算谁邀请的。
             <b>管理员</b>能进这个后台；<b>封号</b>会立刻踢掉他的登录态。
           </p>
+          <div id="exec-policy-panel">
+            <button type="button" class="ep-toggle" id="exec-policy-toggle"
+                    aria-expanded="false" aria-controls="exec-policy-body">
+              <span>执行与联网权限</span><span class="ep-caret" aria-hidden="true">▾</span>
+            </button>
+            <p class="hint" id="exec-policy-summary">
+              展开后查看全局联网开关、角色默认和扩展域名；新注册账号默认继承角色默认。
+            </p>
+            <div id="exec-policy-body" hidden>
+              <p class="hint">
+                这里改的是<b>全局默认</b>：<b>新注册账号默认继承角色默认</b>，旧账号没有个人覆盖时也一样。
+                单个账号的例外在下面用户行的「个人设置」里改。远端写只表示允许申请，
+                <b>实际写远端仍需逐次审批</b>。
+              </p>
+              <div class="ep-grid">
+                <label class="user-check"><input type="checkbox" id="ep-network-enabled">
+                  允许联网（关掉后所有人都被强制断网，管理员也不例外）</label>
+              </div>
+
+              <h3 class="ep-subhead">普通用户默认</h3>
+              <div class="ep-grid">
+                <label class="user-check"><input type="checkbox" id="ep-user-run-code"> 允许运行代码</label>
+                <label class="user-check"><input type="checkbox" id="ep-user-git-local"> 允许本地 Git</label>
+                <label class="ep-select">联网模式
+                  <select id="ep-user-network">
+                    <option value="off">关闭</option>
+                    <option value="basic">基础域名</option>
+                  </select>
+                </label>
+              </div>
+
+              <h3 class="ep-subhead">管理员默认</h3>
+              <div class="ep-grid">
+                <label class="user-check"><input type="checkbox" id="ep-admin-run-code"> 允许运行代码</label>
+                <label class="user-check"><input type="checkbox" id="ep-admin-git-local"> 允许本地 Git</label>
+                <label class="user-check"><input type="checkbox" id="ep-admin-git-remote-write">
+                  允许申请远端写（仍需审批）</label>
+                <label class="ep-select">联网模式
+                  <select id="ep-admin-network">
+                    <option value="off">关闭</option>
+                    <option value="basic">基础域名</option>
+                    <option value="extended">基础 + 扩展域名</option>
+                  </select>
+                </label>
+              </div>
+
+              <p class="hint">基础域名（所有联网角色都可用）：<span id="ep-base-hosts">…</span></p>
+              <label>扩展域名（逐行填写，只对管理员的「扩展联网」生效）
+                <textarea id="ep-extended-hosts" rows="4" placeholder="api.example.com"></textarea>
+              </label>
+              <div class="user-create-row">
+                <button type="button" id="ep-save-global">保存执行与联网设置</button>
+                <button type="button" class="user-op" id="ep-reload-global">重新读取</button>
+                <span class="hint" id="ep-global-msg"></span>
+              </div>
+            </div>
+          </div>
           <div class="user-create-row">
             <input id="user-new-name" placeholder="用户名（3~20 字）" maxlength="20">
             <input id="user-new-pass" type="password" placeholder="初始密码（≥8 位）"
@@ -1069,7 +1166,23 @@
   </div>
 </div>
 
+<!-- 单个用户的执行与联网个人设置（点用户行里的「个人设置」打开） -->
+<div class="modal" id="user-policy-modal" hidden>
+  <div class="modal-box wide">
+    <h3 id="user-policy-title">执行与联网权限</h3>
+    <p class="modal-hint" id="user-policy-sub"></p>
+    <p class="ep-note" id="user-policy-inherit">正在读取最新配置…</p>
+    <div id="user-policy-body"></div>
+    <p class="modal-msg" id="user-policy-msg"></p>
+    <div class="modal-btns">
+      <button type="button" class="modal-cancel" id="user-policy-reset">全部恢复继承</button>
+      <button type="button" class="modal-cancel" id="user-policy-close">取消</button>
+      <button type="button" id="user-policy-save">保存</button>
+    </div>
+  </div>
+</div>
+
 <script src="/static/ui-text.js"></script>
-<script src="/static/admin.js?v=20261219-memory-isolation"></script>
+<script src="/static/admin.js?v=20261220-exec-policy"></script>
 </body>
 </html>

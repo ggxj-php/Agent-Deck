@@ -16,7 +16,7 @@ import re
 import threading
 import time
 from contextlib import asynccontextmanager
-from urllib.parse import unquote
+from urllib.parse import unquote, urlsplit
 
 import websockets
 from fastapi import FastAPI, HTTPException, Request, WebSocket
@@ -31,7 +31,19 @@ from fastapi.responses import (
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from .. import auth, captcha, cleanup, context, db, settings, share, state_store, store, uploads
+from .. import (
+    auth,
+    captcha,
+    cleanup,
+    context,
+    db,
+    git_approval,
+    settings,
+    share,
+    state_store,
+    store,
+    uploads,
+)
 from .. import persona as persona_mod
 from ..config import CONTEXT_COMPRESS_AT, GENERATED_TTL_HOURS, PROJECT_ROOT, RESUME_WORDS
 from ..core import DeckAgent
@@ -818,6 +830,175 @@ def session_todo(session_id: str, request: Request):
         "completed": sum(1 for t in todos if t.get("status") == "completed"),
     }
     return {"todos": todos, "counts": counts}
+
+
+# ---------------- Git 一次性审批（只给网页登录本人确认，不是模型工具） ----------------
+#
+# 审批状态机在 deck/git_approval.py；这里只做两件事：
+# 1) 把当前账号当前会话里仍待确认的操作摘要列给网页；
+# 2) 让登录本人明确同意一次 / 拒绝，身份只认 request.state.user（登录 cookie），
+#    会话归属现查 store；请求体必须是严格 JSON {"approved": <bool>}，且 POST 必须
+#    带自定义同源头 + Origin 校验，挡掉跨站表单 / 简单请求。
+#
+# 注意：decide_approval 绝不会注册成模型工具；模型既看不到也传不了 approved。
+
+_GIT_APPROVAL_HEADER = "x-git-approval"
+_PUBLIC_ORIGIN_ENV = "TAFFY_PUBLIC_ORIGIN"
+_GIT_APPROVAL_NO_STORE = {
+    "Cache-Control": "no-store, no-cache, must-revalidate, private",
+    "Pragma": "no-cache",
+}
+_APPROVED_BODY_KEYS = frozenset({"approved"})
+
+
+def _owned_session(request, session_id):
+    """登录身份 + 真实会话归属；别人的会话一律当不存在。"""
+    user = _user_of(request)
+    if not store.get(user["id"], session_id):
+        raise HTTPException(status_code=404, detail="会话不存在")
+    return user
+
+
+def _public_origin():
+    """发布配置的对外 Origin；未配置返回 None，配置非法抛 ValueError。
+
+    放在环境变量 ``TAFFY_PUBLIC_ORIGIN``（如 ``https://www.taffy.icu``）里，
+    由发布侧设置；每次请求现读，改了配置不用重启进程。
+    """
+    raw = os.environ.get(_PUBLIC_ORIGIN_ENV)
+    if raw is None:
+        return None
+    if not raw or raw != raw.strip():
+        raise ValueError("TAFFY_PUBLIC_ORIGIN 不能为空或带首尾空白")
+    if any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw):
+        raise ValueError("TAFFY_PUBLIC_ORIGIN 含空白或控制字符")
+    parts = urlsplit(raw)
+    if parts.scheme not in ("http", "https") or not parts.netloc:
+        raise ValueError("TAFFY_PUBLIC_ORIGIN 必须是 http(s)://host[:port]")
+    if parts.username is not None or parts.password is not None:
+        raise ValueError("TAFFY_PUBLIC_ORIGIN 不能带凭据")
+    # 只允许纯 Origin：不能带路径 / query / fragment（尾斜杠也算路径）
+    if parts.path or parts.query or parts.fragment:
+        raise ValueError("TAFFY_PUBLIC_ORIGIN 只能是 Origin，不能带路径 / query / fragment")
+    if not parts.hostname:
+        raise ValueError("TAFFY_PUBLIC_ORIGIN 缺少主机名")
+    try:
+        port = parts.port
+    except ValueError as exc:
+        raise ValueError("TAFFY_PUBLIC_ORIGIN 端口非法") from exc
+    if port is not None and not 1 <= port <= 65535:
+        raise ValueError("TAFFY_PUBLIC_ORIGIN 端口非法")
+    return raw
+
+
+def _approval_origin(request):
+    """审批 POST 期望的 Origin：显式发布配置优先，否则 scheme + Host。
+
+    绝不采信 X-Forwarded-Host / X-Forwarded-Proto 等客户端可伪造的转发头；
+    反向代理 / TLS 终结环境请用 TAFFY_PUBLIC_ORIGIN 显式声明对外地址。
+    """
+    configured = _public_origin()
+    if configured is not None:
+        return configured
+    host = (request.headers.get("host") or "").strip()
+    if not host or any(ch.isspace() for ch in host):
+        raise ValueError("请求缺少合法的 Host")
+    return f"{request.url.scheme or 'http'}://{host}"
+
+
+def _require_git_approval_post(request):
+    """审批 POST 的 CSRF 闸：自定义头 + 完全相同的 Origin，两条都满足才放行。"""
+    if (request.headers.get(_GIT_APPROVAL_HEADER) or "").strip() != "1":
+        raise HTTPException(
+            status_code=400,
+            detail="缺少 X-Git-Approval: 1 请求头，拒绝提交",
+        )
+    origin = request.headers.get("origin") or ""
+    try:
+        expected = _approval_origin(request)
+    except ValueError:
+        # 发布配置非法 / 请求没有可用 Host：一律拒绝，绝不回退到更宽来源
+        raise HTTPException(
+            status_code=403, detail="审批来源配置无效，已拒绝") from None
+    if not origin or origin != expected:
+        raise HTTPException(status_code=403, detail="跨站来源被拒绝")
+
+
+def _load_git_approval_body(raw):
+    """严格解析审批请求体：必须是 JSON 对象，且任何层级都不许出现重复键。
+
+    json.loads 默认后出现的同名键覆盖前面的，攻击者可以用它藏第二个
+    "approved"；这里用 object_pairs_hook 直接拒绝重复键。
+    """
+    def _unique_object(pairs):
+        seen = set()
+        for key, _value in pairs:
+            if key in seen:
+                raise ValueError("请求体含重复的 JSON 键")
+            seen.add(key)
+        return dict(pairs)
+
+    return json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_object)
+
+
+def _git_approval_http_error(exc):
+    """把审批状态机的拒绝映射成 HTTP：不存在 404、已处理/失效 410、其余 403。"""
+    message = str(exc)
+    if any(token in message for token in ("已处理", "已失效")):
+        return HTTPException(status_code=410, detail=message)
+    if any(token in message for token in ("不存在", "不属于", "不合法")):
+        return HTTPException(status_code=404, detail=message)
+    return HTTPException(status_code=403, detail=message)
+
+
+@app.get("/api/sessions/{session_id}/git-approvals")
+def session_git_approvals(session_id: str, request: Request):
+    """列出当前账号当前会话仍待确认的 Git 操作（公开摘要，不含凭据）。"""
+    user = _owned_session(request, session_id)
+    try:
+        approvals = git_approval.pending_approvals(user["id"], session_id)
+    except git_approval.ApprovalDenied as exc:
+        raise _git_approval_http_error(exc) from exc
+    return JSONResponse(
+        {"session_id": session_id, "approvals": approvals},
+        headers=dict(_GIT_APPROVAL_NO_STORE),
+    )
+
+
+@app.post("/api/sessions/{session_id}/git-approvals/{approval_id}")
+async def decide_session_git_approval(
+    session_id: str, approval_id: str, request: Request
+):
+    """登录本人明确同意一次 / 拒绝；绝不自动确认，也不替用户发模型消息。"""
+    _require_git_approval_post(request)      # 先挡跨站，再做任何会话查询
+    user = _owned_session(request, session_id)
+    media_type = (request.headers.get("content-type") or "").split(";")[0].strip().lower()
+    if media_type != "application/json":
+        raise HTTPException(
+            status_code=415,
+            detail="审批请求必须使用 application/json",
+        )
+    try:
+        payload = _load_git_approval_body(await request.body())
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise HTTPException(
+            status_code=400, detail="请求体必须是严格的 JSON 对象") from exc
+    if (not isinstance(payload, dict)
+            or set(payload) != _APPROVED_BODY_KEYS
+            or not isinstance(payload["approved"], bool)):
+        raise HTTPException(
+            status_code=400,
+            detail='请求体必须且只能是 {"approved": true|false}',
+        )
+    try:
+        approval = git_approval.decide_approval(
+            user["id"], session_id, approval_id, payload["approved"])
+    except git_approval.ApprovalDenied as exc:
+        raise _git_approval_http_error(exc) from exc
+    return JSONResponse(
+        {"ok": True, "approval": approval},
+        headers=dict(_GIT_APPROVAL_NO_STORE),
+    )
 
 
 @app.get("/api/context")

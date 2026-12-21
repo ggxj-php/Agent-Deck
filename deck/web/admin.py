@@ -25,6 +25,7 @@ from .. import (
     config_report,
     db,
     db_backup,
+    execution_policy,
     geoip,
     llm,
     memory,
@@ -863,6 +864,76 @@ def save_prompt(req: PromptRequest, request: Request):
     if err:
         raise HTTPException(status_code=400, detail=err)
     return _prompt_payload()
+
+
+# ---------------- 执行与联网权限 ----------------
+# 策略本体在 deck/execution_policy.py：身份 / 角色只认服务端账号库，个人覆盖按
+# (user_id, role) 只作用于当前角色。这里只做 HTTP 适配：
+# - 操作者编号取登录 cookie 解析出的真实管理员 id，请求体里的任何身份字段都不认；
+# - PATCH 只收严格 JSON 对象（数组 / 标量 / 坏 JSON 一律 400）；
+# - 模块的校验错误 400、权限错误 403、配置损坏 / 查库失败 503，内部异常原文不外泄。
+
+_POLICY_UNAVAILABLE = "执行与联网设置暂时不可用，请稍后再试"
+
+
+def _policy_actor(request):
+    """登录 + 管理员，返回服务端真实账号编号（绝不从请求体取）。"""
+    user = _require(request)
+    actor_id = user.get("id")
+    if isinstance(actor_id, bool) or not isinstance(actor_id, int) or actor_id <= 0:
+        raise HTTPException(status_code=403, detail="登录状态已变化，请重新登录")
+    return actor_id
+
+
+def _policy_error(exc):
+    """把 PolicyDenied 折成 403 / 503；原始 message 只用于分类，不回显给前端。"""
+    message = str(exc)
+    if message in (
+        "要管理员权限",
+        "账号不存在或已被删除",
+        "账号已被封禁",
+        "缺少有效的服务端账号身份",
+    ):
+        return HTTPException(status_code=403, detail="要管理员权限")
+    return HTTPException(status_code=503, detail=_POLICY_UNAVAILABLE)
+
+
+@router.get("/api/admin/execution-policy")
+def execution_policy_state(request: Request):
+    """全局开关 / 角色默认 / 各账号当前角色个人覆盖（不含密码）。"""
+    actor_id = _policy_actor(request)
+    try:
+        return execution_policy.admin_get(actor_id)
+    except execution_policy.PolicyDenied as exc:
+        raise _policy_error(exc) from exc
+    except Exception as exc:                     # noqa: BLE001
+        print(f"[execution-policy] 读取失败：{type(exc).__name__}", flush=True)
+        raise HTTPException(status_code=503, detail=_POLICY_UNAVAILABLE) from exc
+
+
+@router.patch("/api/admin/execution-policy")
+async def save_execution_policy(request: Request):
+    """更新全局开关 / 角色默认 / 个人覆盖；校验全过才在一个事务里写完。"""
+    actor_id = _policy_actor(request)
+    raw = await request.body()
+    try:
+        payload = json.loads(raw.decode("utf-8")) if raw.strip() else None
+    except (UnicodeDecodeError, ValueError):
+        payload = None
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail="请求体必须是 JSON 对象")
+    try:
+        return execution_policy.admin_update(actor_id, payload)
+    except ValueError as exc:
+        # 模块的校验消息是写给人看的，直接回 400；不会带出内部异常
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except execution_policy.PolicyDenied as exc:
+        raise _policy_error(exc) from exc
+    except Exception as exc:                     # noqa: BLE001
+        print(f"[execution-policy] 保存失败：{type(exc).__name__}", flush=True)
+        raise HTTPException(
+            status_code=503, detail="执行与联网设置暂时存不上，请稍后再试"
+        ) from exc
 
 
 # ---------------- 用户管理 ----------------

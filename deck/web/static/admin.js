@@ -2363,19 +2363,23 @@ function userOp(text, handler, disabled, danger) {
 }
 
 let usersPage = 1;
+let usersLoadSeq = 0;      // 翻页 / 保存后重拉列表：迟到的旧页响应不能盖住新页
 const USERS_PAGE_SIZE = 10;
 
 async function loadUsers(page) {
   if (typeof page === 'number' && page > 0) usersPage = page;
+  const seq = ++usersLoadSeq;
   try {
     const data = await api(
       `/api/admin/users?page=${usersPage}&size=${USERS_PAGE_SIZE}`);
+    if (seq !== usersLoadSeq) return;
     usersCache = data.users || [];
     usersPage = data.page || 1;
     renderUsers(data.me);
     renderUserPager(data);
     userMsg('');
   } catch (err) {
+    if (seq !== usersLoadSeq) return;
     userMsg(err && err.message ? err.message : '用户列表拉不到', false);
   }
 }
@@ -2420,10 +2424,20 @@ function renderUsers(meId) {
       <td>${badge}${banned}</td>`;
     const ops = document.createElement('td');
     ops.className = 'user-ops';
+    // 「个人设置」只带数据属性，事件由页面底部的执行与联网权限 IIFE 委托处理：
+    // 不往 window 上挂函数（避免全局污染），列表重绘后照样能用。
+    const policyBtn = document.createElement('button');
+    policyBtn.type = 'button';
+    policyBtn.className = 'user-op';
+    policyBtn.textContent = '个人设置';
+    policyBtn.dataset.userPolicyId = String(user.id);
+    policyBtn.dataset.userPolicyName = user.name;
+    policyBtn.dataset.userPolicyAdmin = user.is_admin ? '1' : '0';
     ops.append(
       userOp(isMe ? '自己' : (user.is_admin ? '取消管理员' : '设为管理员'),
         () => toggleAdmin(user), isMe),
       userOp(user.banned ? '解封' : '封号', () => toggleBan(user), isMe),
+      policyBtn,
       userOp('改密码', () => resetPassword(user), false),
       userOp('备注', () => editNote(user), false),
       userOp('删除', () => removeUser(user), isMe, true),
@@ -3494,3 +3508,385 @@ function renderVideos() {
     tbody.appendChild(tr);
   });
 }
+
+/* ---------------- 执行与联网权限 ----------------
+   用户管理页的「执行与联网权限」折叠区 + 每个用户的个人设置弹窗。
+   数据只走 GET/PATCH /api/admin/execution-policy；身份与角色由服务端账号库决定，
+   这里不传、也不相信任何角色字段。
+   全部包在 IIFE 里（不往 window 挂东西）；用户可控文本一律用 textContent / value
+   落地，不拼 innerHTML，避免用户名之类的注入。两条硬约束：
+   - 只提交这次真正改过的字段：别人同时改过的字段、别的分页数据不会被旧表单覆盖；
+   - 迟到的旧响应按请求序号丢弃，翻页 / 连续保存不会串数据。 */
+(() => {
+  'use strict';
+
+  const API = '/api/admin/execution-policy';
+  const NETWORK_TEXT = { off: '关闭', basic: '基础域名', extended: '基础 + 扩展域名' };
+  const FIELD_META = {
+    run_code: { label: '运行代码', type: 'bool' },
+    network: { label: '联网', type: 'network' },
+    git_local: { label: '本地 Git', type: 'bool' },
+    git_remote_write: {
+      label: '远端写', type: 'bool', adminOnly: true, note: '（仍需逐次审批）',
+    },
+  };
+  const FIELDS_USER = ['run_code', 'network', 'git_local'];
+  const FIELDS_ADMIN = ['run_code', 'network', 'git_local', 'git_remote_write'];
+
+  let snapshot = null;
+  let policySeq = 0;
+  let editorSeq = 0;          // 个人设置弹窗的代数：关闭 / 换账号后旧回包一律丢弃
+  let editor = null;          // { user, isAdmin, controls: [{ field, select, original }] }
+
+  const $ = (id) => document.getElementById(id);
+  const boolText = (value) => (value ? '允许' : '禁止');
+  const networkText = (value) => NETWORK_TEXT[value] || value || '—';
+
+  function setText(node, text, ok) {
+    if (!node) return;
+    node.textContent = text || '';
+    node.classList.remove('ok', 'bad');
+    if (text) node.classList.add(ok ? 'ok' : 'bad');
+  }
+
+  function fieldText(field, value) {
+    return field === 'network' ? networkText(value) : boolText(Boolean(value));
+  }
+
+  /* ---------- 全局默认 ---------- */
+
+  function paintGlobal() {
+    if (!snapshot) return;
+    const roleDefaults = snapshot.role_defaults || {};
+    const user = roleDefaults.user || {};
+    const admin = roleDefaults.admin || {};
+    $('ep-network-enabled').checked = Boolean(snapshot.network_enabled);
+    $('ep-user-run-code').checked = Boolean(user.run_code);
+    $('ep-user-git-local').checked = Boolean(user.git_local);
+    $('ep-user-network').value = user.network || 'off';
+    $('ep-admin-run-code').checked = Boolean(admin.run_code);
+    $('ep-admin-git-local').checked = Boolean(admin.git_local);
+    $('ep-admin-git-remote-write').checked = Boolean(admin.git_remote_write);
+    $('ep-admin-network').value = admin.network || 'off';
+    $('ep-base-hosts').textContent = (snapshot.base_hosts || []).join('、') || '—';
+    $('ep-extended-hosts').value = (snapshot.extended_hosts || []).join('\n');
+    $('exec-policy-summary').textContent =
+      `联网总开关：${snapshot.network_enabled ? '开' : '关（所有人断网）'} · ` +
+      `普通用户默认：${networkText(user.network)} / 运行代码 ${boolText(user.run_code)} · ` +
+      `管理员默认：${networkText(admin.network)} / 远端写 ${boolText(admin.git_remote_write)} · ` +
+      `扩展域名 ${(snapshot.extended_hosts || []).length} 个`;
+  }
+
+  async function loadPolicy() {
+    const seq = ++policySeq;
+    setText($('ep-global-msg'), '正在读取…', true);
+    try {
+      const data = await api(API);
+      if (seq !== policySeq) return;      // 迟到的旧响应丢掉
+      snapshot = data;
+      paintGlobal();
+      setText($('ep-global-msg'), '', true);
+    } catch (err) {
+      if (seq !== policySeq) return;
+      if (err && err.status === 401) { showLogin(); return; }
+      setText($('ep-global-msg'), err && err.message ? err.message : '读取失败', false);
+    }
+  }
+
+  function rolePatch(role, defaults) {
+    const patch = {};
+    const pairs = role === 'user'
+      ? [['run_code', 'ep-user-run-code'], ['git_local', 'ep-user-git-local']]
+      : [['run_code', 'ep-admin-run-code'], ['git_local', 'ep-admin-git-local'],
+         ['git_remote_write', 'ep-admin-git-remote-write']];
+    pairs.forEach(([field, id]) => {
+      const value = Boolean($(id).checked);
+      if (value !== Boolean(defaults[field])) patch[field] = value;
+    });
+    const network = $(role === 'user' ? 'ep-user-network' : 'ep-admin-network').value;
+    if (network !== defaults.network) patch.network = network;
+    return patch;
+  }
+
+  function hostLines() {
+    return $('ep-extended-hosts').value
+      .split('\n')
+      .map((line) => line.trim())
+      .filter(Boolean);
+  }
+
+  function buildGlobalPatch() {
+    const patch = {};
+    const enabled = $('ep-network-enabled').checked;
+    if (enabled !== Boolean(snapshot.network_enabled)) patch.network_enabled = enabled;
+    const hosts = hostLines();
+    if (JSON.stringify(hosts) !== JSON.stringify(snapshot.extended_hosts || [])) {
+      patch.extended_hosts = hosts;
+    }
+    const roleDefaults = {};
+    const userPatch = rolePatch('user', (snapshot.role_defaults || {}).user || {});
+    if (Object.keys(userPatch).length) roleDefaults.user = userPatch;
+    const adminPatch = rolePatch('admin', (snapshot.role_defaults || {}).admin || {});
+    if (Object.keys(adminPatch).length) roleDefaults.admin = adminPatch;
+    if (Object.keys(roleDefaults).length) patch.role_defaults = roleDefaults;
+    return patch;
+  }
+
+  async function saveGlobal() {
+    if (!snapshot) return;
+    const patch = buildGlobalPatch();
+    if (!Object.keys(patch).length) {
+      setText($('ep-global-msg'), '没有改动', true);
+      return;
+    }
+    const btn = $('ep-save-global');
+    btn.disabled = true;
+    setText($('ep-global-msg'), '正在保存…', true);
+    try {
+      const data = await api(API, patch, 'PATCH');
+      snapshot = data;
+      paintGlobal();
+      setText($('ep-global-msg'), '已保存，下一次解析就按新配置生效', true);
+      await loadUsers(usersPage);    // 角色默认变了：用户行里的继承值按最新快照
+    } catch (err) {
+      if (err && err.status === 401) { showLogin(); return; }
+      setText($('ep-global-msg'), err && err.message ? err.message : '保存失败', false);
+    } finally {
+      btn.disabled = false;
+    }
+  }
+
+  /* ---------- 单个用户：个人设置 ---------- */
+
+  function option(value, text) {
+    const node = document.createElement('option');
+    node.value = value;
+    node.textContent = text;
+    return node;
+  }
+
+  function buildField(field, inherited, override) {
+    const meta = FIELD_META[field];
+    const hasOverride = Object.prototype.hasOwnProperty.call(override, field);
+    const box = document.createElement('div');
+    box.className = 'ep-field';
+    const head = document.createElement('div');
+    head.className = 'ep-field-head';
+    const label = document.createElement('b');
+    label.textContent = meta.label;
+    const inherit = document.createElement('span');
+    inherit.className = 'ep-inherit';
+    inherit.textContent = `继承值：${fieldText(field, inherited)}` +
+      (hasOverride ? '（当前有个人覆盖）' : '');
+    head.append(label, inherit);
+    box.appendChild(head);
+
+    const actions = document.createElement('div');
+    actions.className = 'ep-field-actions';
+    const select = document.createElement('select');
+    select.dataset.epField = field;
+    if (field === 'network') {
+      select.appendChild(option('inherit', `继承（${networkText(inherited)}）`));
+      select.appendChild(option('off', '关闭'));
+      select.appendChild(option('basic', '基础域名'));
+      if (editor.isAdmin) select.appendChild(option('extended', '基础 + 扩展域名'));
+      select.value = hasOverride ? override[field] : 'inherit';
+    } else {
+      select.appendChild(option('inherit', `继承（${boolText(Boolean(inherited))}）`));
+      select.appendChild(option('allow', '允许'));
+      select.appendChild(option('deny', '禁止'));
+      select.value = hasOverride ? (override[field] ? 'allow' : 'deny') : 'inherit';
+    }
+    const reset = document.createElement('button');
+    reset.type = 'button';
+    reset.className = 'user-op';
+    reset.textContent = '恢复继承';
+    reset.addEventListener('click', () => { select.value = 'inherit'; });
+    actions.append(select, reset);
+    box.appendChild(actions);
+    if (meta.note) {
+      const note = document.createElement('p');
+      note.className = 'ep-note';
+      note.textContent = meta.label + '：' + meta.note;
+      box.appendChild(note);
+    }
+    return { field, select, original: select.value, box };
+  }
+
+  function renderEditor(user, data) {
+    const role = user.is_admin ? 'admin' : 'user';
+    const defaults = (data.role_defaults || {})[role] || {};
+    const current = (data.overrides || []).filter(
+      (item) => item.user_id === user.id && item.role === role);
+    const override = (current[0] && current[0].values) || {};
+    editor = { user, isAdmin: Boolean(user.is_admin), controls: [] };
+
+    $('user-policy-title').textContent = `执行与联网权限 · ${user.name}`;
+    $('user-policy-sub').textContent = user.is_admin
+      ? '管理员：可单独调整基础项、扩展联网与远端写申请。'
+      : '普通用户：扩展联网和远端写不会出现在这里；就算绕过页面，服务端也会拒绝。';
+    const fields = user.is_admin ? FIELDS_ADMIN : FIELDS_USER;
+    let inheritText = '当前继承（' + (user.is_admin ? '管理员' : '普通用户') + '默认）：' +
+      fields.map((field) => `${FIELD_META[field].label} ${fieldText(field, defaults[field])}`)
+        .join(' · ');
+    if (!data.network_enabled) {
+      inheritText += '；联网总开关已关，所有人实际断网';
+    }
+    $('user-policy-inherit').textContent = inheritText;
+
+    const body = $('user-policy-body');
+    body.textContent = '';
+    fields.forEach((field) => {
+      const control = buildField(field, defaults[field], override);
+      editor.controls.push(control);
+      body.appendChild(control.box);
+    });
+    if (user.is_admin) {
+      const note = document.createElement('p');
+      note.className = 'ep-note';
+      note.textContent = '远端写只表示允许申请，实际写远端仍需逐次审批。';
+      body.appendChild(note);
+    }
+    setText($('user-policy-msg'), '');
+    $('user-policy-reset').disabled = false;
+    $('user-policy-save').disabled = false;
+    $('user-policy-modal').hidden = false;
+  }
+
+  async function openUserEditor(user) {
+    /** 打开个人设置：先占位并禁用保存，回包必须还是同一代才渲染。
+        loading 期间不碰全局默认区，避免把用户没保存的全局改动冲掉。 */
+    const seq = ++editorSeq;
+    $('user-policy-modal').hidden = false;
+    $('user-policy-title').textContent = '执行与联网权限';
+    $('user-policy-sub').textContent = '正在读取…';
+    $('user-policy-inherit').textContent = '';
+    $('user-policy-body').textContent = '';
+    $('user-policy-save').disabled = true;
+    $('user-policy-reset').disabled = true;
+    setText($('user-policy-msg'), '正在读取最新配置…', true);
+    try {
+      const data = await api(API);
+      if (seq !== editorSeq) return;      // 已关闭 / 已换另一个账号
+      renderEditor(user, data);
+    } catch (err) {
+      if (seq !== editorSeq) return;
+      if (err && err.status === 401) { showLogin(); return; }
+      setText($('user-policy-msg'),
+        err && err.message ? err.message : '读取失败，关掉重试', false);
+    }
+  }
+
+  function closeEditor() {
+    editorSeq += 1;                      // 让还在路上的读 / 写回包作废
+    $('user-policy-modal').hidden = true;
+    $('user-policy-save').disabled = true;
+    $('user-policy-reset').disabled = true;
+    editor = null;
+  }
+
+  function collectOverridePatch() {
+    if (!editor) return null;
+    const patch = {};
+    let dirty = false;
+    editor.controls.forEach(({ field, select, original }) => {
+      if (select.value === original) return;
+      dirty = true;
+      if (select.value === 'inherit') {
+        patch[field] = null;
+      } else if (field === 'network') {
+        patch[field] = select.value;
+      } else {
+        patch[field] = select.value === 'allow';
+      }
+    });
+    return dirty ? patch : null;
+  }
+
+  async function saveUserEditor() {
+    if (!editor) return;
+    const seq = editorSeq;
+    const targetId = editor.user.id;
+    const targetName = editor.user.name;
+    const patch = collectOverridePatch();
+    if (!patch) {
+      setText($('user-policy-msg'), '没有改动', true);
+      return;
+    }
+    const btn = $('user-policy-save');
+    btn.disabled = true;
+    setText($('user-policy-msg'), '正在保存…', true);
+    try {
+      await api(API, { user_id: targetId, override: patch }, 'PATCH');
+      if (seq !== editorSeq) return;     // 保存期间被关掉 / 换了账号：别动新弹窗
+      closeEditor();
+      await loadUsers(usersPage);   // 列表可能跨页/被别人改过：按服务端最新结果重画
+      userMsg(`「${targetName}」的执行与联网设置已保存`, true);
+    } catch (err) {
+      if (seq !== editorSeq) return;
+      if (err && err.status === 401) { showLogin(); return; }
+      setText($('user-policy-msg'), err && err.message ? err.message : '保存失败', false);
+      btn.disabled = false;
+    }
+  }
+
+  function resetAllInherit() {
+    if (!editor) return;
+    editor.controls.forEach(({ select }) => { select.value = 'inherit'; });
+    setText($('user-policy-msg'), '已全部设为继承角色默认，点保存生效', true);
+  }
+
+  function wire() {
+    const toggle = $('exec-policy-toggle');
+    const panelBody = $('exec-policy-body');
+    if (toggle && panelBody) {
+      toggle.addEventListener('click', () => {
+        const open = panelBody.hidden;
+        panelBody.hidden = !open;
+        toggle.setAttribute('aria-expanded', open ? 'true' : 'false');
+        if (open) loadPolicy();
+      });
+    }
+    const saveBtn = $('ep-save-global');
+    if (saveBtn) saveBtn.addEventListener('click', saveGlobal);
+    const reloadBtn = $('ep-reload-global');
+    if (reloadBtn) reloadBtn.addEventListener('click', loadPolicy);
+
+    // 用户行的「个人设置」：事件委托，列表重绘不用重新绑
+    const rows = $('user-rows');
+    if (rows) {
+      rows.addEventListener('click', (ev) => {
+        const btn = ev.target.closest('button[data-user-policy-id]');
+        if (!btn) return;
+        openUserEditor({
+          id: Number(btn.dataset.userPolicyId),
+          name: btn.dataset.userPolicyName || '',
+          is_admin: btn.dataset.userPolicyAdmin === '1',
+        });
+      });
+    }
+
+    const closeBtn = $('user-policy-close');
+    if (closeBtn) closeBtn.addEventListener('click', closeEditor);
+    const resetBtn = $('user-policy-reset');
+    if (resetBtn) resetBtn.addEventListener('click', resetAllInherit);
+    const userSaveBtn = $('user-policy-save');
+    if (userSaveBtn) userSaveBtn.addEventListener('click', saveUserEditor);
+    const modal = $('user-policy-modal');
+    if (modal) {
+      modal.addEventListener('click', (ev) => {
+        if (ev.target === modal) closeEditor();   // 点遮罩关闭
+      });
+    }
+
+    // 进用户管理页时顺便读一次策略快照；切别的页不重复拉
+    const baseUsersHook = VIEW_HOOKS.users;
+    VIEW_HOOKS.users = () => {
+      baseUsersHook();
+      loadPolicy();
+    };
+    if (typeof activeView !== 'undefined' && activeView === 'users') loadPolicy();
+  }
+
+  wire();
+})();

@@ -18,6 +18,7 @@ from . import (
     download,
     files,
     forensics,
+    git_tool,
     goal,
     jobs,
     kb,
@@ -51,6 +52,7 @@ _MODULES = (
     docs,
     download,
     forensics,
+    git_tool,
     goal,
     jobs,
     remote_gateway,
@@ -98,6 +100,7 @@ UNTRUSTED_TOOLS = frozenset(
         "browser_extract",
         "search_meme_wiki",
         "read_file",
+        "git",
         "read_pdf",
         "read_doc",
         "read_img",
@@ -164,6 +167,7 @@ TOOL_GROUPS = {
         "desc": "编译运行代码、结构化画图、写 HTML 渲染成卡片",
         "tools": (
             "run_code",
+            "git",
             "draw_diagram",
             "diagram_plan",
             "render_html",
@@ -377,6 +381,12 @@ def execute(name: str, raw_arguments: str):
         )
     if not isinstance(args, dict):
         return {}, (f"参数要是一个 JSON 对象，收到的是 {type(args).__name__}，没法调用 {name}。")
+    if name == "git":
+        # 工具调用记录 / 执行之前先脱敏并拒绝非法 Git 请求：非法 URL（凭据、
+        # query、fragment 等）一律不执行，返回的参数里也不留原始凭据。
+        args, invalid = git_tool.sanitize_arguments(args)
+        if invalid is not None:
+            return args, invalid
     try:
         if name not in TOOL_MAP:
             return args, f"错误：没有名为 {name} 的工具"

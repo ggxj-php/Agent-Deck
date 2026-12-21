@@ -227,11 +227,16 @@ _JS_MODULES = (
     "vm|v8|wasi|repl|inspector|module|os|process"
 )
 
+# 受控联网只放行 HTTPS 客户端模块；child_process / net / dgram / tls 等仍然禁止。
+_JS_NET_ALLOWED = ("http", "https")
+
+# 模块名就写在引号里，所以这条得看没涂白字符串的版本
+_JS_IMPORT_RE = re.compile(
+    r"""(?:require\s*\(\s*|from\s+|import\s*\(\s*)["'`](?:node:)?(""" + _JS_MODULES + r""")["'`]"""
+)
+_JS_IMPORT_WHY = "引入了能起进程 / 联网 / 绕过限制的模块"
+
 _JS_RULES = (
-    # 模块名就写在引号里，所以这条得看没涂白字符串的版本
-    (re.compile(
-        r"""(?:require\s*\(\s*|from\s+|import\s*\(\s*)["'`](?:node:)?(""" + _JS_MODULES + r""")["'`]"""
-    ), "引入了能起进程 / 联网 / 绕过限制的模块", "stripped"),
     (re.compile(r"\bprocess\s*\.\s*(kill|binding|dlopen|setuid|setgid)\s*\("),
      "危险的 process 调用", "code"),
 )
@@ -248,8 +253,12 @@ _RULES = {
 }
 
 
-def check(path: str, ext: str) -> str:
-    """审一遍源码。不安全就返回给模型的说明，安全就返回空字符串。"""
+def check(path: str, ext: str, network: bool = False) -> str:
+    """审一遍源码。不安全就返回给模型的说明，安全就返回空字符串。
+
+    ``network=True`` 只用于已通过执行策略的受控联网脚本（Python / Node）：
+    JS 放行 http / https 客户端模块，其它危险模块照旧拦；C / Java 不因联网放宽。
+    """
     rules = _RULES.get(ext)
     if not rules:
         return ""
@@ -260,6 +269,17 @@ def check(path: str, ext: str) -> str:
     stripped = _strip_comments(raw)
     code = _blank_strings(stripped)
     texts = {"stripped": stripped, "code": code}
+
+    if ext in (".js", ".mjs"):
+        for match in _JS_IMPORT_RE.finditer(texts["stripped"]):
+            module = match.group(1)
+            if network and module in _JS_NET_ALLOWED:
+                continue
+            return (
+                f"安全拦截：{_JS_IMPORT_WHY}（命中 `{match.group(0).strip()}`）。"
+                f"助手的代码只准在 workspace 里做纯计算，不联网、不起进程、"
+                f"不碰 workspace 以外的文件。改掉这段再用 run_code 重新跑。"
+            )
 
     for pattern, why, target in rules:
         m = pattern.search(texts[target])

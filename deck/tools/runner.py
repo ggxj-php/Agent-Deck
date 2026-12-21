@@ -9,7 +9,7 @@ import tempfile
 import threading
 import time
 
-from .. import sandbox
+from .. import execution, sandbox
 from ..config import CXX
 from ..sandbox import safe_path
 from . import _codescan
@@ -20,7 +20,7 @@ SPECS = [
         "type": "function",
         "function": {
             "name": "run_code",
-            "description": "编译并运行 workspace 里**已经存在**的代码文件，返回程序输出（含报错）。如果文件是本轮刚生成的，必须先单独 write_file，等它返回成功后再调用 run_code，不要和 write_file 放在同一轮并发调用。支持 .py / .js / .java / .cpp / .c；.java 和 C/C++ 会先编译再运行。只能读写 workspace（相对路径、不许用 ..），联网 / 起进程 / 碰系统路径都会被拦。C/C++ 是 TDM-GCC 4.9.2，只到 C++11：别用 C++14/17 的语法和标准库。",
+            "description": "编译并运行 workspace 里**已经存在**的代码文件，返回程序输出（含报错）。如果文件是本轮刚生成的，必须先单独 write_file，等它返回成功后再调用 run_code，不要和 write_file 放在同一轮并发调用。支持 .py / .js / .java / .cpp / .c；.java 和 C/C++ 会先编译再运行。只能读写 workspace（相对路径、不许用 ..），起进程 / 越界路径 / 系统文件都会被拦。普通用户默认有基础 HTTPS 联网（约百个常用站点，精确到完整域名：GitHub / Gitee / PyPI / npm、百度 / 必应 / Google / DuckDuckGo / 搜狗、知乎 / B 站公开 API / CSDN / 掘金 / 博客园 / 简书、Stack Overflow / 维基百科 / Wikimedia、Hugging Face / 魔搭 / HF Mirror 及其下载主机、清华 / 阿里云 / 中科大 / 腾讯云 / 华为云镜像、GitLab / GitHub Releases / jsDelivr / unpkg / cdnjs、MDN / Python / Node / 微软 Learn / 菜鸟教程、arXiv / PubMed / Crossref / OpenAlex、Open-Meteo / 公开汇率 / 地理接口 / JSONPlaceholder、Unsplash / Pixabay / Pexels），清单外域名和子域一律拒绝，也不提供通用代理、短链、任意上传或云存储；脚本按需走宿主受控代理，管理员可扩展域名；编译语言和技能默认离线。C/C++ 是 TDM-GCC 4.9.2，只到 C++11：别用 C++14/17 的语法和标准库。\n\n联网说明（仅 .py / .js）：network=true 表示本次脚本要访问公网，只给已授权的 HTTPS 代理，不能借此升权；只有 Python / Node 普通脚本可用，技能脚本和编译语言默认离线。联网时只复制当前脚本所在父目录作为项目副本（工作区根脚本只复制脚本本身，只回写新增输出；子目录脚本以该目录为项目根，按实际回写逻辑增改删），副本里排除 .git、密钥 / 凭据和链接。network 省略时自动判断：脚本里 import / require / fetch 了网络能力才申请联网；network=false 或未授权时明确拒绝网络动作，不会偷偷直连。",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -44,6 +44,10 @@ SPECS = [
                     "background": {
                         "type": "boolean",
                         "description": "后台运行：立即返回 job_id，之后用 job_output 取结果；长任务用。",
+                    },
+                    "network": {
+                        "type": "boolean",
+                        "description": "是否联网运行（仅 .py / .js）。true 申请已授权的 HTTPS 代理；false 强制离线；省略按脚本是否 import / require 网络库自动判断。联网时只复制当前脚本所在目录，排除 .git / 密钥 / 凭据 / 链接，只回写新增输出。",
                     },
                 },
                 "required": ["path"],
@@ -264,19 +268,77 @@ def _unsafe_arg(args: list) -> str:
 
 
 def run_code(path: str, args=None, stdin: str = "", timeout: int = RUN_TIMEOUT,
-             background: bool = False) -> str:
+             background: bool = False, network=None) -> str:
     """编译运行 workspace 内的代码文件；background=True 时交给 job 后台跑。"""
     if background:
         return jobs_mod.start_job(
             f"run_code {path}",
-            lambda: _run_code_sync(path, args, stdin, timeout),
+            lambda: _run_code_sync(path, args, stdin, timeout, network),
             kind="run_code",
         )
-    return _run_code_sync(path, args, stdin, timeout)
+    return _run_code_sync(path, args, stdin, timeout, network)
 
 
-def _run_code_sync(path: str, args=None, stdin: str = "", timeout: int = RUN_TIMEOUT) -> str:
+def _format_isolated(result, ext, timeout):
+    """把隔离执行结果排成和旧宿主执行一致的模型可读文本。"""
+    out = _shorten(result.output)
+    if result.timed_out:
+        return f"运行超时（{timeout} 秒），进程已终止。\n{out}"
+    if result.cancelled:
+        return f"取消请求已发出，任务正在终止（以最终状态为准）。\n{out}"
+    if result.output_limited:
+        out += f"\n…（输出超过 {RUN_OUT_BYTES // 1024}KB，进程已被终止）"
+    if result.warnings:
+        out += "\n…（" + "；".join(result.warnings) + "）"
+    if result.compile_failed:
+        return f"编译失败（退出码 {result.exit_code}），先改代码：\n{out}"
+    if ext in (".cc", ".cpp", ".cxx", ".c", ".java"):
+        return f"编译通过，退出码 {result.exit_code}\n{out}"
+    return f"退出码 {result.exit_code}\n{out}"
+
+
+def _run_isolated(path, ext, args, stdin, timeout, skill, network=False):
+    """显式隔离开启后的唯一执行分支：任何语言都不回退宿主。"""
+    language = execution.LANGUAGE_BY_EXT.get(ext)
+    if not language:
+        return (
+            f"错误：不支持运行 {ext or '无扩展名'} 文件，"
+            "目前只支持 .py / .js / .java / .cpp / .c"
+        )
+    spec = execution.TaskSpec(
+        owner=sandbox.current_owner(),
+        language=language,
+        path=path,
+        args=tuple(args),
+        stdin=stdin or "",
+        timeout=timeout,
+        skill_script=bool(skill),
+        network=network,
+        on_start=jobs_mod.register_process,
+        is_cancelled=jobs_mod.is_cancelled,
+        label=str(path),
+    )
+    try:
+        result = execution.run_task(spec)
+    except execution.ExecutionDenied as exc:
+        return f"安全拦截：{exc}"
+    except execution.ExecutionUnavailable as exc:
+        return f"错误：隔离执行环境不可用，已拒绝回退宿主执行：{exc}"
+    except execution.ExecutionBusy as exc:
+        return f"执行繁忙：{exc}"
+    return _format_isolated(result, ext, timeout)
+
+
+def _run_code_sync(path: str, args=None, stdin: str = "", timeout: int = RUN_TIMEOUT,
+                   network=None) -> str:
     """编译运行 workspace 内的代码文件并返回输出，支持 .py / .js / .java / .cpp / .c"""
+    isolated = execution.isolation_enabled()
+    if isolated:
+        # 策略必须在任何 safe_path 之前实时查库；缺身份 / 被禁用一律拒绝。
+        try:
+            execution.authorize_owner(sandbox.current_owner())
+        except execution.ExecutionDenied as exc:
+            return f"安全拦截：{exc}"
     full = safe_path(path)
     if not os.path.isfile(full):
         return f"错误：文件不存在 {path}"
@@ -297,11 +359,25 @@ def _run_code_sync(path: str, args=None, stdin: str = "", timeout: int = RUN_TIM
     # 非 Python 的几种语言跑起来就是原生进程，拦不住运行时行为，
     # 只能先静态审一遍源码，有危险调用直接不给跑
     skill = _is_skill_script(full)
+    network_request = False
+    if isolated:
+        language = execution.LANGUAGE_BY_EXT.get(ext)
+        if language:
+            try:
+                network_request = execution.effective_network(
+                    full, language, skill, network)
+            except execution.ExecutionDenied as exc:
+                return f"安全拦截：{exc}"
     # 技能脚本是管理员安装并明确启用的信任代码；普通 workspace 脚本仍走静态扫描。
     if not skill:
-        blocked = _codescan.check(full, ext)
+        blocked = _codescan.check(full, ext, network=network_request)
         if blocked:
             return blocked
+
+    # 显式部署开关打开后，所有编译 / 执行都走隔离运行器；缺任何条件都 fail closed。
+    if isolated:
+        return _run_isolated(path, ext, args, stdin, timeout, skill, network_request)
+
     root = sandbox.WORKSPACE if skill else sandbox.user_workspace()
     if ext == ".py":
         code, out = _exec(

@@ -375,7 +375,8 @@ def carve_files(path: str, out_dir: str = "carved", max_files: int = 50) -> str:
     max_files = max(1, int(max_files))
     data, truncated = _read(path)
 
-    target = safe_path(out_dir)
+    # out_dir 是模型可控的写目标：走写路径校验，不能落进共享技能目录 / 别人工作区。
+    target = safe_path(out_dir, write=True)
     os.makedirs(target, exist_ok=True)
 
     hits = []

@@ -2,7 +2,8 @@
 
 不做新 UI；模型启动任务后拿 job_id，自己用 job_output 轮询。任务归属当前
 workspace owner，拿不到别人的 job。这里只提供最小可用的运行、读取、列举和
-取消请求；取消是协作式的（记录原因，任务在当前步骤结束后看到状态）。
+取消；隔离执行的后台任务取消时会强杀整个 systemd 单元 cgroup，宿主执行的旧
+路径尽量杀进程树并记录取消原因。
 """
 import json
 import os
@@ -103,6 +104,8 @@ def start_job(label, fn, kind="run_code"):
     _cleanup_old_results()
     job = _Job(str(label or "background task")[:120], fn, kind=kind)
     owner = sandbox.current_owner()
+    # 会话也要跟着后台线程走：todo / goal / 记忆按 session 隔离，丢了会串号。
+    session = sandbox.current_session()
     with _LOCK:
         _JOBS[job.id] = job
         # 超出上限时清掉最早的已结束任务，不碰运行中的
@@ -115,6 +118,7 @@ def start_job(label, fn, kind="run_code"):
 
     def _run():
         sandbox.set_owner(owner)
+        sandbox.set_session(session)
         _CURRENT_JOB.value = job.id
         try:
             _write_result(job, job.fn())
@@ -128,6 +132,7 @@ def start_job(label, fn, kind="run_code"):
             _CURRENT_JOB.value = None
             job.event.set()
             sandbox.set_owner(None)
+            sandbox.set_session(None)
 
     _POOL.submit(_run)
     return json.dumps({
@@ -150,8 +155,17 @@ def current_job():
     return getattr(_CURRENT_JOB, "value", None)
 
 
+def is_cancelled():
+    """当前后台任务是否已经被取消；隔离执行在步骤之间检查它。"""
+    job_id = current_job()
+    if not job_id:
+        return False
+    job = _JOBS.get(job_id)
+    return bool(job is not None and job.cancelled)
+
+
 def register_process(proc, kill_fn):
-    """run_code 的 _exec 启动子进程后注册，job_kill 可强杀整棵进程树。"""
+    """run_code 启动子进程 / 隔离单元客户端后注册，job_kill 可强杀整组。"""
     job_id = current_job()
     if not job_id:
         return
@@ -200,7 +214,8 @@ def job_list():
 
 
 def job_kill(job_id, reason=""):
-    """请求取消；当前实现是协作式标记，不硬杀线程。"""
+    """请求取消：隔离任务 kill 整个 systemd 单元 cgroup（含子进程），
+    宿主执行的旧路径尽量杀进程树；取消标记同时供执行步骤之间查询。"""
     job = _get(job_id)
     if job is None:
         return json.dumps({"error": f"找不到后台任务：{job_id}"}, ensure_ascii=False)
@@ -215,7 +230,7 @@ def job_kill(job_id, reason=""):
             job.kill_fn(proc)
         except Exception:  # noqa: BLE001
             pass
-    return f"已终止 job {job.id}（已发送强杀）\n{_status_line(job)}"
+    return f"已请求取消 job {job.id}（已发送强杀，结果以 job_output 为准）\n{_status_line(job)}"
 
 
 SPECS = [

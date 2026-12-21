@@ -12,6 +12,7 @@ import subprocess
 import tempfile
 from dataclasses import dataclass, field
 
+from .. import diagram_execution
 from . import source_guard
 
 
@@ -393,10 +394,12 @@ def _c_check_text(c_check):
 
 
 def _c_check(m):
-    """把模型生成 C 结构，gcc 编译并运行结构断言。"""
-    gcc = shutil_which("gcc")
-    if not gcc:
-        return {"ok": True, "skipped": True, "reason": "gcc 不可用"}
+    """把模型生成 C 结构，gcc 编译并运行结构断言。
+
+    部署显式打开隔离后只走 ``deck/diagram_execution.py``（服务端生成的 C 字符串 +
+    固定编译选项，受限临时单元里编译执行，不复制用户工作区、无技能挂载、不回写）。
+    适配器自己 fail closed，这里**绝不回退宿主 gcc**；关闭开关时保留旧开发行为。
+    """
     actors = list(m.actors)
     cases = list(m.usecases)
     ai = {x: i for i, x in enumerate(actors)}
@@ -467,6 +470,11 @@ def _c_check(m):
     body.append("  return failed ? 1 : 0;")
     body.append("}")
     code = "\n".join(body) + "\n"
+    if diagram_execution.isolation_enabled():
+        return diagram_execution.run_c_check(code, mode="usecase")
+    gcc = shutil_which("gcc")
+    if not gcc:
+        return {"ok": True, "skipped": True, "reason": "gcc 不可用"}
     try:
         with tempfile.TemporaryDirectory(prefix="usecase-c-") as tmp:
             src = os.path.join(tmp, "model.c")

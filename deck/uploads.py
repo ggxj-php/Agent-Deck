@@ -9,7 +9,9 @@
 4. **最近 1~2 轮自动 rehydrate**：发请求前把最近的图重新塞回多模态，
    模型「看得见」，不用它自己判断要不要看；
 5. **更久远的**：只有摘要，需要细节时人格会让它 `read_img uploads/<id>.jpg` 回看原图；
-6. **72 小时 TTL**：过期文件自动清掉（后台每 5 分钟扫一次），不在服务器上无限堆积。
+6. **72 小时 TTL**：按文件自己的 mtime 算过期，过期且单个满 20 MiB 的才清掉
+   （后台每 5 分钟扫一次），小附件和它们的索引留着；门槛跟 cleanup.sweep 共用，
+   不在服务器上无限堆积大文件。
 
 校验仍然只认魔术字节 + 解码重编码（洗 polyglot、剥 EXIF）。
 """
@@ -19,10 +21,12 @@ import json
 import os
 import re
 import secrets
+import stat
 import time
 from concurrent.futures import ThreadPoolExecutor
 
 from . import sandbox
+from .cleanup import MIN_SWEEP_BYTES
 from .config import PROJECT_ROOT
 
 
@@ -35,7 +39,7 @@ MAX_BYTES = 4 * 1024 * 1024
 MAX_COUNT = 6
 MAX_SIDE = 8000
 MAX_AFTER_ENCODE = 10 * 1024 * 1024
-TTL_SECONDS = 72 * 3600        # 上传文件保留 72 小时，过期自动清掉
+TTL_SECONDS = 72 * 3600        # 按文件 mtime 保留 72 小时，满 20 MiB 的过期文件才清
 SUMMARY_MAX_TOKENS = 500
 
 _SIGNATURES = (
@@ -152,21 +156,54 @@ def owner_of(aid):
     return (item or {}).get("owner")
 
 
+def _safe_name(name):
+    """索引里的文件名只能是单个文件名：带路径分隔符、.. 或空的一律不认。"""
+    name = str(name or "")
+    if not name or name != os.path.basename(name) or name in (".", ".."):
+        return ""
+    return name
+
+
 def sweep(ttl=TTL_SECONDS):
-    """删掉超过 TTL 的图片和索引项。返回删了几个。"""
+    """删掉「单个满 20 MiB 且文件自己 mtime 过期」的附件，返回删了几条。
+
+    过期只看文件最后修改时间（mtime），不看上传/索引时间；门槛跟 cleanup.sweep 共用
+    MIN_SWEEP_BYTES，所以小附件本身和它的索引都留着，目录也不动。
+    索引里有、盘上已经没有的那条顺手清掉（孤儿索引）；只有「文件不存在」才动索引，
+    读不动（权限之类）先跳过，免得把还好端端的小文件索引误删。
+    文件名不是单个文件名、或用户上传目录本身是符号链接的条目也跳过——不跟链接走。
+    """
     now = time.time()
     index = _load_index()
     removed = 0
     for aid, item in list(index.items()):
-        path = os.path.join(upload_dir(item.get("owner")), item.get("file") or "")
-        old = now - float(item.get("ts") or 0) > ttl
-        if old or not os.path.isfile(path):
-            try:
-                os.remove(path)
-            except OSError:
-                pass
-            index.pop(aid, None)
+        if not isinstance(item, dict):
+            continue                        # 条目坏了，不碰
+        fname = _safe_name(item.get("file"))
+        udir = upload_dir(item.get("owner"))
+        if not fname or os.path.islink(udir):
+            continue
+        path = os.path.join(udir, fname)
+        try:
+            st = os.lstat(path)             # 不跟链接：链接 / 特殊文件都不是普通文件
+        except FileNotFoundError:
+            index.pop(aid, None)            # 文件没了，索引是孤儿
             removed += 1
+            continue
+        except OSError:
+            continue                        # 读不动：文件可能还在，索引别动
+        if not stat.S_ISREG(st.st_mode):
+            continue
+        if st.st_size < MIN_SWEEP_BYTES:
+            continue
+        if now - st.st_mtime < ttl:         # 正好 72 小时算到期
+            continue
+        try:
+            os.remove(path)
+        except OSError:
+            continue                        # 删不动就留着，下次再说
+        index.pop(aid, None)
+        removed += 1
     # 孤儿文件不全局扫，避免跨用户目录误删
     if removed:
         _save_index(index)
