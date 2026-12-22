@@ -639,6 +639,7 @@ private fun MdBlockView(
                         panWhenWide = true,
                         fadeColor = palette.softFill,
                         wideState = wideState,
+                        mode = LatexLayoutMode.BLOCK,
                     )
                 }
                 WideFormulaHint(wideState, palette) { open() }
@@ -882,6 +883,7 @@ private fun MathText(
                     latex = split.formulas.getOrElse(chunk.index) { "" },
                     palette = palette,
                     textSize = fontSize.value.toInt().coerceAtLeast(12),
+                    mode = LatexLayoutMode.INLINE,
                 )
 
                 is InlineChunk.Text -> if (chunk.annotated.text.isNotBlank()) {
@@ -1448,8 +1450,11 @@ private fun renderMathBody(source: String): String =
     demathExpr(source).replace(Regex("""\s+"""), " ").trim()
 
 internal fun demathExpr(input: String): String {
+    // 颜色命令不是数学内容：兜底时先按同一套去样式规则去掉，避免印出 \color{green}
+    // （保留分组花括号，语义内容不变）
+    var text = stripColorStyle(input)
     // 公式渲染失败走纯文本兜底时，`\\[4pt]` 里的方括号不能跟着印出来
-    var text = stripLatexLineGaps(input)
+    text = stripLatexLineGaps(text)
     // `\⟕` 这种「反斜杠 + Unicode 符号」是模型的常见误写，兜底时也不能把反斜杠印出来
     text = stripBackslashBeforeUnicode(text)
     // 先把 \text{...} / \mathrm{...} 这层壳剥掉：否则 S_{\text{总}} 这种嵌套花括号

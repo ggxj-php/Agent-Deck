@@ -97,17 +97,18 @@ private fun FullScreenLatex(latex: String, onDismiss: () -> Unit) {
     val textSize = LATEX_FONT_STEPS[step.coerceIn(0, LATEX_FONT_STEPS.lastIndex)]
     val sizePx = with(density) { textSize.sp.toPx() }.toInt()
     val color = palette.ink.toArgbColor()
-    val source = remember(latex) { sanitizeLatex(latex) }
-
-    // 命中缓存就直接用（消息里那张就是按 17sp 渲染的，进全屏不该再等一次）
-    var bitmap by remember(source, sizePx, color) {
-        mutableStateOf(LatexRenderer.peek(source, sizePx, color))
+    val request = remember(latex, sizePx, color) {
+        LatexRequest(raw = latex, textSizePx = sizePx, color = color, mode = LatexLayoutMode.BLOCK)
     }
-    var failed by remember(source, sizePx, color) { mutableStateOf(false) }
-    LaunchedEffect(source, sizePx, color) {
-        if (bitmap != null) return@LaunchedEffect
-        val result = withContext(Dispatchers.Default) { LatexRenderer.render(source, sizePx, color) }
-        if (result == null) failed = true else bitmap = result
+
+    // 命中缓存就直接用（消息里那张就是按 17sp 渲染的，进全屏不该再等一次）；
+    // 与消息块共用同一套候选、拆行策略与策略版本缓存键，字号档位变化时按新字号重绘
+    var result by remember(request) { mutableStateOf(LatexRenderer.peek(request)) }
+    var failed by remember(request) { mutableStateOf(false) }
+    LaunchedEffect(request) {
+        if (result != null) return@LaunchedEffect
+        val rendered = withContext(Dispatchers.Default) { LatexRenderer.render(request) }
+        if (rendered == null) failed = true else result = rendered
     }
 
     val safe = WindowInsets.safeDrawing.asPaddingValues()
@@ -153,8 +154,8 @@ private fun FullScreenLatex(latex: String, onDismiss: () -> Unit) {
                     .fillMaxSize()
                     .padding(bottom = safe.calculateBottomPadding()),
             ) {
-                val bmp = bitmap
-                if (bmp == null) {
+                val current = result
+                if (current == null) {
                     if (failed) {
                         // 渲染不出来就退回清洗后的文本，至少不是一片空白
                         Text(
@@ -169,8 +170,11 @@ private fun FullScreenLatex(latex: String, onDismiss: () -> Unit) {
                     return@BoxWithConstraints
                 }
 
-                val wDp = with(density) { bmp.width.toDp() }
-                val hDp = with(density) { bmp.height.toDp() }
+                val bitmaps = when (current) {
+                    is LatexRenderResult.Single -> listOf(current.bitmap)
+                    is LatexRenderResult.Multi -> current.parts.filterIsInstance<LatexLinePart.Image>().map { it.bitmap }
+                }
+                val wDp = bitmaps.maxOfOrNull { with(density) { it.width.toDp() } } ?: 0.dp
                 // 左右各 12dp 是滚动容器外的边距，扣掉再判，不然刚好卡边界时会被裁一点
                 val viewport = maxWidth - 24.dp
                 val wide = wDp > viewport
@@ -201,12 +205,43 @@ private fun FullScreenLatex(latex: String, onDismiss: () -> Unit) {
                             .background(palette.softFill)
                             .padding(14.dp),
                     ) {
-                        Image(
-                            bitmap = bmp.asImageBitmap(),
-                            contentDescription = latex,
-                            contentScale = ContentScale.Fit,
-                            modifier = Modifier.size(wDp, hDp),
-                        )
+                        when (current) {
+                            is LatexRenderResult.Single -> {
+                                val hDp = with(density) { current.bitmap.height.toDp() }
+                                Image(
+                                    bitmap = current.bitmap.asImageBitmap(),
+                                    contentDescription = latex,
+                                    contentScale = ContentScale.Fit,
+                                    modifier = Modifier.size(wDp, hDp),
+                                )
+                            }
+
+                            is LatexRenderResult.Multi -> Column(
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                            ) {
+                                current.parts.forEach { part ->
+                                    when (part) {
+                                        is LatexLinePart.Image -> {
+                                            val pw = with(density) { part.bitmap.width.toDp() }
+                                            val ph = with(density) { part.bitmap.height.toDp() }
+                                            Image(
+                                                bitmap = part.bitmap.asImageBitmap(),
+                                                contentDescription = latex,
+                                                contentScale = ContentScale.Fit,
+                                                modifier = Modifier.size(pw, ph),
+                                            )
+                                        }
+
+                                        is LatexLinePart.Fallback -> Text(
+                                            text = part.text,
+                                            fontSize = 15.sp,
+                                            color = palette.ink,
+                                            modifier = Modifier.padding(vertical = 2.dp),
+                                        )
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }

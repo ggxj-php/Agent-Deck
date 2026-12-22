@@ -2,13 +2,18 @@ package com.agentdeck.app.ui.components
 
 import android.graphics.Bitmap
 import android.graphics.Canvas
+import android.os.SystemClock
 import android.util.Log
 import android.util.LruCache
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -45,39 +50,205 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import ru.noties.jlatexmath.JLatexMathDrawable
 
+/** 策略版本：清洗/颜色候选/拆行策略变化时递增，避免旧缓存串用。 */
+internal const val LATEX_STRATEGY_VERSION = 2
+
+/** 单张位图像素预算（纯像素数，Long 计算避免 int 溢出）；超限不分配、不重试候选。 */
+internal const val LATEX_MAX_BITMAP_PIXELS = 12_000_000L
+
+/** 公式布局模式：影响缓存键与是否允许拆行（行内公式不拆行）。 */
+internal enum class LatexLayoutMode { INLINE, BLOCK }
+
+/** 一次公式渲染请求；源始终是原始 LaTeX（用于复制/重试），候选生成在渲染器内完成。 */
+internal data class LatexRequest(
+    val raw: String,
+    val textSizePx: Int,
+    val color: Int,
+    val mode: LatexLayoutMode = LatexLayoutMode.BLOCK,
+) {
+    val cacheKey: String
+        get() = "v$LATEX_STRATEGY_VERSION|${mode.name}|$textSizePx|$color|$raw"
+}
+
+internal sealed interface LatexRenderResult {
+    data class Single(val bitmap: Bitmap) : LatexRenderResult
+
+    data class Multi(val parts: List<LatexLinePart>) : LatexRenderResult
+}
+
+internal sealed interface LatexLinePart {
+    data class Image(val bitmap: Bitmap) : LatexLinePart
+
+    data class Fallback(val text: String) : LatexLinePart
+}
+
 /**
  * 原生 LaTeX 渲染：用 JLaTeXMath 把公式画成 Bitmap，再交给 Compose 的 Image。
  * 不依赖 WebView，也就能保持滚动流畅。
  *
- * 渲染失败（比如模型写了不合法 LaTeX）时退回「Unicode 化」的纯文本，不至于整块消失。
+ * 失败处理分层：
+ * - 同一公式按「原清洗版 → 颜色命令兼容版 → 去颜色保分组版」有界候选依次尝试，
+ *   只有解析/兼容性失败才换下一个候选；无效尺寸、超预算、绘制失败不烧候选；
+ * - 协程取消直接传播，绝不当成渲染失败缓存或回退；
+ * - 整块所有候选都不行、且是块级公式时，才把独立顶层显式换行 `\\` 拆开逐行渲染，
+ *   能画的保留位图、坏行单独回退文本；拆行数与总尝试次数都有上限。
  */
-object LatexRenderer {
+internal object LatexRenderer {
 
-    private val cache = object : LruCache<String, Bitmap>(48) {}
+    private const val TAG = "AgentDeck"
 
-    private fun key(latex: String, textSizePx: Int, color: Int) = "$textSizePx|$color|$latex"
+    private val cache = object : LruCache<String, LatexRenderResult>(48) {}
 
     /** 只查缓存，不触发渲染：排版时用来拿准占位尺寸，避免文字跳一下。 */
-    fun peek(latex: String, textSizePx: Int, color: Int): Bitmap? =
-        synchronized(cache) { cache.get(key(latex, textSizePx, color)) }
+    fun peek(request: LatexRequest): LatexRenderResult? =
+        synchronized(cache) { cache.get(request.cacheKey) }
 
-    fun render(latex: String, textSizePx: Int, color: Int): Bitmap? {
-        val cacheKey = key(latex, textSizePx, color)
+    suspend fun render(request: LatexRequest): LatexRenderResult? {
+        val cacheKey = request.cacheKey
         synchronized(cache) { cache.get(cacheKey) }?.let { return it }
-        return runCatching {
-            val drawable = JLatexMathDrawable.builder(latex)
-                .textSize(textSizePx.toFloat())
-                .color(color)
-                .build()
+        currentCoroutineContext().ensureActive()
+        val started = SystemClock.elapsedRealtime()
+        val sanitized = sanitizeLatex(request.raw)
+        if (sanitized.isEmpty()) return null
+
+        val limiter = LatexAttemptLimiter(LATEX_MAX_TOTAL_ATTEMPTS)
+        val blockCandidates = latexCandidatesForSanitized(sanitized)
+        val whole = renderCandidates(blockCandidates, request, limiter, stage = "block")
+        if (whole != null) {
+            currentCoroutineContext().ensureActive()
+            synchronized(cache) { cache.put(cacheKey, whole) }
+            logOk("block", whole, limiter.used, sanitized.length, started)
+            return whole
+        }
+        if (request.mode == LatexLayoutMode.INLINE) return null
+        if (limiter.exhausted()) return null
+
+        val lines = splitIndependentLatexLines(sanitized, LATEX_SPLIT_MAX_LINES) ?: return null
+        val parts = ArrayList<LatexLinePart>(lines.size)
+        val hits = ArrayList<String>(lines.size)
+        for ((lineIndex, line) in lines.withIndex()) {
+            currentCoroutineContext().ensureActive()
+            if (limiter.exhausted()) return null // 预算用完：不展示半截拆行结果，整块回退
+            val candidates = latexCandidatesForSanitized(line)
+            val one = renderCandidates(candidates, request, limiter, stage = "line#$lineIndex")
+            if (one is LatexRenderResult.Single) {
+                parts.add(LatexLinePart.Image(one.bitmap))
+                hits.add("bitmap")
+            } else {
+                // 单行所有候选都失败：该行退回可读文本，其他行照常显示，不写回消息原文
+                parts.add(LatexLinePart.Fallback(demathForFallback(line)))
+                hits.add("text")
+            }
+        }
+        currentCoroutineContext().ensureActive()
+        val multi = LatexRenderResult.Multi(parts)
+        synchronized(cache) { cache.put(cacheKey, multi) }
+        Log.d(
+            TAG,
+            "latex render ok stage=split lines=${parts.size} hits=${hits.joinToString(",")} " +
+                "attempts=${limiter.used} len=${sanitized.length} ms=${SystemClock.elapsedRealtime() - started}",
+        )
+        return multi
+    }
+
+    /**
+     * 依次尝试候选；解析/构造失败（语法或兼容性）才换下一个候选。
+     * 无效尺寸、超像素预算、分配或绘制失败不烧后续候选，直接返回 null。
+     */
+    private suspend fun renderCandidates(
+        candidates: List<LatexCandidate>,
+        request: LatexRequest,
+        limiter: LatexAttemptLimiter,
+        stage: String,
+    ): LatexRenderResult.Single? {
+        for ((index, candidate) in candidates.withIndex()) {
+            currentCoroutineContext().ensureActive()
+            if (!limiter.tryAcquire()) return null
+            val t0 = SystemClock.elapsedRealtime()
+            val drawable = try {
+                JLatexMathDrawable.builder(candidate.source)
+                    .textSize(request.textSizePx.toFloat())
+                    .color(request.color)
+                    .build()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                // 解析/兼容性失败：记录阶段、异常类、候选序号、长度、耗时（不记公式与异常文案）
+                logFail(stage, "parse", index, candidate, t0, e)
+                continue
+            }
             val width = drawable.intrinsicWidth
             val height = drawable.intrinsicHeight
-            if (width <= 0 || height <= 0) return null
-            val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
-            drawable.setBounds(0, 0, width, height)
-            drawable.draw(Canvas(bitmap))
-            synchronized(cache) { cache.put(cacheKey, bitmap) }
-            bitmap
-        }.getOrNull()
+            if (width <= 0 || height <= 0) {
+                logFail(stage, "size", index, candidate, t0, null)
+                return null
+            }
+            val pixels = width.toLong() * height.toLong()
+            if (pixels <= 0L || pixels > LATEX_MAX_BITMAP_PIXELS) {
+                // 分配前用 Long 校验像素预算，超限直接放弃，不重复分配
+                logFail(stage, "budget", index, candidate, t0, null)
+                return null
+            }
+            currentCoroutineContext().ensureActive()
+            val bitmap = try {
+                Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: OutOfMemoryError) {
+                logFail(stage, "alloc", index, candidate, t0, e)
+                return null
+            } catch (e: Exception) {
+                logFail(stage, "alloc", index, candidate, t0, e)
+                return null
+            }
+            try {
+                drawable.setBounds(0, 0, width, height)
+                drawable.draw(Canvas(bitmap))
+            } catch (e: CancellationException) {
+                bitmap.recycle()
+                throw e
+            } catch (e: OutOfMemoryError) {
+                bitmap.recycle()
+                logFail(stage, "draw", index, candidate, t0, e)
+                return null
+            } catch (e: Exception) {
+                bitmap.recycle()
+                logFail(stage, "draw", index, candidate, t0, e)
+                return null
+            }
+            Log.d(
+                TAG,
+                "latex render ok stage=$stage idx=$index cand=${candidate.mode.name} " +
+                    "len=${candidate.source.length} ms=${SystemClock.elapsedRealtime() - t0}",
+            )
+            return LatexRenderResult.Single(bitmap)
+        }
+        return null
+    }
+
+    private fun logFail(
+        stage: String,
+        phase: String,
+        index: Int,
+        candidate: LatexCandidate,
+        startedAt: Long,
+        error: Throwable?,
+    ) {
+        Log.d(
+            TAG,
+            "latex render fail stage=$stage phase=$phase idx=$index " +
+                "err=${error?.javaClass?.simpleName ?: "-"} len=${candidate.source.length} " +
+                "ms=${SystemClock.elapsedRealtime() - startedAt}",
+        )
+    }
+
+    private fun logOk(stage: String, result: LatexRenderResult, attempts: Int, length: Int, startedAt: Long) {
+        val kind = if (result is LatexRenderResult.Single) "single" else "multi"
+        Log.d(
+            TAG,
+            "latex render ok stage=$stage kind=$kind attempts=$attempts len=$length " +
+                "ms=${SystemClock.elapsedRealtime() - startedAt}",
+        )
     }
 }
 
@@ -154,12 +325,11 @@ internal fun stripLatexLineGaps(source: String): String {
             }
             if (i < source.length && source[i] == '[') {
                 val close = source.indexOf(']', i)
-                // [4pt] / [1.5ex] / [-2pt]：只认「有数字、只有数字和单位字母」的短括号
-                if (close in (i + 2) until minOf(source.length, i + 12)) {
+                // [4pt] / [1.5ex] / [-2pt]：只认「数字 + 明确长度单位」的短括号；
+                // [x1] / [1x] / [2] 都不是长度，不能吞掉（否则 `\\[x1]` 会被误删）
+                if (close in (i + 2) until minOf(source.length, i + 16)) {
                     val body = source.substring(i + 1, close)
-                    val looksLikeGap = body.any { it.isDigit() } &&
-                        body.all { it.isDigit() || it.isLetter() || it == '.' || it == '-' || it == ' ' }
-                    if (looksLikeGap) {
+                    if (isLatexLengthGap(body)) {
                         i = close + 1
                         continue
                     }
@@ -193,9 +363,22 @@ internal fun stripBackslashBeforeUnicode(source: String): String {
     var i = 0
     while (i < source.length) {
         val c = source[i]
-        // 注意 `\\`（换行符）不会被误伤：两杠相连时下一个字符是 ASCII 的反斜杠
-        if (c == '\\' && i + 1 < source.length && source[i + 1].code > 127) {
-            i++ // 只丢反斜杠，符号本身留着
+        if (c == '\\' && i + 1 < source.length) {
+            val next = source[i + 1]
+            if (next == '\\') {
+                // 先整对消费 `\\`（换行符）：以前逐字符处理会在 `\\中文` 的第二个反斜杠处
+                // 把换行符后半截当成「反斜杠 + 非 ASCII」删掉，把换行误伤成单反斜杠
+                out.append("\\\\")
+                i += 2
+                continue
+            }
+            if (next.code > 127) {
+                i++ // 只丢反斜杠，符号本身留着
+                continue
+            }
+            // 普通命令/转义符整对复制，避免下一个字符再被当成命令起点
+            out.append(c).append(next)
+            i += 2
             continue
         }
         out.append(c)
@@ -336,7 +519,7 @@ private fun ZoomIcon(
  * [wideState] 传进来时会把「是不是超宽」写进去，由调用方决定提示画在哪里、能不能点。
  */
 @Composable
-fun LatexImage(
+internal fun LatexImage(
     latex: String,
     palette: DeckPalette,
     modifier: Modifier = Modifier,
@@ -344,118 +527,229 @@ fun LatexImage(
     panWhenWide: Boolean = false,
     fadeColor: Color = Color.Transparent,
     wideState: WideFormulaState? = null,
+    mode: LatexLayoutMode = if (panWhenWide) LatexLayoutMode.BLOCK else LatexLayoutMode.INLINE,
 ) {
     val density = LocalDensity.current
     val sizePx = with(density) { textSize.sp.toPx() }.toInt()
     val color = palette.ink.toArgbColor()
-    val source = remember(latex) { sanitizeLatex(latex) }
-
-    var bitmap by remember(source, sizePx, color) { mutableStateOf(LatexRenderer.peek(source, sizePx, color)) }
-    var failed by remember(source, sizePx, color) { mutableStateOf(false) }
-
-    LaunchedEffect(source, sizePx, color) {
-        if (bitmap != null) return@LaunchedEffect
-        val result = withContext(Dispatchers.Default) {
-            LatexRenderer.render(source, sizePx, color)
-        }
-        if (result == null) failed = true else bitmap = result
+    val request = remember(latex, sizePx, color, mode) {
+        LatexRequest(raw = latex, textSizePx = sizePx, color = color, mode = mode)
     }
 
-    when {
-        bitmap != null -> {
-            val image = bitmap!!.asImageBitmap()
-            if (!panWhenWide) {
+    var result by remember(request) { mutableStateOf(LatexRenderer.peek(request)) }
+    var failed by remember(request) { mutableStateOf(false) }
+
+    LaunchedEffect(request) {
+        if (result != null) return@LaunchedEffect
+        val rendered = withContext(Dispatchers.Default) {
+            LatexRenderer.render(request)
+        }
+        if (rendered == null) failed = true else result = rendered
+    }
+
+    when (val current = result) {
+        is LatexRenderResult.Single -> SingleLatexImage(
+            bitmap = current.bitmap,
+            latex = latex,
+            palette = palette,
+            modifier = modifier,
+            panWhenWide = panWhenWide,
+            fadeColor = fadeColor,
+            wideState = wideState,
+            density = density,
+        )
+
+        is LatexRenderResult.Multi -> MultiLatexImage(
+            parts = current.parts,
+            latex = latex,
+            palette = palette,
+            modifier = modifier,
+            panWhenWide = panWhenWide,
+            fadeColor = fadeColor,
+            wideState = wideState,
+            density = density,
+        )
+
+        null -> if (failed) {
+            Text(
+                text = demathForFallback(latex),
+                fontSize = 14.5.sp,
+                color = palette.ink,
+                modifier = modifier.padding(vertical = 2.dp),
+            )
+        } else {
+            Box(modifier = modifier.height(22.dp))
+        }
+    }
+}
+
+@Composable
+private fun SingleLatexImage(
+    bitmap: Bitmap,
+    latex: String,
+    palette: DeckPalette,
+    modifier: Modifier,
+    panWhenWide: Boolean,
+    fadeColor: Color,
+    wideState: WideFormulaState?,
+    density: androidx.compose.ui.unit.Density,
+) {
+    val image = bitmap.asImageBitmap()
+    if (!panWhenWide) {
+        Image(
+            bitmap = image,
+            contentDescription = latex,
+            contentScale = ContentScale.Fit,
+            // 不再用 wrapContentSize：那个会让位图突破父级约束（宽公式顶出表格单元格）。
+            // 交给 Image 按 intrinsic 尺寸测量、超宽时等比缩小，表格/段落都不会被撑破。
+            modifier = modifier,
+        )
+        return
+    }
+    BoxWithConstraints(
+        modifier = modifier.fillMaxWidth(),
+        contentAlignment = Alignment.Center,
+    ) {
+        // 位图是按 textSize(sp)×density 画的，这里原样换成 dp，就是「1:1 不缩放」
+        val wDp = with(density) { bitmap.width.toDp() }
+        val hDp = with(density) { bitmap.height.toDp() }
+        val ratio = if (wDp.value > 0f) hDp.value / wDp.value else 1f
+        // 按屏宽能缩到几成
+        val fitScale = if (wDp.value > 0f) maxWidth.value / wDp.value else 1f
+        // 渲染路径用「缩不下 18%」这个偏保守的门槛：只超一点的式子按屏宽
+        // 缩一缩还看得清，为它截掉右边反而浪费空间。
+        val needsExpand = wDp > maxWidth && fitScale < 0.82f
+        // 但「要不要提示能放大」不能跟它用同一个门槛。早先两处共用一个值，
+        // 于是比卡片宽一点点（1.0~1.2 倍）的式子既不提示、也点不动——
+        // 用户看着和别的卡片一模一样，点下去没反应，就是「有的好使有的不好使」。
+        // 现在只要超出可用宽度就提示，窄的虽不提示但也能点。
+        val overflow = wDp > maxWidth
+
+        SideEffect { wideState?.active = overflow }
+
+        when {
+            // 装得下就原尺寸居中放
+            !needsExpand && wDp <= maxWidth -> Image(
+                bitmap = image,
+                contentDescription = latex,
+                contentScale = ContentScale.Fit,
+            )
+
+            !needsExpand -> Image(
+                bitmap = image,
+                contentDescription = latex,
+                contentScale = ContentScale.Fit,
+                modifier = Modifier.size(maxWidth, (maxWidth.value * ratio).dp),
+            )
+
+            // 超宽：按 1:1 画、右边裁掉一截（右侧渐隐），点一下开全屏看。
+            // 这里再也不放 horizontalScroll——列表里那一层纵向滚动会把它抢掉。
+            else -> Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(hDp)
+                    .clipToBounds()
+                    .endFade(fadeColor),
+            ) {
                 Image(
                     bitmap = image,
                     contentDescription = latex,
                     contentScale = ContentScale.Fit,
-                    // 不再用 wrapContentSize：那个会让位图突破父级约束（宽公式顶出表格单元格）。
-                    // 交给 Image 按 intrinsic 尺寸测量、超宽时等比缩小，表格/段落都不会被撑破。
-                    modifier = modifier,
+                    modifier = Modifier.size(wDp, hDp),
                 )
-            } else {
-                BoxWithConstraints(
-                    modifier = modifier.fillMaxWidth(),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    // 位图是按 textSize(sp)×density 画的，这里原样换成 dp，就是「1:1 不缩放」
-                    val wDp = with(density) { bitmap!!.width.toDp() }
-                    val hDp = with(density) { bitmap!!.height.toDp() }
-                    val ratio = if (wDp.value > 0f) hDp.value / wDp.value else 1f
-                    // 按屏宽能缩到几成
-                    val fitScale = if (wDp.value > 0f) maxWidth.value / wDp.value else 1f
-                    // 渲染路径用「缩不下 18%」这个偏保守的门槛：只超一点的式子按屏宽
-                    // 缩一缩还看得清，为它截掉右边反而浪费空间。
-                    val needsExpand = wDp > maxWidth && fitScale < 0.82f
-                    // 但「要不要提示能放大」不能跟它用同一个门槛。早先两处共用一个值，
-                    // 于是比卡片宽一点点（1.0~1.2 倍）的式子既不提示、也点不动——
-                    // 用户看着和别的卡片一模一样，点下去没反应，就是「有的好使有的不好使」。
-                    // 现在只要超出可用宽度就提示，窄的虽不提示但也能点。
-                    val overflow = wDp > maxWidth
-
-                    SideEffect { wideState?.active = overflow }
-
-                    when {
-                        // 装得下就原尺寸居中放
-                        !needsExpand && wDp <= maxWidth -> Image(
-                            bitmap = image,
-                            contentDescription = latex,
-                            contentScale = ContentScale.Fit,
-                        )
-
-                        !needsExpand -> Image(
-                            bitmap = image,
-                            contentDescription = latex,
-                            contentScale = ContentScale.Fit,
-                            modifier = Modifier.size(maxWidth, (maxWidth.value * ratio).dp),
-                        )
-
-                        // 超宽：按 1:1 画、右边裁掉一截（右侧渐隐），点一下开全屏看。
-                        // 这里再也不放 horizontalScroll——列表里那一层纵向滚动会把它抢掉。
-                        else -> Box(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(hDp)
-                                .clipToBounds()
-                                .drawWithContent {
-                                    drawContent()
-                                    if (fadeColor.alpha > 0f) {
-                                        val w = fadeWidth.toPx()
-                                        // 末端画到完全不透明：只到 0.92 的话裁切线那里还留着
-                                        // 一层 8% 的墨迹，看着仍然像被硬切了一刀
-                                        val fade = fadeColor.copy(alpha = 1f)
-                                        drawRect(
-                                            brush = Brush.horizontalGradient(
-                                                listOf(Color.Transparent, fade),
-                                                startX = size.width - w,
-                                                endX = size.width,
-                                            ),
-                                            topLeft = Offset(size.width - w, 0f),
-                                            size = Size(w, size.height),
-                                        )
-                                    }
-                                },
-                        ) {
-                            Image(
-                                bitmap = image,
-                                contentDescription = latex,
-                                contentScale = ContentScale.Fit,
-                                modifier = Modifier.size(wDp, hDp),
-                            )
-                        }
-                    }
-                }
             }
         }
+    }
+}
 
-        failed -> Text(
-            text = demathForFallback(latex),
-            fontSize = 14.5.sp,
-            color = palette.ink,
-            modifier = modifier.padding(vertical = 2.dp),
+/** 拆行结果：能画的独立行原位图、坏行原样文本，避免一行坏拖垮整块。 */
+@Composable
+private fun MultiLatexImage(
+    parts: List<LatexLinePart>,
+    latex: String,
+    palette: DeckPalette,
+    modifier: Modifier,
+    panWhenWide: Boolean,
+    fadeColor: Color,
+    wideState: WideFormulaState?,
+    density: androidx.compose.ui.unit.Density,
+) {
+    if (!panWhenWide) {
+        Column(modifier = modifier, horizontalAlignment = Alignment.CenterHorizontally) {
+            LineParts(parts, latex, palette, density, expand = false)
+        }
+        return
+    }
+    BoxWithConstraints(
+        modifier = modifier.fillMaxWidth(),
+        contentAlignment = Alignment.Center,
+    ) {
+        val maxW = parts.filterIsInstance<LatexLinePart.Image>()
+            .maxOfOrNull { with(density) { it.bitmap.width.toDp() } } ?: 0.dp
+        val fitScale = if (maxW.value > 0f) maxWidth.value / maxW.value else 1f
+        val needsExpand = maxW > maxWidth && fitScale < 0.82f
+        val overflow = maxW > maxWidth
+        SideEffect { wideState?.active = overflow }
+        Column(
+            modifier = if (needsExpand) {
+                Modifier.fillMaxWidth().clipToBounds().endFade(fadeColor)
+            } else {
+                Modifier
+            },
+            horizontalAlignment = if (needsExpand) Alignment.Start else Alignment.CenterHorizontally,
+        ) {
+            LineParts(parts, latex, palette, density, expand = needsExpand)
+        }
+    }
+}
+
+@Composable
+private fun LineParts(
+    parts: List<LatexLinePart>,
+    latex: String,
+    palette: DeckPalette,
+    density: androidx.compose.ui.unit.Density,
+    expand: Boolean,
+) {
+    parts.forEach { part ->
+        when (part) {
+            is LatexLinePart.Image -> {
+                val wDp = with(density) { part.bitmap.width.toDp() }
+                val hDp = with(density) { part.bitmap.height.toDp() }
+                Image(
+                    bitmap = part.bitmap.asImageBitmap(),
+                    contentDescription = latex,
+                    contentScale = ContentScale.Fit,
+                    modifier = if (expand) Modifier.size(wDp, hDp) else Modifier,
+                )
+            }
+
+            is LatexLinePart.Fallback -> Text(
+                text = part.text,
+                fontSize = 14.5.sp,
+                color = palette.ink,
+                modifier = Modifier.padding(vertical = 2.dp),
+            )
+        }
+    }
+}
+
+private fun Modifier.endFade(fadeColor: Color): Modifier = drawWithContent {
+    drawContent()
+    if (fadeColor.alpha > 0f) {
+        val w = fadeWidth.toPx()
+        // 末端画到完全不透明：只到 0.92 的话裁切线那里还留着
+        // 一层 8% 的墨迹，看着仍然像被硬切了一刀
+        val fade = fadeColor.copy(alpha = 1f)
+        drawRect(
+            brush = Brush.horizontalGradient(
+                listOf(Color.Transparent, fade),
+                startX = size.width - w,
+                endX = size.width,
+            ),
+            topLeft = Offset(size.width - w, 0f),
+            size = Size(w, size.height),
         )
-
-        else -> Box(modifier = modifier.height(22.dp))
     }
 }
 

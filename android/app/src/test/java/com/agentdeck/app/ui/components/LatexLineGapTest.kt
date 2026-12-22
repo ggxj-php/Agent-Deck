@@ -39,7 +39,16 @@ class LatexLineGapTest {
 
     @Test
     fun leavesNonLengthBracketAlone() {
-        val src = """a\\[x]b"""
-        assertEquals(src, stripLatexLineGaps(src))
+        // `[x1]` 以前被宽松判断当成「有数字 + 字母」吞掉；只有明确长度单位才算间距
+        assertEquals("""a\\[x]b""", stripLatexLineGaps("""a\\[x]b"""))
+        assertEquals("""a\\[x1]b""", stripLatexLineGaps("""a\\[x1]b"""))
+        assertEquals("""a\\[1x]b""", stripLatexLineGaps("""a\\[1x]b"""))
+        assertEquals("""a\\[2]b""", stripLatexLineGaps("""a\\[2]b"""))
+    }
+
+    @Test
+    fun dropsSignedAndSpacedLengths() {
+        assertEquals("""a\\b""", stripLatexLineGaps("""a\\[-2pt]b"""))
+        assertEquals("""a\\b""", stripLatexLineGaps("""a\\[10 mu]b"""))
     }
 }

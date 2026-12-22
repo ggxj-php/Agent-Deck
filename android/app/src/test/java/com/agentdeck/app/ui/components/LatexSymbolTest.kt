@@ -36,6 +36,16 @@ class LatexSymbolTest {
     }
 
     @Test
+    fun pairedBackslashBeforeUnicodeKeepsLineBreak() {
+        // 逐字符处理会在第二个反斜杠处把 `\\中文` 误删成 `\中文`；先成对消费 `\\`
+        assertEquals("""\\中文""", stripBackslashBeforeUnicode("""\\中文"""))
+        assertEquals("""a\\中文b""", stripBackslashBeforeUnicode("""a\\中文b"""))
+        // `\\` 之后单独一个 `\⟕` 仍然只丢多余的反斜杠
+        assertEquals("""\\⟕""", stripBackslashBeforeUnicode("""\\\⟕"""))
+        assertEquals("""\\⟕⟖""", stripBackslashBeforeUnicode("""\\\⟕\⟖"""))
+    }
+
+    @Test
     fun realFormulaNoLongerCarriesBackslashSymbol() {
         val cleaned = sanitizeLatex(realFormula)
         // 关键：不再有「反斜杠 + 非 ASCII」，这是 JLaTeXMath 抛异常的唯一原因
