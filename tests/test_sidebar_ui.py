@@ -220,6 +220,7 @@ def _open_more(page):
 
 def test_切换会话清空待发附件并丢弃迟到的上传(make_page):
     page, _ = make_page()
+    page.wait_for_load_state('networkidle')
     page.evaluate(
         """() => {
           pendingImages.push('data:image/png;base64,AA==');
@@ -228,8 +229,11 @@ def test_切换会话清空待发附件并丢弃迟到的上传(make_page):
     )
     expect(page.locator('#attach-bar')).to_be_visible()
     _open_sidebar(page)
-    page.locator('.side-item-title').nth(0).click()
-    page.wait_for_function("() => sessionId === 's0'")
+    with page.expect_response(lambda resp: '/api/sessions/s0/messages' in resp.url):
+        page.locator('.side-item-title').nth(0).click()
+    page.wait_for_function(
+        "() => sessionId === 's0' && pendingImages.length === 0"
+    )
     assert page.evaluate('() => pendingImages.length') == 0
     expect(page.locator('#attach-bar')).to_be_hidden()
 
@@ -252,8 +256,12 @@ def test_切换会话清空待发附件并丢弃迟到的上传(make_page):
     )
     page.wait_for_function('() => typeof window.__finishOldUpload === "function"')
     _open_sidebar(page)
-    page.locator('.side-item-title').nth(1).click()
-    page.wait_for_function("() => sessionId === 's1'")
+    with page.expect_response(lambda resp: '/api/sessions/s1/messages' in resp.url):
+        page.locator('.side-item-title').nth(1).click()
+    page.wait_for_function(
+        "() => sessionId === 's1' && pendingImages.length === 0"
+    )
+    page.wait_for_function('() => typeof window.__finishOldUpload === "function"')
     page.evaluate('() => window.__finishOldUpload()')
     page.wait_for_timeout(50)
     assert page.evaluate('() => pendingFiles.length') == 0
