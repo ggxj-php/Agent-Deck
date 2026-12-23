@@ -67,6 +67,7 @@ import com.agentdeck.app.data.DeckException
 import com.agentdeck.app.data.Persona
 import com.agentdeck.app.data.UploadedFile
 import com.agentdeck.app.ui.theme.DeckPalette
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -91,6 +92,10 @@ fun Composer(
     onStop: () -> Unit,
 ) {
     var text by rememberSaveable { mutableStateOf("") }
+    // 外层按 currentSessionId 用 key() 重建本组件，切换会话时草稿状态整体销毁；
+    // draftVersion 再兜一层：发送清空草稿时自增，异步读图/上传返回后发现版本已过期
+    // 就丢弃结果，避免协程取消传播不及时把上一个会话的附件写回输入区。
+    var draftVersion by remember { mutableStateOf(0) }
     // 和网页端一样最多 6 张（后端 uploads.MAX_COUNT）
     var images by remember { mutableStateOf<List<String>>(emptyList()) }
     var preparing by remember { mutableStateOf(false) }
@@ -103,6 +108,7 @@ fun Composer(
 
     val imagePicker = rememberLauncherForActivityResult(ActivityResultContracts.GetMultipleContents()) { uris ->
         if (uris.isNullOrEmpty()) return@rememberLauncherForActivityResult
+        val version = draftVersion
         scope.launch {
             preparing = true
             val room = (IMAGE_MAX_COUNT - images.size).coerceAtLeast(0)
@@ -110,6 +116,8 @@ fun Composer(
             val added = withContext(Dispatchers.IO) {
                 uris.take(room).mapNotNull { uri -> toDataUrl(context, uri) }
             }
+            // 读图期间草稿已被清空/会话已切走：结果作废，不要写回输入区
+            if (version != draftVersion) return@launch
             preparing = false
             if (added.isEmpty()) {
                 fileError = "这张图读不出来，换一张试试"
@@ -126,26 +134,35 @@ fun Composer(
             fileError = "一条消息最多带 $MAX_FILES 个文件"
             return@rememberLauncherForActivityResult
         }
+        val version = draftVersion
         scope.launch {
             uploading = true
             fileError = if (uris.size > room) "一条消息最多带 $MAX_FILES 个文件，多的没放进来" else null
             var failed = 0
             for (uri in uris.take(room)) {
                 val picked = withContext(Dispatchers.IO) { readAsDataUrl(context, uri) }
+                if (version != draftVersion) return@launch
                 if (picked == null) {
                     failed++
                     continue
                 }
                 try {
                     val uploaded = DeckApp.instance.api.uploadFile(picked.name, picked.dataUrl)
+                    // 上传是阻塞请求，取消传播可能晚到：返回时再核对一次草稿版本，
+                    // 旧会话的上传结果不能追加到新会话的 files
+                    if (version != draftVersion) return@launch
                     files = files + uploaded
+                } catch (cancel: CancellationException) {
+                    throw cancel
                 } catch (error: Exception) {
+                    if (version != draftVersion) return@launch
                     failed++
                     if (fileError == null) {
                         fileError = if (error is DeckException) error.message else "上传失败：${error.message}"
                     }
                 }
             }
+            if (version != draftVersion) return@launch
             if (failed > 0 && fileError == null) {
                 fileError = "$failed 个文件没传上去（读不出来或超过 20MB）"
             }
@@ -168,7 +185,8 @@ fun Composer(
                 .background(palette.line),
         )
 
-        if (images.isNotEmpty() || preparing || files.isNotEmpty() || uploading) {
+        // 只有错误、没有附件时也要把错误提示显示出来（比如选了超 20MB 的文件）
+        if (images.isNotEmpty() || preparing || files.isNotEmpty() || uploading || fileError != null) {
             Column(
                 modifier = Modifier.padding(start = 12.dp, end = 12.dp, top = 9.dp),
             ) {
@@ -421,6 +439,8 @@ fun Composer(
                         images = emptyList()
                         files = emptyList()
                         fileError = null
+                        // 草稿已发出：让还在半路的读图/上传结果作废
+                        draftVersion++
                     }
                 },
                 enabled = busy || canSend,

@@ -775,9 +775,12 @@ class ChatViewModel(private val api: DeckApi) : ViewModel() {
         val message = text.trim()
         if (message.isEmpty() && images.isEmpty() && files.isEmpty()) return
         val useThinking = thinking && _state.value.thinking
+        // 发送时固定捕获目标会话：之后切换/新建会话不能把这条消息改投到别的会话。
+        // 只有当前还没有会话（首次发送）时才在协程里自动建一个。
+        val targetSessionId = _state.value.currentSessionId
 
         sendJob = viewModelScope.launch {
-            val sessionId = ensureSession() ?: return@launch
+            val sessionId = targetSessionId ?: ensureSession() ?: return@launch
             // 先挂前台服务再发请求：切到别的应用、锁屏都别让这条流断掉
             ChatForeground.start(DeckApp.instance, sessionId)
             stopping = false

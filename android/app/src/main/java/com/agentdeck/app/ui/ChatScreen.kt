@@ -78,6 +78,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -286,13 +287,18 @@ fun ChatScreen(state: ChatUiState, viewModel: ChatViewModel) {
                         .imePadding(),
                 ) {
                     ContextBar(state, palette)
-                    Composer(
-                        busy = state.busy,
-                        persona = state.persona,
-                        palette = palette,
-                        onSend = { text, images, files -> viewModel.send(text, images, files) },
-                        onStop = viewModel::stop,
-                    )
+                    // 切换会话、新建会话、删除当前会话都会改 currentSessionId。
+                    // 用会话 id 当组合键重建 Composer，把上一个会话的图片、文件、
+                    // 上传中的附件和输入框文字一起销毁，避免旧附件被发给新会话。
+                    key(state.currentSessionId) {
+                        Composer(
+                            busy = state.busy,
+                            persona = state.persona,
+                            palette = palette,
+                            onSend = { text, images, files -> viewModel.send(text, images, files) },
+                            onStop = viewModel::stop,
+                        )
+                    }
                 }
             },
         ) { padding ->
