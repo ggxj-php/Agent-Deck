@@ -16,7 +16,10 @@ MB = 1024 * 1024
 
 @pytest.fixture(autouse=True)
 def isolated(tmp_path, monkeypatch):
-    monkeypatch.setattr(uploads, "upload_dir", lambda owner=None: str(tmp_path / "uploads"))
+    # 本组使用无身份维护入口，不继承其他测试线程遗留的用户或会话。
+    monkeypatch.setattr(uploads.sandbox, 'current_owner', lambda: None)
+    monkeypatch.setattr(uploads.sandbox, 'current_session', lambda: None)
+    monkeypatch.setattr(uploads, "upload_dir", lambda owner=None, **kw: str(tmp_path / "uploads"))
     monkeypatch.setattr(uploads, "INDEX_PATH", str(tmp_path / "index.json"))
     return tmp_path
 
@@ -176,7 +179,7 @@ def test_上传目录是链接就跳过(isolated, monkeypatch):
     os.utime(stored, (old, old))
     link = isolated / "linked_uploads"
     os.symlink(str(real), str(link))
-    monkeypatch.setattr(uploads, "upload_dir", lambda owner=None: str(link))
+    monkeypatch.setattr(uploads, "upload_dir", lambda owner=None, **kw: str(link))
     _write_index({"big": {"file": "big.bin", "ts": old, "owner": None, "kind": "file"}})
 
     assert uploads.sweep() == 0

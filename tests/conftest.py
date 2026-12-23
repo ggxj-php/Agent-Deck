@@ -19,6 +19,13 @@ if ROOT not in sys.path:
 PNG_THREAD_TIMEOUT = 180.0
 
 
+@pytest.fixture
+def local_diagram_mode(monkeypatch):
+    """绘图模型单测模拟本地 CLI，不继承 CI 服务环境；隔离路径由 test_isolated_diagram 单测。"""
+    monkeypatch.delenv("INVOCATION_ID", raising=False)
+    monkeypatch.delenv("TAFFY_EXEC_MODE", raising=False)
+
+
 def _png_threads():
     """只挑本项目 render 起的 png-<id> 截图线程，别的线程一概不管。"""
     return [t for t in threading.enumerate() if t.name.startswith("png-")]

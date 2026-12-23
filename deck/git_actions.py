@@ -321,7 +321,8 @@ def origin_record_path(owner, path):
     root = remote_store_root()
     if not root:
         raise ActionDenied("Git 远端登记目录配置不合法或不可用")
-    digest = hashlib.sha256(("%d\x00%s" % (owner, path)).encode("utf-8")).hexdigest()
+    key = git_store._project_path(path)
+    digest = hashlib.sha256(("%d\x00%s" % (owner, key)).encode("utf-8")).hexdigest()
     return os.path.join(root, str(owner), digest + ".json")
 
 

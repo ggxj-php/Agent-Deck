@@ -438,12 +438,13 @@ def artifact_screenshot(aid: str, html_text: str):
         return None
 
 
-def save_artifact(aid: str, save_path: str, owner=None):
+def save_artifact(aid: str, save_path: str, owner=None, session_id=None):
     """把已渲染的产物复制/转换成 workspace 文件。
 
     支持 .png / .svg / .html / .pdf；路径必须是 workspace 内相对路径。
     PDF 用 PNG 栅格图生成，保证和聊天卡片视觉一致（文字不会因缺字体断行）。
     """
+    from .. import sandbox
     from ..sandbox import safe_path, user_workspace
 
     path = str(save_path or "").strip()
@@ -455,8 +456,11 @@ def save_artifact(aid: str, save_path: str, owner=None):
         path += ext
     if ext not in (".png", ".svg", ".html", ".pdf"):
         raise ValueError("save_path 只支持 .png / .svg / .html / .pdf")
+    if session_id is None:
+        session_id = sandbox.current_session()
+    session = "" if session_id is None else str(session_id)
     # save_path 是模型可控的写目标：不能写共享技能目录，也不能借 owner=None 逃逸。
-    full = safe_path(path, owner=owner, write=True)
+    full = safe_path(path, owner=owner, write=True, session_id=session)
     os.makedirs(os.path.dirname(full), exist_ok=True)
     item = get_artifact(aid)
     if not item:
@@ -487,7 +491,7 @@ def save_artifact(aid: str, save_path: str, owner=None):
             bg.paste(img, mask=img.getchannel("A"))
             bg.save(full, "PDF", resolution=150.0)
     try:
-        rel = os.path.relpath(full, user_workspace(owner))
+        rel = os.path.relpath(full, user_workspace(owner, session_id=session))
     except Exception:  # noqa: BLE001
         rel = path
     return {"saved_path": rel, "saved_bytes": os.path.getsize(full),

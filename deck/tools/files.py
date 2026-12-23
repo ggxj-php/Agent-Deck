@@ -89,8 +89,8 @@ SPECS = [
 
 def list_files(path: str = ".") -> str:
     """列出工作区某个目录下的内容"""
-    # browser/ 现在由 sandbox.safe_path 统一映射到本人的 browser/<uid>/，
-    # 这里不再手工拼前缀（以前会拼成 browser/browser，读不到东西）。
+    # browser/ 由 sandbox.safe_path 统一映射：有会话落在会话根内的 browser/，
+    # 无会话保留本人旧 browser/<uid>/。这里不再手工拼前缀。
     full = safe_path(path)
     if not os.path.isdir(full):
         return f"错误：{path} 不是目录"

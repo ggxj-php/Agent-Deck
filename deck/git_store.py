@@ -32,6 +32,7 @@ import stat
 import time
 import uuid
 
+from . import sandbox
 from .config import PROJECT_ROOT
 
 # 恢复时写回的固定最小 core；不保存用户 config（尤其 remote url / include）。
@@ -108,6 +109,11 @@ def _owner_segment(owner):
     return str(owner)
 
 
+def _session_key(path, sid):
+    # 仅用于索引和哈希，不是磁盘路径。NUL 不能出现在历史项目名中。
+    return f"\0{sid}\0/{path}" if sid else path
+
+
 def _project_path(path):
     """登记用的项目相对路径：posix 风格、无歧义、不能越界。"""
     if not isinstance(path, str) or not path or len(path) > 512:
@@ -121,7 +127,7 @@ def _project_path(path):
         raise ValueError("项目路径不合法")
     if any(ord(ch) < 0x20 for ch in path):
         raise ValueError("项目路径不合法")
-    return path
+    return _session_key(path, sandbox.current_session())
 
 
 def _tracked_path(rel):
@@ -660,7 +666,12 @@ def is_tracked(workspace, full):
     owner_dir = os.path.join(root, owner_seg)
     if status == "error":
         return os.path.isdir(owner_dir) and not os.path.islink(owner_dir)
-    rest = "/".join(parts[2:])
+    if len(parts) >= 5 and parts[2] == 'sessions':
+        rest = _session_key('/'.join(parts[4:]), parts[3])
+    elif parts[2] == 'standalone':
+        rest = '/'.join(parts[3:])
+    else:
+        rest = '/'.join(parts[2:])
     corrupt = False
     for project, entry in index["repos"].items():
         if not isinstance(project, str) or not _valid_entry(project, entry):

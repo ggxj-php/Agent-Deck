@@ -226,7 +226,7 @@ def _store_head(project=PROJECT):
     root = pathlib.Path(git_store.store_root())
     index = json.loads(
         (root / str(ADMIN_ID) / "index.json").read_text(encoding="utf-8"))
-    entry = index["repos"][project]
+    entry = index["repos"][git_store._session_key(project, SESSION_ID)]
     version = root / str(ADMIN_ID) / entry["id"] / entry["dir"]
     ref = version / "refs" / "heads" / BRANCH
     if ref.is_file():
@@ -362,7 +362,7 @@ def _first_push_command(body):
 def test_restore_需真实审批_错误会话不能决定_内容变更后必须重批():
     """restore 绑定身份 / 会话 / HEAD / 文件内容，批准一次性且内容变化即失效。"""
     _need_isolation()
-    root = pathlib.Path(sandbox.user_workspace(ADMIN_ID))
+    root = pathlib.Path(sandbox.user_workspace(ADMIN_ID, session_id=SESSION_ID))
     project = root / PROJECT
     project.mkdir()
     hello = project / "hello.txt"
@@ -423,7 +423,7 @@ def test_restore_需真实审批_错误会话不能决定_内容变更后必须�
 def test_管理员remote_pull_push_经真实回环桥与GitBroker(monkeypatch):
     """remote 确认绑定 origin；pull/push 批准前不 POST，批准后真实 Git 只 POST 一次。"""
     _need_isolation()
-    root = pathlib.Path(sandbox.user_workspace(ADMIN_ID))
+    root = pathlib.Path(sandbox.user_workspace(ADMIN_ID, session_id=SESSION_ID))
     project = root / PROJECT
     project.mkdir()
     hello = project / "hello.txt"

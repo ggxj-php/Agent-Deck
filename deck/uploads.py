@@ -14,14 +14,34 @@
    不在服务器上无限堆积大文件。
 
 校验仍然只认魔术字节 + 解码重编码（洗 polyglot、剥 EXIF）。
+
+会话隔离（2026-12-23）：普通图片/附件按 sandbox 的 owner+session 落到
+`users/<uid>/sessions/<sid>/uploads/`（无会话则 `users/<uid>/standalone/uploads/`）。
+网页上传的普通附件先在 `.cache/upload_staging/` 暂存（索引带 `staging: True`），
+聊天验证会话归属后由 `bind_file(fid, owner, session_id)` 原子绑定；同用户同会话
+重发是幂等的，别的会话/账号或旧记录一律拒绝。
+
+索引 `.cache/upload_index.json` 每条记录的格式：
+
+    {file, owner, session, kind, ts, size, ...}
+    - file: 单个文件名；owner: 用户 id；session: 会话 id，或 null 表示 standalone；
+      **没有 session 键** 表示尚未核实的旧记录（只能按旧 owner 规则读，不参与绑定）。
+    - kind: "file" 或 "image"；普通附件另有 name / ext，图片另有 mime。
+    - staging: 仅暂存中的普通附件为 True（无 session 键，所有工具/读取都看不到）。
+
+迁移时：可靠记录把原件复制到对应 session 的 uploads 并补上 `session`（没有
+会话归属就不要复制/不要补键）；冲突或无法核实的保持原样、不覆盖任何现有文件。
 """
 import base64
 import binascii
+import contextlib
 import json
 import os
 import re
 import secrets
+import shutil
 import stat
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 
@@ -29,11 +49,32 @@ from . import sandbox
 from .cleanup import MIN_SWEEP_BYTES
 from .config import PROJECT_ROOT
 
+try:
+    import fcntl
+except ImportError:                 # Windows
+    fcntl = None
 
-def upload_dir(owner=None):
-    """每个用户自己的 uploads 目录；owner 不传时取当前工具上下文。"""
-    return os.path.join(sandbox.user_workspace(owner), "uploads")
+
+_UNSET = object()
+
+
+def upload_dir(owner=None, *, session_id=_UNSET):
+    """当前身份自己的 uploads 目录。
+
+    owner / session_id 不传时取当前线程身份（sandbox 的 owner / session）。
+    显式 session_id=None 表示无会话兼容根（standalone）；显式给了别的 owner
+    时不会继承线程里另一个 owner 的会话。
+    """
+    eff_owner, eff_session = _caller(owner, session_id)
+    return os.path.join(
+        sandbox.user_workspace(eff_owner, session_id=eff_session or ""), "uploads"
+    )
+
+
 INDEX_PATH = os.path.join(PROJECT_ROOT, ".cache", "upload_index.json")
+# 网页上传的普通附件先落在这里：它在 workspace 之外，文件工具按相对/绝对路径
+# 都够不到；聊天鉴权后由 bind_file 搬进 users/<uid>/sessions/<sid>/uploads。
+STAGING_DIR = os.path.join(PROJECT_ROOT, ".cache", "upload_staging")
 
 MAX_BYTES = 4 * 1024 * 1024
 MAX_COUNT = 6
@@ -52,6 +93,111 @@ _SIGNATURES = (
 _DATA_URL = re.compile(r"^data:image/[a-zA-Z0-9.+-]{1,20};base64,(.+)$", re.S)
 # 普通附件：不限定 MIME，只要是 data:<mime>;base64,<...>
 _ANY_DATA_URL = re.compile(r"^data:[^,]{1,80};base64,(.+)$", re.S)
+
+_INDEX_LOCK = threading.RLock()
+
+
+def _same_owner(a, b):
+    if a is None or b is None or isinstance(a, bool) or isinstance(b, bool):
+        return False
+    try:
+        return int(a) == int(b)
+    except (TypeError, ValueError):
+        return str(a) == str(b)
+
+
+def _same_session(a, b):
+    if a is None or b is None:
+        return a is None and b is None
+    return str(a) == str(b)
+
+
+def _caller(owner=None, session_id=_UNSET):
+    """归一出调用者的 (owner, session)。
+
+    owner 不传用线程 owner；session 不传用线程 session，但显式指定了别的 owner
+    时不会把线程里那一位用户的会话带过去（退回无会话 standalone）。
+    """
+    thread_owner = sandbox.current_owner()
+    eff_owner = thread_owner if owner is None else owner
+    if session_id is not _UNSET:
+        eff_session = session_id
+    elif owner is None or _same_owner(owner, thread_owner):
+        eff_session = sandbox.current_session()
+    else:
+        eff_session = None
+    return eff_owner, eff_session
+
+
+def _staging_dir():
+    if os.path.islink(STAGING_DIR):
+        raise ValueError("上传暂存目录是链接，拒绝使用")
+    os.makedirs(STAGING_DIR, exist_ok=True)
+    if os.path.islink(STAGING_DIR):
+        raise ValueError("上传暂存目录是链接，拒绝使用")
+    return STAGING_DIR
+
+
+def _record_upload_dir(item):
+    """索引记录对应的物理目录：暂存 / 已绑定会话 / 旧无会话兼容根。"""
+    if item.get("staging") is True:
+        return _staging_dir()
+    if "session" in item:
+        return upload_dir(item.get("owner"), session_id=item.get("session"))
+    # 旧图片仅供已登录的本人在历史消息中查看，不向任何会话挂载。
+    if item.get('owner') is not None:
+        return os.path.join(sandbox.user_container(item['owner']), 'uploads')
+    return upload_dir(item.get("owner"), session_id=None)
+
+
+@contextlib.contextmanager
+def _index_guard():
+    """索引读改写串行化：进程内用 RLock，多进程用索引旁的 flock。"""
+    with _INDEX_LOCK:
+        os.makedirs(os.path.dirname(INDEX_PATH) or '.', exist_ok=True)
+        with open(INDEX_PATH + '.lock', 'a+') as fh:
+            if fcntl is not None:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+            yield
+
+
+def _visible(item, owner=None, session_id=_UNSET, *, account_wide=False):
+    """这条索引记录对当前调用者是否可见。
+
+    - 暂存记录对所有工具/读取入口都不可见；
+    - 带 session 字段的记录（含显式 None=standalone）必须 owner 一致，且默认
+      还要 session 一致；account_wide 只放开同账号的会话差别；
+    - 没有 session 字段的旧记录仅供已登录本人展示，不向工具开放。
+    """
+    if not isinstance(item, dict):
+        return False
+    if item.get("staging") is True:
+        return False
+    eff_owner, eff_session = _caller(owner, session_id)
+    if "session" in item:
+        if item.get("owner") is None:
+            # 无身份的维护脚本/单测留下的无主记录：只有同样无身份才可读
+            if eff_owner is not None:
+                return False
+        elif not _same_owner(item.get("owner"), eff_owner):
+            return False
+        if account_wide:
+            return True
+        return _same_session(item.get("session"), eff_session)
+    if not eff_session and sandbox.current_owner() is None and not sandbox.current_session():
+        return item.get('owner') == eff_owner  # 离线维护查询
+    return account_wide and eff_owner is not None and _same_owner(item.get('owner'), eff_owner)
+
+
+def _file_public(fid, item):
+    fname = item.get("file")
+    return {
+        "id": str(fid),
+        "path": f"uploads/{fname}",
+        "name": item.get("name") or fname,
+        "size": int(item.get("size") or 0),
+        "ext": item.get("ext") or "",
+    }
 
 
 # ---------------- 校验 / 归一化 ----------------
@@ -146,8 +292,9 @@ def _save_index(index):
         with open(tmp, "w", encoding="utf-8") as fh:
             json.dump(index, fh, ensure_ascii=False)
         os.replace(tmp, INDEX_PATH)
+        return True
     except OSError:
-        pass
+        return False
 
 
 def owner_of(aid):
@@ -172,16 +319,29 @@ def sweep(ttl=TTL_SECONDS):
     索引里有、盘上已经没有的那条顺手清掉（孤儿索引）；只有「文件不存在」才动索引，
     读不动（权限之类）先跳过，免得把还好端端的小文件索引误删。
     文件名不是单个文件名、或用户上传目录本身是符号链接的条目也跳过——不跟链接走。
+    目录按记录自己的 owner/session（或暂存区）解析，不依赖后台线程身份。
     """
+    with _index_guard():
+        return _sweep(ttl)
+
+
+def _sweep(ttl=TTL_SECONDS):
     now = time.time()
     index = _load_index()
     removed = 0
     for aid, item in list(index.items()):
         if not isinstance(item, dict):
             continue                        # 条目坏了，不碰
+        if 'session' not in item and not item.get('staging') and item.get('owner') is not None:
+            continue  # 未知归属的历史原件和索引均保留
         fname = _safe_name(item.get("file"))
-        udir = upload_dir(item.get("owner"))
-        if not fname or os.path.islink(udir):
+        if not fname:
+            continue
+        try:
+            udir = _record_upload_dir(item)
+        except (ValueError, OSError):
+            continue
+        if os.path.islink(udir):
             continue
         path = os.path.join(udir, fname)
         try:
@@ -236,8 +396,22 @@ def _clean_filename(name):
     return (stem[:keep] + ext) or "file"
 
 
-def save_file(name, data_url, owner=None):
-    """保存一个用户上传的普通文件（base64 data URL）。返回 (info, error)。"""
+def _write_new_file(path, data):
+    """新建一个普通文件并写入；不跟随/不覆盖已有路径（含链接）。"""
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(path, flags, 0o666)
+    with os.fdopen(fd, "wb") as fh:
+        fh.write(data)
+
+
+def save_file(name, data_url, owner=None, *, staging=False, session_id=_UNSET):
+    """保存一个用户上传的普通文件（base64 data URL）。返回 (info, error)。
+
+    staging=True：先落进工具不可见的暂存区，索引带 ``staging: True``（不绑定
+    会话、没有 session 字段）。网页上传走这里，聊天鉴权后再由 bind_file 绑定。
+    staging=False：保留旧的直接落盘接口（无会话单测/非 web 调用），按当前身份
+    （显式或线程 owner/session，无会话即 standalone）写进 uploads。
+    """
     raw_name = str(name or "")
     clean = _clean_filename(raw_name)
     ext = os.path.splitext(clean)[1].lower()
@@ -259,40 +433,166 @@ def save_file(name, data_url, owner=None):
     if not data:
         return None, "空文件"
 
-    sweep()
-    udir = upload_dir(owner)
-    os.makedirs(udir, exist_ok=True)
-    index = _load_index()
-    fid = secrets.token_hex(6)
-    stored = f"{fid}{ext}"
-    path = os.path.join(udir, stored)
-    with open(path, "wb") as fp:
-        fp.write(data)
-    index[fid] = {"file": stored, "ts": time.time(), "owner": owner,
-                  "kind": "file", "name": clean, "size": len(data), "ext": ext}
-    _save_index(index)
+    eff_owner, eff_session = _caller(owner, session_id)
+    if staging and eff_owner is None:
+        return None, "附件暂存需要登录身份"
+    with _index_guard():
+        _sweep()
+        if staging:
+            try:
+                udir = _staging_dir()
+            except (OSError, ValueError):
+                return None, "上传暂存目录不可用"
+        else:
+            udir = upload_dir(owner, session_id=session_id)
+        try:
+            os.makedirs(udir, exist_ok=True)
+        except OSError:
+            return None, "上传目录不可用"
+        if os.path.islink(udir):
+            return None, "上传目录是链接，拒绝写入"
+        index = _load_index()
+        fid = secrets.token_hex(6)
+        stored = f"{fid}{ext}"
+        path = os.path.join(udir, stored)
+        try:
+            _write_new_file(path, data)
+        except OSError:
+            return None, "文件存不下来"
+        if staging:
+            index[fid] = {"file": stored, "ts": time.time(), "owner": eff_owner,
+                          "kind": "file", "name": clean, "size": len(data),
+                          "ext": ext, "staging": True}
+        else:
+            index[fid] = {"file": stored, "ts": time.time(), "owner": eff_owner,
+                          "session": eff_session, "kind": "file", "name": clean,
+                          "size": len(data), "ext": ext}
+        if not _save_index(index):
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+            return None, "上传索引写入失败"
+    if staging:
+        # 保留旧客户端的相对路径字段；绑定前这里没有实际文件。
+        return {"id": fid, "path": f"uploads/{stored}", "name": clean, "size": len(data), "ext": ext,
+                "staged": True}, ""
     return {"id": fid, "path": f"uploads/{stored}", "name": clean,
             "size": len(data), "ext": ext}, ""
 
 
-def file_info(fid, owner=None):
-    """按 id 取已上传文件的信息（文件名 / 路径 / 大小），给别人拼标记用。"""
+def _copy_new_file(src, dst):
+    """把已确认是普通文件的暂存件复制到新文件（不跟链接，写完刷盘）。"""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(src, flags)
+    with os.fdopen(fd, "rb") as fin, open(dst, "xb") as fout:
+        shutil.copyfileobj(fin, fout)
+        fout.flush()
+        os.fsync(fout.fileno())
+
+
+def bind_file(fid, owner, session_id):
+    """把网页暂存的普通附件原子绑定到唯一 (owner, session)。
+
+    只接受索引里 owner 匹配、``staging: True`` 的暂存记录；旧记录（没有 staging
+    标记，或没有 session 的未知记录）不会在这里被迁移。绑定成功返回与 file_info
+    相同形状的 dict（含 ``uploads/<文件>`` 相对路径）。失败返回 None，不产生标记/
+    指令。同用户、同会话重复发送同一个 id 是幂等的；别的用户或别的会话一律 None。
+    """
+    fid = str(fid or "")
+    if not fid or owner is None:
+        return None
+    if not isinstance(session_id, str) or not session_id:
+        return None
+    try:
+        with _index_guard():
+            index = _load_index()
+            item = index.get(fid)
+            if not isinstance(item, dict) or item.get("kind") != "file":
+                return None
+            if item.get("owner") is None or not _same_owner(item.get("owner"), owner):
+                return None
+            if item.get("staging") is not True:
+                # 已绑定：只允许同一会话重复发送时继续使用；旧记录不触发迁移
+                if "session" in item and _same_session(item.get("session"), session_id):
+                    return _file_public(fid, item)
+                return None
+            fname = _safe_name(item.get("file"))
+            if not fname:
+                return None
+            src = os.path.join(_staging_dir(), fname)
+            try:
+                src_stat = os.lstat(src)
+            except OSError:
+                return None
+            if not stat.S_ISREG(src_stat.st_mode):
+                return None
+            try:
+                target_root = sandbox.user_workspace(owner, session_id=session_id)
+            except (ValueError, OSError):
+                return None
+            target_dir = os.path.join(target_root, "uploads")
+            try:
+                os.makedirs(target_dir, exist_ok=True)
+            except OSError:
+                return None
+            if os.path.islink(target_dir):
+                return None
+            dst = os.path.join(target_dir, fname)
+            tmp = dst + "." + secrets.token_hex(4) + ".part"
+            try:
+                _copy_new_file(src, tmp)
+                os.link(tmp, dst)  # 原子发布且绝不覆盖现有文件
+            except OSError:
+                return None
+            finally:
+                try:
+                    os.remove(tmp)
+                except OSError:
+                    pass
+            updated = dict(item)
+            updated["session"] = session_id
+            updated["staging"] = False
+            updated["bound_ts"] = time.time()
+            index[fid] = updated
+            if not _save_index(index):
+                try:
+                    os.remove(dst)
+                except OSError:
+                    pass
+                return None
+            try:
+                os.remove(src)
+            except OSError:
+                pass
+            return _file_public(fid, updated)
+    except (ValueError, OSError):
+        return None
+
+
+def file_info(fid, owner=None, *, session_id=_UNSET, account_wide=False):
+    """按 id 取已上传文件的信息（文件名 / 路径 / 大小），给别人拼标记用。
+
+    暂存中的文件不可见；带 session 的记录默认必须会话一致，显式
+    ``account_wide=True`` 才只按同账号校验（服务端已鉴权的展示入口）。
+    """
     item = _load_index().get(str(fid or ""))
     if not item or item.get("kind") != "file":
         return None
-    if owner is not None and item.get("owner") is not None and int(item["owner"]) != int(owner):
+    if not _safe_name(item.get("file")):
         return None
-    return {"id": str(fid), "path": f"uploads/{item.get('file')}",
-            "name": item.get("name") or item.get("file"),
-            "size": int(item.get("size") or 0), "ext": item.get("ext") or ""}
+    if not _visible(item, owner, session_id, account_wide=account_wide):
+        return None
+    return _file_public(fid, item)
 
 
 # ---------------- 存 / 取 ----------------
 
-def save(data_urls, owner=None):
+def save(data_urls, owner=None, *, session_id=_UNSET):
     """校验并落盘。返回 (refs, notes)。
 
     refs 里每项：{"id", "path"（相对 workspace）, "mime"}
+    默认按线程上下文（owner + session）落盘；显式给了 session_id 时以它为准。
     """
     urls = [u for u in (data_urls or []) if isinstance(u, str) and u.strip()]
     if not urls:
@@ -300,54 +600,89 @@ def save(data_urls, owner=None):
     if len(urls) > MAX_COUNT:
         urls = urls[:MAX_COUNT]
 
-    sweep()
-    udir = upload_dir(owner)
-    os.makedirs(udir, exist_ok=True)
-    index = _load_index()
-    refs, notes = [], []
-
-    for number, url in enumerate(urls, 1):
-        data, why = _decode(url)
-        if data is None:
-            notes.append(f"第 {number} 张被拒：{why}")
-            continue
-        if not _sniff(data):
-            notes.append(f"第 {number} 张被拒：不是真图片（魔术字节对不上）")
-            continue
-        clean, ext, why = _normalize(data)
-        if clean is None:
-            notes.append(f"第 {number} 张被拒：{why}")
-            continue
-
-        aid = secrets.token_hex(6)
-        fname = aid + "." + ext
-        full = os.path.join(udir, fname)
+    eff_owner, eff_session = _caller(owner, session_id)
+    with _index_guard():
+        _sweep()
+        udir = upload_dir(owner, session_id=session_id)
+        refs, notes = [], []
         try:
-            with open(full, "wb") as fh:
-                fh.write(clean)
+            os.makedirs(udir, exist_ok=True)
         except OSError as exc:
-            notes.append(f"第 {number} 张存不下来：{exc}")
-            continue
+            return [], [f"上传目录不可用：{exc}"]
+        if os.path.islink(udir):
+            return [], ["上传目录是链接，拒绝写入"]
+        index = _load_index()
 
-        index[aid] = {"file": fname, "ts": time.time(), "size": len(clean),
-                      "mime": "image/png" if ext == "png" else "image/jpeg",
-                      "owner": owner}
-        refs.append({"id": aid, "path": "uploads/" + fname,
-                     "mime": index[aid]["mime"]})
-    _save_index(index)
+        for number, url in enumerate(urls, 1):
+            data, why = _decode(url)
+            if data is None:
+                notes.append(f"第 {number} 张被拒：{why}")
+                continue
+            if not _sniff(data):
+                notes.append(f"第 {number} 张被拒：不是真图片（魔术字节对不上）")
+                continue
+            clean, ext, why = _normalize(data)
+            if clean is None:
+                notes.append(f"第 {number} 张被拒：{why}")
+                continue
+
+            aid = secrets.token_hex(6)
+            fname = aid + "." + ext
+            full = os.path.join(udir, fname)
+            try:
+                _write_new_file(full, clean)
+            except OSError as exc:
+                notes.append(f"第 {number} 张存不下来：{exc}")
+                continue
+
+            index[aid] = {"file": fname, "ts": time.time(), "size": len(clean),
+                          "mime": "image/png" if ext == "png" else "image/jpeg",
+                          "owner": eff_owner, "session": eff_session,
+                          "kind": "image"}
+            refs.append({"id": aid, "path": "uploads/" + fname,
+                         "mime": index[aid]["mime"]})
+        if refs and not _save_index(index):
+            for ref in refs:
+                with contextlib.suppress(OSError):
+                    os.remove(os.path.join(udir, index[ref['id']]['file']))
+            return [], notes + ['图片索引写入失败，请重新上传']
     return refs, notes
 
 
-def data_url(aid, owner=None):
-    """按 id 把图读回来，转成 data URL（rehydrate 用）。owner 不匹配返回空串。"""
+def data_url(aid, owner=None, *, session_id=_UNSET, account_wide=False):
+    """按 id 把图读回来，转成 data URL（rehydrate 用）。
+
+    默认按线程（或显式）owner+session 限制，不匹配返回空串；只有显式
+    ``account_wide=True`` 才放宽到同账号（已鉴权的网页历史展示用）。
+    """
     item = _load_index().get(aid)
-    if not item:
+    if not _visible(item, owner, session_id, account_wide=account_wide):
         return ""
-    if owner is not None and item.get("owner") is not None and int(item["owner"]) != int(owner):
+    if (account_wide or item.get('owner') is not None) and (
+        item.get('kind') == 'file' or not str(item.get('mime', '')).startswith('image/')
+    ):
+        return ''
+    fname = _safe_name(item.get("file"))
+    if not fname:
         return ""
-    path = os.path.join(upload_dir(item.get("owner")), item.get("file") or "")
     try:
-        with open(path, "rb") as fh:
+        udir = _record_upload_dir(item)
+    except OSError:
+        return ""
+    except ValueError:
+        return ""
+    if os.path.islink(udir):
+        return ""
+    path = os.path.join(udir, fname)
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return ""
+    if not stat.S_ISREG(st.st_mode):
+        return ""
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        with os.fdopen(fd, "rb") as fh:
             raw = fh.read()
     except OSError:
         return ""
@@ -359,13 +694,15 @@ def data_url(aid, owner=None):
 
 # ---------------- 摘要 ----------------
 
-def summarize(refs):
+def summarize(refs, owner=None, *, session_id=_UNSET):
     """给这一批图各写一句 60 字以内的摘要（每张一个视觉调用，最多 3 路并行）。
 
     拿不到就跳过那张，标记里只留路径，不影响主流程。
+    线程池 worker 不继承线程身份，这里在进入前归一身份并在每个 worker 里补上。
     """
     if not refs:
         return {}
+    eff_owner, eff_session = _caller(owner, session_id)
     try:
         from . import llm, settings
     except Exception:              # noqa: BLE001
@@ -378,7 +715,15 @@ def summarize(refs):
               "只输出这一句摘要，不要序号、不要客套。")
 
     def _one(ref):
-        url = data_url(ref["id"])
+        prev_owner = sandbox.current_owner()
+        prev_session = sandbox.current_session()
+        sandbox.set_owner(eff_owner)
+        sandbox.set_session(eff_session)
+        try:
+            url = data_url(ref["id"])
+        finally:
+            sandbox.set_owner(prev_owner)
+            sandbox.set_session(prev_session)
         if not url:
             return ""
         try:

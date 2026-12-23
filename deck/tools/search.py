@@ -1033,11 +1033,29 @@ _OPEN_URL_FAIL_HEADS = ("打不开这个链接", "这个链接太慢", "这个�
                         "这个链接是 PDF", "这个链接不是网页", "没给网址")
 
 
+def _next_layers():
+    """open_url 失败后接下来该试哪几层：按当前可用性实时算。
+
+    备用网关连不上时，remote_fetch / remote_browser 不进提示（模型会照着这句去调
+    一个根本连不上的工具，白烧一轮）；后台关掉的工具组同样不进提示。
+    """
+    from . import is_enabled, remote_gateway
+
+    layers = ["browser_open"]
+    if remote_gateway.available():
+        layers.extend(remote_gateway.REMOTE_TOOLS)
+    layers.append("ultra_fetch")
+    return [name for name in layers if is_enabled(name)]
+
+
 def open_url(url: str, max_chars: int = MAX_CHARS, budget: float = FETCH_DEADLINE,
              hop_timeout: float = FETCH_TIMEOUT) -> str:
     text = (_open_url_direct(url, max_chars=max_chars, budget=budget,
                              hop_timeout=hop_timeout) or "").strip()
     if not text.startswith(_OPEN_URL_FAIL_HEADS):
         return text
-    return (text + "\n\n（还没结束：按兜底链路继续试 browser_open → remote_fetch → "
-            "remote_browser → ultra_fetch；不要只因为 open_url 失败就告诉用户打不开。）")
+    layers = _next_layers()
+    if not layers:
+        return text
+    return (text + "\n\n（还没结束：按兜底链路继续试 " + " → ".join(layers)
+            + "；不要只因为 open_url 失败就告诉用户打不开。）")

@@ -983,7 +983,7 @@ def _empty_run_unit(argv):
 def _approval_setup(monkeypatch, tmp_path, perform, *, run_unit=None, policy=None,
                     copy=None, repo_exists=True, ro_entries=()):
     """真实会话 + 假执行层：探针 git_actions.perform，验证运行器的接线。"""
-    session = store.create(ALICE)["id"]
+    session = sandbox.current_session() or store.create(ALICE)["id"]
     sandbox.set_session(session)
     record = _install_fake_execution(
         monkeypatch, tmp_path, run_unit or _empty_run_unit,
@@ -1008,6 +1008,7 @@ def _approval_setup(monkeypatch, tmp_path, perform, *, run_unit=None, policy=Non
 
 
 def _approval_project():
+    sandbox.set_session(store.create(ALICE)["id"])
     project = pathlib.Path(sandbox.user_workspace(ALICE)) / "demo"
     project.mkdir(parents=True, exist_ok=True)
     return project

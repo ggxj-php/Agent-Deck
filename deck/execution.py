@@ -587,6 +587,7 @@ def _skills_root() -> str:
 
 def _resolve_source(spec, owner_key: str, language: str):
     """校验路径并返回 (宿主绝对路径, 相对路径, 是否技能脚本)。"""
+    session_id = sandbox.current_session()
     raw = str(spec.path or "")
     if not raw or "\x00" in raw or len(raw) > 1024:
         raise ExecutionDenied("文件路径不合法")
@@ -604,7 +605,11 @@ def _resolve_source(spec, owner_key: str, language: str):
     if LANGUAGE_BY_EXT.get(ext) != language:
         raise ExecutionDenied(f"语言与文件扩展名不匹配：{language} / {ext or '无扩展名'}")
     skills_root = _skills_root()
-    user_root = os.path.realpath(sandbox.user_workspace(owner_key))
+    # 源文件归属和后续副本 / 回写必须使用同一会话根；显式固定当前线程
+    # 的服务端会话身份，避免默认根回退到账号级目录或另一个会话。
+    user_root = os.path.realpath(
+        sandbox.user_workspace(owner_key, session_id=session_id)
+    )
     in_skill = _inside(full, skills_root)
     in_user = _inside(full, user_root)
     if spec.skill_script and not in_skill:
@@ -1684,6 +1689,7 @@ def _build_steps(spec, language: str, rel: str, args: tuple, work: str,
 def run_task(spec: TaskSpec) -> TaskResult:
     """服务端唯一执行入口：校验身份 / 实时策略 → 建临时副本 → 隔离执行 → 可信回写。"""
     owner_key = _validate_owner(spec.owner)
+    session_id = sandbox.current_session()
     if not isolation_enabled():
         raise ExecutionUnavailable("隔离执行未开启（TAFFY_EXEC_MODE 未显式配置），拒绝回退宿主")
     # 1) 身份与执行策略必须在任何 safe_path 之前实时查库；失败直接拒绝。
@@ -1706,7 +1712,10 @@ def run_task(spec: TaskSpec) -> TaskResult:
         # 2) 拿到并发锁后、真正开始前再查一次库：排队期间可能被封 / 降级 / 撤权。
         policy = _authorized_policy(owner_key)
         _require_network_allowed(policy, network_request)
-        user_root = os.path.realpath(sandbox.user_workspace(owner_key))
+        # 身份在入口处固定：执行线程中途变化也不能把副本 / 回写切到别的会话。
+        user_root = os.path.realpath(
+            sandbox.user_workspace(owner_key, session_id=session_id)
+        )
         skill_host = _skills_root() if is_skill else None
         excludes = set()
         if is_skill:

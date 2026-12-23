@@ -5,6 +5,8 @@ import pytest
 from deck import sandbox
 from deck.tools import diagram
 
+pytestmark = pytest.mark.usefixtures("local_diagram_mode")
+
 
 @pytest.fixture(autouse=True)
 def _restore_sandbox():

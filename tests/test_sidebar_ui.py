@@ -218,6 +218,47 @@ def _open_more(page):
     expect(menu).to_be_visible()
 
 
+def test_切换会话清空待发附件并丢弃迟到的上传(make_page):
+    page, _ = make_page()
+    page.evaluate(
+        """() => {
+          pendingImages.push('data:image/png;base64,AA==');
+          renderAttachBar();
+        }"""
+    )
+    expect(page.locator('#attach-bar')).to_be_visible()
+    _open_sidebar(page)
+    page.locator('.side-item-title').nth(0).click()
+    page.wait_for_function("() => sessionId === 's0'")
+    assert page.evaluate('() => pendingImages.length') == 0
+    expect(page.locator('#attach-bar')).to_be_hidden()
+
+    page.evaluate(
+        """() => {
+          const original = window.fetch;
+          window.fetch = function(...args) {
+            if (String(args[0]) === '/api/uploads/file') {
+              return new Promise(resolve => {
+                window.__finishOldUpload = () => resolve(new Response(
+                  JSON.stringify({file: {id: 'old-session-file', name: 'note.txt', size: 4}}),
+                  {status: 200, headers: {'Content-Type': 'application/json'}}
+                ));
+              });
+            }
+            return original(...args);
+          };
+          uploadFileEntry(new File(['data'], 'note.txt', {type: 'text/plain'}));
+        }"""
+    )
+    page.wait_for_function('() => typeof window.__finishOldUpload === "function"')
+    _open_sidebar(page)
+    page.locator('.side-item-title').nth(1).click()
+    page.wait_for_function("() => sessionId === 's1'")
+    page.evaluate('() => window.__finishOldUpload()')
+    page.wait_for_timeout(50)
+    assert page.evaluate('() => pendingFiles.length') == 0
+
+
 def _new_turn(page):
     """清空聊天区，造一条靠 app.js 真实函数驱动的 turn。"""
     page.evaluate(
@@ -810,7 +851,7 @@ def test_sidebar_css_scoped_and_assets_versioned():
 
     html = INDEX_HTML.read_text(encoding="utf-8")
     assert f"/static/sidebar.css?v={ASSET_VERSION}" in html
-    assert f"/static/app.js?v={ASSET_VERSION}" in html
+    assert html.count('/static/app.js?v=20261223-session') == 2
     order = [
         html.find("/static/style.css?v="),
         html.find("/static/memory.css?v="),

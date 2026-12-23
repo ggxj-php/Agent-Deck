@@ -1,6 +1,10 @@
 import json
 
+import pytest
+
 from deck.tools import usecase_model
+
+pytestmark = pytest.mark.usefixtures("local_diagram_mode")
 
 
 def _base(source_id="test-usecase"):

@@ -303,18 +303,41 @@ def is_enabled(name):
 INTERACTIVE_ONLY = frozenset({"ask_user"})
 
 
+def _scrub_gateway_spec(spec):
+    """把备用网关那两层从工具说明里去掉（网关不可用时）。
+
+    只在这条说明真的提到它们时才复制一份改：共享的 TOOLS / SPECS 一律不动。
+    """
+    fn = spec.get("function") or {}
+    desc = fn.get("description")
+    if not desc:
+        return spec
+    cleaned = remote_gateway.filter_text(desc)
+    if cleaned == desc:
+        return spec
+    return {**spec, "function": {**fn, "description": cleaned}}
+
+
 def active_specs(extra=()):
     """给模型看的工具清单（按后台开关过滤）。
 
     extra: 额外要放进来的工具名（比如只有支持交互的客户端才给 ask_user）。
+
+    备用网关自己连不上时，remote_fetch / remote_browser 不进清单：留给模型一个
+    连不上的工具，它只会反复重试、把整条兜底链路耗死。网关恢复后自动回来。
     """
     groups = enabled_groups()
+    gateway_off = not remote_gateway.available()
     specs = [
         spec
         for spec in TOOLS
         if group_of(spec["function"]["name"]) in groups
         and spec["function"]["name"] not in INTERACTIVE_ONLY
+        and not (gateway_off and spec["function"]["name"] in remote_gateway.REMOTE_TOOLS)
     ]
+    if gateway_off:
+        # 说明里的兜底链路也要跟着变，不然模型以为还能走备用机那两层。
+        specs = [_scrub_gateway_spec(spec) for spec in specs]
     if extra:
         want = set(extra)
         have = {spec["function"]["name"] for spec in specs}
@@ -322,6 +345,7 @@ def active_specs(extra=()):
             spec
             for spec in TOOLS
             if spec["function"]["name"] in want and spec["function"]["name"] not in have
+            and not (gateway_off and spec["function"]["name"] in remote_gateway.REMOTE_TOOLS)
         )
     # read_img：多模态主模型不需要 prompt；文本模型回退才动态加回 prompt。
     from .. import settings
@@ -394,6 +418,13 @@ def execute(name: str, raw_arguments: str):
             return args, (
                 f"错误：{name} 属于「{TOOL_GROUPS[group_of(name)]['label']}」这组工具，"
                 f"现在被后台关掉了，换个办法或者跟用户说一声"
+            )
+        if not remote_gateway.tool_available(name):
+            # 前台和后台都要拦：模型可能照着旧提示硬调，或把它扔进后台任务白烧时间。
+            return args, (
+                f"错误：{name} 现在不可用（备用网关没配 token、连不上或没通过体检），"
+                f"这一层已经被摘掉，"
+                f"直接走下一层兜底，不要重复调用。"
             )
         if args.get("background") is True:
             if name not in BACKGROUNDABLE:

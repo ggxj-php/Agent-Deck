@@ -16,6 +16,7 @@ import time
 import zipfile
 from urllib.parse import urlparse
 
+from . import sandbox
 from .config import (
     BROWSER_BLOCK_ASSETS,
     BROWSER_IDLE_MINUTES,
@@ -30,6 +31,20 @@ from .config import (
 WORKSPACE = os.path.join(PROJECT_ROOT, "workspace")
 BROWSER_DIR = os.path.join(WORKSPACE, "browser")
 MAX_IMAGES = 40
+
+
+def session_key(owner):
+    # 在工具线程捕获身份，Playwright 事件循环不继承线程局部变量。
+    sid = sandbox.current_session()
+    return (owner, sid) if owner and sid else owner
+
+
+def _output_dir(key):
+    if isinstance(key, tuple):
+        return sandbox.browser_workspace(key[0], session_id=key[1])
+    return sandbox.browser_workspace(key)
+
+
 MAX_TEXT = 6000
 LAUNCH_ARGS = [
     "--no-sandbox",
@@ -655,7 +670,7 @@ class BrowserManager:
             urls.append(url)
             if len(urls) >= MAX_IMAGES:
                 break
-        outdir = os.path.join(BROWSER_DIR, str(owner), time.strftime("%Y%m%d-%H%M%S"))
+        outdir = os.path.join(_output_dir(owner), time.strftime("%Y%m%d-%H%M%S"))
         os.makedirs(outdir, exist_ok=True)
         saved = []
         headers = {"referer": page.url,
@@ -716,7 +731,7 @@ class BrowserManager:
                 if resp.ok:
                     body = await resp.body()
                     if len(body) > 50 * 1024:
-                        outdir = os.path.join(BROWSER_DIR, str(owner), "video")
+                        outdir = os.path.join(_output_dir(owner), "video")
                         os.makedirs(outdir, exist_ok=True)
                         path = os.path.join(outdir, time.strftime("video-%Y%m%d-%H%M%S.mp4"))
                         with open(path, "wb") as fp:
@@ -730,7 +745,7 @@ class BrowserManager:
     async def _screenshot(self, owner):
         sess = await self._session(owner)
         self._step(sess)
-        outdir = os.path.join(BROWSER_DIR, str(owner))
+        outdir = _output_dir(owner)
         os.makedirs(outdir, exist_ok=True)
         path = os.path.join(outdir, time.strftime("shot-%Y%m%d-%H%M%S.png"))
         await sess.page.screenshot(path=path, full_page=False)

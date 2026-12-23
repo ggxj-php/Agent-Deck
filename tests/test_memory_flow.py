@@ -593,7 +593,7 @@ def chat_env(monkeypatch):
             FILE_MAX_COUNT=6,
             AUDIO_EXTS=frozenset(),
             FILE_READERS={".pdf": "read_pdf"},
-            file_info=lambda fid, owner=None: {
+            bind_file=lambda fid, owner, session_id: {
                 "ext": ".pdf",
                 "path": f"workspace/uploads/{fid}.pdf",
                 "name": "资料.pdf",

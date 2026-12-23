@@ -126,6 +126,12 @@ def _clean(name):
     return (_SAFE.sub("_", name).strip("._") or "file")[:80]
 
 
+def _inside(path, root):
+    target = os.path.normcase(os.path.realpath(path))
+    base = os.path.normcase(os.path.realpath(root))
+    return target != base and target.startswith(base.rstrip(os.sep) + os.sep)
+
+
 def sweep(now=None):
     """删掉过期条目和过期文件。返回删了几个。"""
     now = time.time() if now is None else now
@@ -160,16 +166,22 @@ def sweep(now=None):
 
 
 def make(path, owner=None):
-    """把 workspace 里的文件复制成一条公网直链。返回 (info, error)。"""
+    """把当前用户当前会话里的文件复制成一条公网直链。返回 (info, error)。
+
+    分享源文件只能来自生成链接时的会话根；复制完成后匿名令牌独立有效。
+    源文件按当前线程的用户/会话身份解析，不接受调用方指定别的会话根。
+    """
     raw = str(path or "").strip()
     if not raw:
         return None, "要传文件路径（相对 workspace）"
+    if owner is None:
+        owner = sandbox.current_owner()
     try:
         full = safe_path(raw)
     except Exception as exc:                     # noqa: BLE001
         return None, f"路径不合法：{exc}"
-    root = os.path.realpath(sandbox.user_workspace())
-    if not os.path.realpath(full).startswith(root + os.sep) or not os.path.isfile(full):
+    root = sandbox.user_workspace()
+    if not _inside(full, root) or not os.path.isfile(full):
         return None, "这个文件不存在（只能给 workspace 里的文件做直链）"
     ext = os.path.splitext(full)[1].lower()
     mime = MIME.get(ext)
@@ -194,6 +206,7 @@ def make(path, owner=None):
 
     name = _clean(os.path.basename(full))
     item = {"file": stored, "name": name, "mime": mime, "owner": owner,
+            "session": "" if sandbox.current_session() is None else str(sandbox.current_session()),
             "expires": time.time() + TTL_SECONDS, "size": size}
     with _LOCK:
         _LINKS[token] = item

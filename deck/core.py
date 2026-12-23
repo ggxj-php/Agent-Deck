@@ -47,7 +47,7 @@ from .config import (
 from .fuse import TurnFuse
 from .llm import stream_chat
 from .llm_errors import ContextOverflow, LLMError
-from .tools import active_specs, execute
+from .tools import active_specs, execute, remote_gateway
 from .tools import diagram as diagram_tool
 from .tools import docs as docs_tool
 from .tools import download as download_tool
@@ -67,6 +67,13 @@ TURN_SEARCH_LIMIT = 2
 SEARCH_LIMITS = {"search_meme_wiki": 2}
 
 URL_FALLBACK_CHAIN = ("open_url", "browser_open", "remote_fetch", "remote_browser", "ultra_fetch")
+
+# 备用网关被摘掉时补在系统提示末尾的一句：模型最怕「它以为还有这个工具」。
+GATEWAY_PROMPT_NOTE = (
+    "\n\n【备用网关】这台机器的备用网关现在不可用（连不上或没通过体检），"
+    "打开链接的兜底链路里已经去掉备用机那两层：不要调用、不要假装能调，"
+    "也不要把它写进计划。"
+)
 
 # 用户明确清除技能后：这 4 个技能工具既不下发（specs 过滤），也不能真的执行（伪造调用）。
 SKILL_TOOLS = ("list_skills", "load_skill", "list_skill_files", "read_skill_file")
@@ -123,13 +130,77 @@ def _url_tool_failed(name, text):
         return "还没结束：按兜底链路" in text
     if name == "browser_open":
         return text.startswith("错误：")
-    if name == "remote_fetch":
-        return text.startswith("备用机 fetch 失败") or "调用失败" in text
-    if name == "remote_browser":
-        return text.startswith("备用机 browser 失败") or "调用失败" in text
+    if name in remote_gateway.REMOTE_TOOLS:
+        # 这两个工具的错误一律用本地前缀（remote_gateway.ERROR_HEAD = "错误：备用机…"）：
+        # 外部内容封装只跳过「错误：」开头的结果，套不上数据边界，这里判断才稳定。
+        return text.startswith("错误：")
     if name == "ultra_fetch":
         return text.startswith("错误：")
     return False
+
+
+def _url_fallback_chain(specs=None):
+    """当前这一轮真正能用的兜底链路。
+
+    备用网关被摘掉时跳过它那两层；后台关掉的工具组（比如付费兜底）也不进链路，
+    否则下一轮会被强行推一个模型手上根本没有的工具。
+    specs 传 [] 就是「这一轮什么工具都没有」→ 链路为空，别退回全链。
+    """
+    if specs is None:
+        names = None
+    else:
+        names = {
+            (spec.get("function") or {}).get("name")
+            for spec in specs
+            if isinstance(spec, dict)
+        }
+        names.discard(None)
+    return tuple(
+        name
+        for name in URL_FALLBACK_CHAIN
+        if remote_gateway.tool_available(name) and (names is None or name in names)
+    )
+
+
+def _next_fallback_candidates(name, specs=None, used=()):
+    """name 失败后下一轮该试哪几层。
+
+    位置按**原始链路**算：刚失败的这一层可能正好在这次执行里被摘掉（真实 POST
+    连不上 → 立即摘除），如果拿过滤后的链路重新找下标，它已经不在链表里了，
+    整条兜底会断在这儿，而不是继续往后走到 ultra_fetch。
+    """
+    if name not in URL_FALLBACK_CHAIN:
+        return []
+    chain = _url_fallback_chain(specs)
+    rest = URL_FALLBACK_CHAIN[URL_FALLBACK_CHAIN.index(name) + 1 :]
+    return [candidate for candidate in rest if candidate in chain and candidate not in used]
+
+
+def _gateway_prompt(text):
+    """系统提示按当前网关状态做一份副本：去掉不可用层，并补一句说明。"""
+    text = str(text or "")
+    if remote_gateway.available():
+        return text
+    return remote_gateway.filter_text(text) + GATEWAY_PROMPT_NOTE
+
+
+def _gateway_messages(messages):
+    """发请求前把系统提示换成做过网关过滤的副本（**不动**历史里那一份）。"""
+    if remote_gateway.available() or not messages:
+        return messages
+    out = None
+    for index, message in enumerate(messages):
+        if not isinstance(message, dict) or message.get("role") != "system":
+            continue
+        content = str(message.get("content") or "")
+        cleaned = _gateway_prompt(content)
+        if cleaned == content:
+            break
+        if out is None:
+            out = list(messages)
+        out[index] = {**message, "content": cleaned}
+        break                       # 只处理第一条 system
+    return messages if out is None else out
 
 
 PRUNE_MARKER = "\n\n[... tool result middle pruned ...]\n\n"
@@ -1109,7 +1180,7 @@ class DeckAgent:
             download_tool.set_owner(self.owner)
             video_mod.set_owner(self.owner)
             try:
-                browser_mod.manager().reset_steps(self.owner or 0)
+                browser_mod.manager().reset_steps(browser_mod.session_key(self.owner or 0))
             except Exception:  # noqa: BLE001
                 pass
             stickers_sent = 0
@@ -1131,7 +1202,7 @@ class DeckAgent:
                 chunks = []
                 splitter = _StickerStream(STICKER_LIMIT, stickers_sent)
                 # 每轮都新起一个：工具轮之间各自 flush
-                guard = _LeakGuard(settings.system_prompt())
+                guard = _LeakGuard(_gateway_prompt(settings.system_prompt()))
                 picked = []  # 这一轮发出去的表情包（心情, 文件名）
                 overflow_retried = 0
                 round_usage = {}
@@ -1163,8 +1234,10 @@ class DeckAgent:
                         # 记忆工具只在「开启 + 本轮还没保存过」时给；关闭或已保存就不再下发。
                         if memory_revision is not None and not memory_saved:
                             specs = list(specs) + [MEMORY_FACT_SPEC]
-                        sent_messages = _sendable(
-                            _trim_history(_rehydrate(self.messages, owner=self.owner))
+                        sent_messages = _gateway_messages(
+                            _sendable(
+                                _trim_history(_rehydrate(self.messages, owner=self.owner))
+                            )
                         )
                         # 把当前 Todo 快照注入系统上下文：否则工具结果被修剪/压缩后，
                         # 模型会忘记已有计划，重新规划、从头读图。
@@ -1321,7 +1394,10 @@ class DeckAgent:
                                 (spec.get("function") or {}).get("name") for spec in specs
                             }
                             for candidate in fallback_candidates:
-                                if candidate in tool_names:
+                                if candidate in tool_names and remote_gateway.tool_available(
+                                    candidate
+                                ):
+                                    # 被摘掉的那两层即使还留在候选里也不能强行推给模型
                                     fallback_choice = {
                                         "type": "function",
                                         "function": {"name": candidate},
@@ -1782,6 +1858,9 @@ class DeckAgent:
 
                 # 网页抓取失败：按 open_url → browser_open → remote_fetch →
                 # remote_browser → ultra_fetch 的顺序，下一轮强制下一层。
+                # 备用网关被摘掉 / 付费兜底组被关掉时，链路里直接没有那几层。
+                # 下标按原始链路算：刚失败的那一层可能就在这次执行里被摘掉了
+                # （真实 POST 连不上 → 立即摘除），不能因此把后面的层一起丢掉。
                 current_names = {p.get("name") for p in plans}
                 for plan in plans:
                     name = plan.get("name")
@@ -1792,10 +1871,7 @@ class DeckAgent:
                     url = (plan.get("args") or {}).get("url") or ""
                     if not url:
                         continue
-                    idx = URL_FALLBACK_CHAIN.index(name)
-                    candidates = [
-                        x for x in URL_FALLBACK_CHAIN[idx + 1 :] if x not in current_names
-                    ]
+                    candidates = _next_fallback_candidates(name, specs, current_names)
                     if candidates:
                         fallback_candidates = candidates
                         plan["result"] = (

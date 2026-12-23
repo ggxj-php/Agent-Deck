@@ -152,6 +152,7 @@ let me = null;             // 当前登录用户
 let sessions = [];         // 侧边栏的会话列表
 let busy = false;
 let pendingImages = []; // 已经选好、还没发出去的多张图片（data URL 列表）
+let attachEpoch = 0;    // 切换会话/清空草稿时递增，异步上传回来后据此丢弃旧会话结果
 
 /* Git 一次性审批（待确认操作）：只给网页登录本人明确同意/拒绝。
    批准不是「现在就替用户执行」，而是让助手重新执行同一操作时恰好放行一次；
@@ -568,17 +569,20 @@ const MATH_TOKEN_RE = /@@math:(\d+)@@/;
 
 function looksMathTex(tex) {
   return /[\\^_{}=<>]/.test(tex)
-    || (/^[\s0-9a-zA-Z()+\-*/.,|]+$/.test(tex) && /[0-9]/.test(tex));
+    || (/^[\s0-9a-zA-Z\u0370-\u03ff\u2190-\u22ff()+\-*/.,|!%:;\[\]±×÷]+$/.test(tex)
+        && /[0-9a-zA-Z\u0370-\u03ff\u2190-\u22ff]/.test(tex));
 }
 
 /* 模型偶尔会写 \⟕/\⟖/\⟗ 这类「反斜杠 + Unicode 符号」：
    MathJax 会把它们当未定义命令，局部渲染成红字。这里统一转成 mathrel/Unicode。 */
 function fixMathTex(tex) {
   return String(tex || '')
+    // bbox 原插件允许用户自定义 CSS。简单颜色/间距只保留框与内容。
+    .replace(/\\bbox(?:\[[a-zA-Z0-9#.,\s]+\])?(?=\s*\{)/g, '\\boxed')
     .replace(/\\⟕/g, '\\mathrel{⟕}')
     .replace(/\\⟖/g, '\\mathrel{⟖}')
     .replace(/\\⟗/g, '\\mathrel{⟗}')
-    .replace(/\\([^\x00-\x7F])/g, '$1')
+    .replace(/(?<!\\)\\([^\x00-\x7F])/g, '$1')
     .replace(/(?<!\\)#/g, '\\#');
 }
 
@@ -593,7 +597,7 @@ function looksLikeTexInline(s) {
 }
 
 function mathify(text) {
-  if (!window.MathJax || !window.MathJax.typesetPromise) {
+  if (!window.MathJax) {
     return mathifyLegacy(text);          // MathJax 没加载成功就退回老办法
   }
   const bag = [];
@@ -611,14 +615,12 @@ function mathify(text) {
         }
         return part;                          // 普通行内代码保持原样
       }
-      return part
-        .replace(/\$\$([\s\S]+?)\$\$/g, (m, tex) => {
-          bag.push({ tex: fixMathTex(tex), display: true });
-          return `@@math:${bag.length - 1}@@`;
-        })
-        .replace(/\$([^$\n]+?)\$/g, (m, tex) => {
-          if (!looksMathTex(tex)) return m;
-          bag.push({ tex: fixMathTex(tex), display: false });
+      // 在 Markdown 去除反斜杠之前，一次性保护四种定界符。
+      return part.replace(/(?<!\\)(?:\$\$([\s\S]+?)(?<!\\)\$\$|\\\[([\s\S]+?)\\\]|\\\((.+?)\\\)|(?<!\$)\$(?!\$)((?:\\[^\n]|[^\\$\n])+)\$(?!\$))/g,
+        (m, block, bracket, paren, inline) => {
+          if (inline != null && !looksMathTex(inline)) return m;
+          const tex = block ?? bracket ?? paren ?? inline;
+          bag.push({ tex: fixMathTex(tex), display: block != null || bracket != null });
           return `@@math:${bag.length - 1}@@`;
         });
     })
@@ -627,7 +629,8 @@ function mathify(text) {
   return out;
 }
 
-/* 把占位符换回 <span>，内容就是原始 LaTeX（带 $ 定界符），交给 MathJax */
+const pendingTex = new WeakMap();
+/* 只排版亲自生成的节点，不重新扫描代码或整段已渲染的历史。 */
 function restoreMath(root, bag) {
   if (!root || !bag || !bag.length || !window.MathJax) return;
   const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, null);
@@ -646,6 +649,7 @@ function restoreMath(root, bag) {
           const span = document.createElement('span');
           span.className = item.display ? 'math-tex math-display' : 'math-tex';
           span.textContent = item.display ? `$$${item.tex}$$` : `$${item.tex}$`;
+          pendingTex.set(span, item);
           frag.appendChild(span);
         }
         return;
@@ -669,13 +673,36 @@ function scheduleTypeset(root, delay = 140) {
   }, delay));
 }
 
+// MathJax 3 的异步扩展加载需串行。流式更新淘汰的旧节点不再写回。
+let mathQueue = Promise.resolve();
 function typesetMath(root) {
-  if (!root || !window.MathJax || !window.MathJax.typesetPromise) return;
-  try {
-    MathJax.typesetClear([root]);
-    MathJax.typesetPromise([root]).catch(() => {});
-  } catch (err) {
-    /* 排版失败就当普通文本留着，别影响聊天 */
+  if (!root || !window.MathJax) return;
+  if (document.readyState === 'loading' || !MathJax.startup?.promise) {
+    if (document.readyState !== 'complete') {
+      window.addEventListener('load', () => typesetMath(root), { once: true });
+    }
+    return;
+  }
+  for (const span of root.querySelectorAll('.math-tex')) {
+    const item = pendingTex.get(span);
+    if (!item) continue;
+    pendingTex.delete(span);
+    mathQueue = mathQueue.then(async () => {
+      if (!span.isConnected) return;
+      await MathJax.startup.promise;
+      const svg = await MathJax.tex2svgPromise(item.tex, {display: item.display});
+      if (!span.isConnected) return;
+      if (svg.querySelector('[data-mjx-error], [data-mml-node="merror"]')) {
+        span.classList.add('math-error');
+        return;
+      }
+      // tex2svgPromise 只转换节点；还需挂载全局 SVG 字形与辅助 MathML 样式。
+      MathJax.startup.document.updateDocument();
+      span.replaceChildren(svg);
+    }).catch(() => {
+      // 单条失败保留可复制的 TeX，不让一个缺失扩展中断整条消息。
+      span.classList.add('math-error');
+    });
   }
 }
 
@@ -810,14 +837,24 @@ function scheduleRender(block) {
 /* 找「稳定切分点」：最后一个空行，且不在没闭合的代码块里 */
 function stableSplit(text) {
   let fence = 0;
+  let displayEnd = '';
   let cut = -1;
   for (let i = 0; i < text.length; i += 1) {
-    if (text.startsWith('```', i)) {
+    if (!displayEnd && text.startsWith('```', i)) {
       fence ^= 1;
       i += 2;
       continue;
     }
-    if (!fence && text[i] === '\n' && text[i + 1] === '\n') cut = i + 2;
+    if (fence) continue;
+    if (text[i - 1] !== '\\') {
+      if (displayEnd && text.startsWith(displayEnd, i)) {
+        displayEnd = ''; i++; continue;
+      }
+      if (!displayEnd && (text.startsWith('$$', i) || text.startsWith('\\[', i))) {
+        displayEnd = text[i] === '$' ? '$$' : '\\]'; i++; continue;
+      }
+    }
+    if (!displayEnd && text[i] === '\n' && text[i + 1] === '\n') cut = i + 2;
   }
   return cut;
 }
@@ -2178,6 +2215,7 @@ async function switchSession(id) {
       return;
     }
     const data = await resp.json();
+    clearImage();
     applyHistorySession(id, data);
   } catch (err) {
     statusEl.textContent = t('switchFailedReason', { reason: (err && err.message) || t('unknownReason') });
@@ -2189,6 +2227,7 @@ sideToggleEl.addEventListener('click', openSidebar);
 sideScrimEl.addEventListener('click', closeSidebar);
 sideNewEl.addEventListener('click', async () => {
   if (busy) return;
+  clearImage();
   messagesEl.innerHTML = '';
   resetHistoryPager();
   sessionId = null;
@@ -3370,6 +3409,7 @@ function uploadFileEntry(file) {
     statusEl.textContent = `文件太大：${file.name}（上限 20MB）`;
     return;
   }
+  const version = attachEpoch;
   const reader = new FileReader();
   reader.onload = async () => {
     try {
@@ -3381,12 +3421,13 @@ function uploadFileEntry(file) {
       });
       const data = await resp.json();
       if (!resp.ok) throw new Error((data && data.detail) || `HTTP ${resp.status}`);
+      if (version !== attachEpoch) return;
       pendingFiles.push(data.file);
       renderAttachBar();
       statusEl.textContent = `已添加 ${pendingFiles.length} 个文件`;
       inputEl.focus();
     } catch (err) {
-      statusEl.textContent = `上传失败：${err.message}`;
+      if (version === attachEpoch) statusEl.textContent = `上传失败：${err.message}`;
     }
   };
   reader.onerror = () => { statusEl.textContent = '读文件失败'; };
@@ -3394,6 +3435,7 @@ function uploadFileEntry(file) {
 }
 
 function clearImage() {
+  attachEpoch += 1;
   pendingFiles = [];
   pendingImages = [];
   imageInputEl.value = '';
@@ -3426,6 +3468,7 @@ imageInputEl.addEventListener('change', () => {
   let rejected = 0;
   let tooBig = 0;
   files.forEach((file) => {
+    const version = attachEpoch;
     if (pendingImages.length >= IMAGE_MAX_COUNT) { rejected += 1; return; }
     if (!file.type.startsWith('image/')) { rejected += 1; return; }
     if (file.size > IMAGE_MAX_BYTES) {
@@ -3438,7 +3481,7 @@ imageInputEl.addEventListener('change', () => {
     }
     const reader = new FileReader();
     reader.onload = () => {
-      if (pendingImages.length >= IMAGE_MAX_COUNT) return;
+      if (version !== attachEpoch || pendingImages.length >= IMAGE_MAX_COUNT) return;
       pendingImages.push(reader.result);
       renderAttachBar();
       statusEl.textContent = t('imagesSelected', { n: pendingImages.length });
@@ -3477,6 +3520,7 @@ window.addEventListener('drop', (ev) => {
   dragDepth = 0;
   document.body.classList.remove('drop-active');
   files.forEach((file) => {
+    const version = attachEpoch;
     if (file.type && file.type.startsWith('image/')) {
       if (pendingImages.length >= IMAGE_MAX_COUNT) return;
       if (file.size > IMAGE_MAX_BYTES) {
@@ -3484,7 +3528,10 @@ window.addEventListener('drop', (ev) => {
         return;
       }
       const reader = new FileReader();
-      reader.onload = () => { pendingImages.push(reader.result); renderAttachBar(); };
+      reader.onload = () => {
+        if (version !== attachEpoch || pendingImages.length >= IMAGE_MAX_COUNT) return;
+        pendingImages.push(reader.result); renderAttachBar();
+      };
       reader.readAsDataURL(file);
     } else {
       uploadFileEntry(file);

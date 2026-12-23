@@ -2,8 +2,15 @@
 import json
 import os
 
-from .. import browser
+from .. import browser, sandbox
 from . import download as download_tool
+
+
+def _browser_path(path):
+    if not path:
+        return ""
+    inside = os.path.relpath(path, sandbox.browser_workspace())
+    return os.path.join("browser", str(sandbox.current_owner()), inside)
 
 
 def _download_link(path):
@@ -23,7 +30,7 @@ def _download_link(path):
 
 
 def _owner():
-    return download_tool.current_owner() or 0
+    return browser.session_key(sandbox.current_owner() or download_tool.current_owner() or 0)
 
 
 RISK_WORDS = ("IP存在风险", "存在风险", "安全限制", "访问受限", "访问过于频繁",
@@ -157,7 +164,7 @@ def browser_images() -> str:
         "_risk": bool(_risk_hint(str(data))),
         "files": data.get("files"),
         "download_url": link or "（下载链接生成失败，但文件已保存）",
-        "zip_path": zip_path,
+        "zip_path": _browser_path(zip_path),
         "page_url": data.get("page_url"),
     })
 
@@ -187,8 +194,7 @@ def browser_video() -> str:
     if data.get("saved"):
         payload["download_url"] = _download_link(data["saved"]) or "（链接生成失败）"
         try:
-            payload["saved_path"] = os.path.relpath(data["saved"], os.path.join(
-                os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "workspace"))
+            payload["saved_path"] = _browser_path(data["saved"])
         except Exception:                    # noqa: BLE001
             payload["saved_path"] = data["saved"]
         payload["note"] = "视频已存到服务器，72 小时后自动清理；把 download_url 原样发给用户即可"

@@ -2,14 +2,21 @@
 import pytest
 
 from deck import settings, tools
+from deck.tools import remote_gateway
 
 
 @pytest.fixture(autouse=True)
 def clean(tmp_path, monkeypatch):
     monkeypatch.setattr(settings, "SETTINGS_PATH", str(tmp_path / "admin.json"))
     monkeypatch.setattr(settings, "_cache", None)
+    # 备用网关工具默认取决于健康状态：这组用例说的是「默认全开」，
+    # 所以显式模拟一台体检通过的网关，断言一条都不改。
+    monkeypatch.setenv("REMOTE_GATEWAY_TOKEN", "unit-token")
+    remote_gateway.reset_health()
     yield
     monkeypatch.setattr(settings, "_cache", None)
+    remote_gateway.stop_monitor()
+    remote_gateway.reset_health()
 
 
 def test_每个工具都归了组且只归一组():

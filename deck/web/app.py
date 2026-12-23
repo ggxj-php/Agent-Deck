@@ -49,6 +49,7 @@ from ..config import CONTEXT_COMPRESS_AT, GENERATED_TTL_HOURS, PROJECT_ROOT, RES
 from ..core import DeckAgent
 from ..kb import warmup
 from ..tools import download as download_tool
+from ..tools import remote_gateway as gateway_tool
 from ..tools import render as render_tool
 from . import stickers
 from .admin import router as admin_router
@@ -286,7 +287,12 @@ async def lifespan(_app):
         print(f"[admin] 初始化默认管理员失败：{exc}", flush=True)
     threading.Thread(target=warmup, daemon=True).start()
     _start_upload_sweeper()
-    yield
+    # 备用网关体检：启动就查一次，之后每 30 秒一次；没配 token 的话它自己不查也不发。
+    gateway_tool.start_monitor()
+    try:
+        yield
+    finally:
+        gateway_tool.stop_monitor()
 
 
 app = FastAPI(title="Agent Deck", lifespan=lifespan)
@@ -709,9 +715,15 @@ class FileUploadRequest(BaseModel):
 
 @app.post("/api/uploads/file")
 def upload_file(req: FileUploadRequest, request: Request):
-    """上传一个普通文件（base64 data URL）。存到 workspace/uploads，跟图片一样 72 小时自动清。"""
+    """上传一个普通文件（base64 data URL）。
+
+    先只放进工具看不到的暂存区，等随聊天发来时由 bind_file 绑定到那个会话，
+    再出现在该会话的 uploads 下；过期清理规则不变。
+    """
     user = _user_of(request)
-    info, err = uploads.save_file(req.name, req.data_url, owner=user["id"])
+    info, err = uploads.save_file(
+        req.name, req.data_url, owner=user["id"], staging=True
+    )
     if err:
         raise HTTPException(status_code=400, detail=err)
     return {"ok": True, "file": info}
@@ -727,7 +739,8 @@ def get_upload(image_id: str, request: Request):
     owner = uploads.owner_of(image_id)
     if owner is None or int(owner) != int(user["id"]):
         raise HTTPException(status_code=404, detail="图片不存在")
-    url = uploads.data_url(image_id, owner=user["id"])
+    # 网页历史缩略图没有会话参数：按已登录账号显式跨会话展示（只限本人）
+    url = uploads.data_url(image_id, owner=user["id"], account_wide=True)
     if not url or "," not in url:
         raise HTTPException(status_code=404, detail="图片过期了")
     header, payload = url.split(",", 1)
@@ -1120,7 +1133,9 @@ def chat(req: ChatRequest, request: Request):
     file_marks = []
     for item in (req.files or [])[:uploads.FILE_MAX_COUNT]:
         fid = str((item or {}).get("id") or "")
-        info = uploads.file_info(fid, owner=user["id"])
+        # 会话在上方 store.get 里已验证；普通附件在这里原子绑定到这个会话，
+        # 绑定失败（别的会话/账号、旧记录）不拼标记、不向模型发指令。
+        info = uploads.bind_file(fid, user['id'], req.session_id)
         if not info:
             continue
         ext = (info.get("ext") or "").lower()

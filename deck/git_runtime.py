@@ -61,6 +61,7 @@ REPO_DIR = ".git"
 EXCLUDES = frozenset({REPO_DIR})
 _MAX_COMPONENT = 255
 _MAX_PATH = git_store.MAX_PATH_LEN
+_UNSET = object()
 
 
 class GitRuntimeError(RuntimeError):
@@ -128,10 +129,14 @@ def _under(path: str, root: str) -> bool:
     return target == base or target.startswith(base.rstrip(os.sep) + os.sep)
 
 
-def _resolve_project(owner: int, path: str) -> str:
+def _resolve_project(owner: int, path: str, session_id=_UNSET) -> str:
     """项目必须是本人工作区里的一个子目录：不是根、没有链接路径段、不越界。"""
+    if session_id is _UNSET:
+        session_id = sandbox.current_session()
     try:
-        root = os.path.realpath(sandbox.user_workspace(owner))
+        root = os.path.realpath(
+            sandbox.user_workspace(owner, session_id=session_id)
+        )
     except (ValueError, OSError) as exc:
         raise GitDenied("用户工作区不可用：%s" % exc) from exc
     try:
@@ -625,7 +630,7 @@ def _metadata_text(request, output: str) -> str:
 
 
 def _execute(owner: int, request: GitRequest, argv, staging, timeout: int,
-             project: str, registered: bool) -> GitOutcome:
+             project: str, registered: bool, session) -> GitOutcome:
     action = request.action
     uid = staging.uid
     work = staging.work
@@ -662,7 +667,7 @@ def _execute(owner: int, request: GitRequest, argv, staging, timeout: int,
     if action in APPROVAL_ACTIONS:
         # 四个敏感动作交 git_actions 编排；remote_step 闭包接任务专属 GitBroker。
         return _execute_approval(
-            owner, request, staging, project, baseline, step, ro_entries
+            owner, request, staging, project, baseline, step, ro_entries, session
         )
 
     if action == "clone":
@@ -820,14 +825,13 @@ def _approval_failure_text(action, text) -> str:
     )
 
 
-def _approval_writeback(owner, request, staging, project, baseline, step, info):
+def _approval_writeback(owner, request, staging, project, baseline, step, info, session):
     """pull / restore 成功后的受控回写：ls-files、扫描、授权/取消复核、预检、写回。
 
     pull 与 switch 同逻辑（保存托管 metadata 后写回工作区）；restore 只写回工作
     文件，不保存 / 不改动 HEAD 与任何 Git 元数据。
     """
     action = request.action
-    session = sandbox.current_session()
     try:
         # 执行期间可能被撤权 / 降级 / 会话失效：写回前重新核验完整授权。
         git_actions._authorize(owner, session, action)
@@ -871,10 +875,10 @@ def _approval_writeback(owner, request, staging, project, baseline, step, info):
     return GitOutcome(True, text)
 
 
-def _execute_approval(owner, request, staging, project, baseline, step, ro_entries):
-    """四个审批动作的唯一执行编排：会话只取当前服务端 sandbox.current_session()。"""
+def _execute_approval(owner, request, staging, project, baseline, step, ro_entries,
+                      session):
+    """四个审批动作的唯一执行编排：使用入口处固定的服务端会话身份。"""
     action = request.action
-    session = sandbox.current_session()
 
     def remote_step(remote, kind, branch, *, approved_update=None):
         return git_transport.broker_step(
@@ -912,12 +916,15 @@ def _execute_approval(owner, request, staging, project, baseline, step, ro_entri
     if not needs_writeback:
         # remote / push：远端写入已发生，安全返回；不二次执行，也不因后续取消假称未执行。
         return GitOutcome(True, _approval_redact(info))
-    return _approval_writeback(owner, request, staging, project, baseline, step, info)
+    return _approval_writeback(
+        owner, request, staging, project, baseline, step, info, session
+    )
 
 
 def run_git(owner, request, *, timeout=DEFAULT_TIMEOUT) -> GitOutcome:
     """服务端唯一 Git 执行入口：身份 / 策略 / 路径校验 → 隔离单元 → 托管保存。"""
     owner_id = _require_owner(owner)
+    session = sandbox.current_session()
     if not isinstance(request, GitRequest):
         raise GitDenied("Git 请求必须是已校验的 GitRequest")
     action = request.action
@@ -951,7 +958,7 @@ def run_git(owner, request, *, timeout=DEFAULT_TIMEOUT) -> GitOutcome:
     _resolve_policy(owner_id, action)
 
     # 2) 项目路径 / 内容 / 登记状态（只读，不执行）。
-    project = _resolve_project(owner_id, request.path)
+    project = _resolve_project(owner_id, request.path, session)
     try:
         registered = git_store.repo_exists(owner_id, request.path)
     except ValueError as exc:
@@ -987,7 +994,7 @@ def run_git(owner, request, *, timeout=DEFAULT_TIMEOUT) -> GitOutcome:
         # 排队期间可能被封禁 / 降级 / 撤销 git_local，真正开始前再查一次库。
         _resolve_policy(owner_id, action)
         # 排队期间项目状态也可能变：重新解析路径、查登记状态，且 clone 目标仍须不存在。
-        project_after = _resolve_project(owner_id, request.path)
+        project_after = _resolve_project(owner_id, request.path, session)
         try:
             registered_after = git_store.repo_exists(owner_id, request.path)
         except ValueError as exc:
@@ -1003,7 +1010,7 @@ def run_git(owner, request, *, timeout=DEFAULT_TIMEOUT) -> GitOutcome:
             raise GitDenied("Git 项目目录在排队期间发生变化，拒绝执行")
         with execution.task_staging(str(owner_id), uid=uid) as staging:
             return _execute(owner_id, request, argv, staging, timeout, project,
-                            registered)
+                            registered, session)
     finally:
         execution._release_slot(lock)
 

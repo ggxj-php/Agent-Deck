@@ -229,21 +229,25 @@ def test_恢复拒绝覆盖已有目录(tmp_path, monkeypatch):
 def test_清理保护已登记已跟踪文件但不保护伪造git(tmp_path, monkeypatch):
     _use_store(tmp_path, monkeypatch)
     ws = tmp_path / "workspace"
-    proj = ws / "users" / "1001" / "proj"
+    monkeypatch.setattr(git_store.sandbox, 'current_session', lambda: 'A')
+    root = ws / "users" / "1001" / "sessions" / "A"
+    proj = root / "proj"
     now = time.time()
     old = now - 73 * 3600
     tracked = proj / "big.pptx"
     untracked = proj / "other.pptx"
-    fake = ws / "users" / "1001" / "fake" / "big.pptx"
+    fake = root / "fake" / "big.pptx"
     _sparse(tracked, 21 * MB, old)
     _sparse(untracked, 21 * MB, old)
     _sparse(fake, 21 * MB, old)
-    (ws / "users" / "1001" / "fake" / ".git").mkdir()
+    (root / "fake" / ".git").mkdir()
     src = _git(tmp_path, "clean")
     assert git_store.save_repo(1001, "proj", str(src), ["big.pptx"]) is True
     assert git_store.is_tracked(str(ws), str(tracked)) is True
     assert git_store.is_tracked(str(ws), str(untracked)) is False
     assert git_store.is_tracked(str(ws), str(fake)) is False
+    monkeypatch.setattr(git_store.sandbox, 'current_session', lambda: 'B')
+    assert not git_store.repo_exists(1001, 'proj')
 
     monkeypatch.setattr(cleanup, "WORKSPACE", str(ws))
     monkeypatch.setattr(cleanup, "PROJECTS_DIR", str(ws / "projects"))
@@ -258,7 +262,7 @@ def test_没有登记时照旧清理且清理不创建存储(tmp_path, monkeypat
     ws = tmp_path / "workspace"
     now = time.time()
     old = now - 73 * 3600
-    big = ws / "users" / "1001" / "proj" / "big.pptx"
+    big = ws / "users" / "1001" / "standalone" / "proj" / "big.pptx"
     _sparse(big, 21 * MB, old)
     monkeypatch.setattr(cleanup, "WORKSPACE", str(ws))
     monkeypatch.setattr(cleanup, "PROJECTS_DIR", str(ws / "projects"))

@@ -48,6 +48,7 @@ def perm(tmp_path, monkeypatch):
     bob, err = auth.create_user("bob", "password123")
     assert not err, err
 
+    monkeypatch.setattr(sandbox, 'current_session', lambda: None)
     sandbox.set_owner(alice["id"])
     yield SimpleNamespace(ws=ws, shared=shared, alice=alice["id"], bob=bob["id"])
     sandbox.set_owner(None)
@@ -371,10 +372,11 @@ def test_旧的安全字符串owner仍可用(tmp_path, monkeypatch):
     monkeypatch.setattr(sandbox, "WORKSPACE", str(ws))
 
     sandbox.set_owner("legacy_owner_1")
+    monkeypatch.setattr(sandbox, 'current_session', lambda: None)
     assert "已写入" in files.write_file("notes/a.txt", "ok")
     assert files.read_file("notes/a.txt") == "ok"
     root = os.path.realpath(sandbox.user_workspace("legacy_owner_1"))
-    assert root.endswith(os.path.join("users", "legacy_owner_1"))
+    assert root.endswith(os.path.join("users", "legacy_owner_1", "standalone"))
     assert os.path.isfile(os.path.join(root, "notes", "a.txt"))
 
 

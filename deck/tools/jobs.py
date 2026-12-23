@@ -1,9 +1,9 @@
 """最小后台任务：照 DSH tool-jobs 的 job_output/job_list/job_kill 语义。
 
 不做新 UI；模型启动任务后拿 job_id，自己用 job_output 轮询。任务归属当前
-workspace owner，拿不到别人的 job。这里只提供最小可用的运行、读取、列举和
-取消；隔离执行的后台任务取消时会强杀整个 systemd 单元 cgroup，宿主执行的旧
-路径尽量杀进程树并记录取消原因。
+workspace 的 owner + 会话，拿不到别的用户、别的会话的 job。这里只提供最小
+可用的运行、读取、列举和取消；隔离执行的后台任务取消时会强杀整个 systemd
+单元 cgroup，宿主执行的旧路径尽量杀进程树并记录取消原因。
 """
 import json
 import os
@@ -29,6 +29,16 @@ _WAIT_MAX_MS = 600_000
 def _owner_key():
     owner = sandbox.current_owner()
     return str(owner) if owner is not None else "shared"
+
+
+def _session_key():
+    session = sandbox.current_session()
+    return str(session) if session not in (None, "") else ""
+
+
+def _scope_key():
+    """任务作用域：同一个用户的不同会话也互不可见。"""
+    return (_owner_key(), _session_key())
 
 
 def _result_path(job):
@@ -85,6 +95,7 @@ class _Job:
         self.label = label
         self.kind = str(kind or "run_code")
         self.owner = _owner_key()
+        self.session = _session_key()
         self.status = "running"
         self.detail = ""
         self.started = time.time()
@@ -146,7 +157,7 @@ def start_job(label, fn, kind="run_code"):
 
 def _get(job_id):
     job = _JOBS.get(str(job_id or ""))
-    if job is None or job.owner != _owner_key():
+    if job is None or (job.owner, job.session) != _scope_key():
         return None
     return job
 
@@ -204,9 +215,9 @@ def job_output(job_id, wait=False, timeout_ms=None):
 
 
 def job_list():
-    """列出当前 owner 的后台任务。"""
+    """列出当前用户 + 当前会话的后台任务。"""
     with _LOCK:
-        jobs = [j for j in _JOBS.values() if j.owner == _owner_key()]
+        jobs = [j for j in _JOBS.values() if (j.owner, j.session) == _scope_key()]
     if not jobs:
         return "（没有后台任务）"
     jobs.sort(key=lambda j: j.started)
