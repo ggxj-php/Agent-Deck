@@ -756,7 +756,10 @@ def _rehydrate(messages, max_images=6, window=2, owner=None):
     seen_users = 0
     for index in range(len(messages) - 1, 0, -1):
         message = messages[index]
-        if message.get("role") != "user":
+        # 内部附加图片/Todo 提醒不是新的用户轮次；不能消耗“最近两轮”窗口，
+        # 否则当前轮一旦读过图，上一轮用户上传图片的标记就会被挤出窗口，
+        # 同一轮的请求前缀也会在首轮与后续轮之间变化。
+        if message.get("role") != "user" or message.get("internal"):
             continue
         seen_users += 1
         if seen_users > window:
@@ -811,7 +814,16 @@ def _trim_history(messages):
     # 当前这一轮（最后一条 user 之后）产生的工具结果**一律保留**：
     # 以前只留最近 2 轮，模型跑到第 5、6 轮时就把「刚刚搜到的知识库原题」删掉了，
     # 于是后面自相矛盾地说「没有这类题」——这是真踩过的坑。
-    last_user = max((i for i, msg in enumerate(messages) if msg.get("role") == "user"), default=-1)
+    # 只有真实用户消息才开始新的一轮；内部附加图片、收尾提醒等 user 角色
+    # 是同轮内的资料，不能成为裁剪边界，否则每读一张图都会改写历史前缀，
+    # 让中转侧的提示词缓存失效。这与 DSH 保持请求前缀稳定的做法一致。
+    last_user = max(
+        (
+            i for i, msg in enumerate(messages)
+            if msg.get("role") == "user" and not msg.get("internal")
+        ),
+        default=-1,
+    )
     older_rounds = [r for r in rounds if r[0] <= last_user]
 
     drop = set()
@@ -1144,7 +1156,10 @@ class DeckAgent:
 
         image_slot = None
         if resume:
-            self.messages.append({"role": "user", "content": RESUME_INSTRUCTION})
+            # “继续”仍是同一任务的延续，不能作为新的轮次边界把旧工具历史裁掉。
+            self.messages.append(
+                {"role": "user", "content": RESUME_INSTRUCTION, "internal": True}
+            )
         elif refs:
             text = user_input or "看看这几张图"
             if markers:
@@ -1341,10 +1356,17 @@ class DeckAgent:
                         _removed = context.offload_images_before_today(sent_messages)
                         if _removed:
                             print(f"[image-offload] before-today removed={_removed}", flush=True)
-                        # _ts 只用于本地判断，不能发给上游。
-                        for _msg in sent_messages:
-                            if isinstance(_msg, dict):
-                                _msg.pop("_ts", None)
+                        # DSH 的请求图片双预算：只改本次发送投影，不删历史中的原图。
+                        sent_messages, _budget_removed = context.apply_image_budget(sent_messages)
+                        if _budget_removed:
+                            print(f"[image-offload] request-budget removed={_budget_removed}", flush=True)
+                        # _ts 只用于本地判断，不能发给上游；复制后再剔除，
+                        # 不能改到 self.messages 里共享的字典，否则保存时原时间会丢。
+                        sent_messages = [
+                            {k: v for k, v in _msg.items() if k != "_ts"}
+                            if isinstance(_msg, dict) else _msg
+                            for _msg in sent_messages
+                        ]
                         # 上游有「每分钟 token 配额」：发之前先排队，别把额度一次打爆。
                         # 记账要把工具 schema + 系统提示也算进去（之前漏了，导致实际超支）
                         overhead = (

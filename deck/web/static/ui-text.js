@@ -23,6 +23,7 @@ window.UI_TEXT = {
   newSessionFailed: '开新会话失败：{reason}',
   createSessionFailed: '建会话失败：{reason}',
   deleteFailed: '删不掉（HTTP {code}）',
+  deleteBusy: '还在回话，等这一轮说完再删',
   switchFailed: '切不过去（HTTP {code}），刷新一下试试',
   switchFailedReason: '切不过去：{reason}',
   sessionGone: '这条会话已经不在了',

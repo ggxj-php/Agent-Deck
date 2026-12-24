@@ -325,6 +325,33 @@ def sweep(ttl=TTL_SECONDS):
         return _sweep(ttl)
 
 
+def purge_session(owner, session_id):
+    """删除某个用户某会话的上传索引记录，返回清理条数。
+
+    删除会话工作区前必须调用：否则过期的索引会保留，后续 sweep 解析记录时
+    又会通过 user_workspace 把已经删掉的会话目录重新创建出来。
+    """
+    if owner is None or session_id is None or session_id == "":
+        return 0
+    with _index_guard():
+        index = _load_index()
+        doomed = [
+            aid for aid, item in index.items()
+            if (isinstance(item, dict)
+                and item.get("staging") is not True
+                and "session" in item
+                and _same_owner(item.get("owner"), owner)
+                and _same_session(item.get("session"), session_id))
+        ]
+        if not doomed:
+            return 0
+        for aid in doomed:
+            index.pop(aid, None)
+        if not _save_index(index):
+            raise OSError("上传索引保存失败")
+        return len(doomed)
+
+
 def _sweep(ttl=TTL_SECONDS):
     now = time.time()
     index = _load_index()

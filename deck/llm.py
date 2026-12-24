@@ -20,7 +20,7 @@ from .llm_errors import INVALID, RETRYABLE, LLMError, QuotaExceeded, classify
 
 _clients = {}
 _clients_lock = threading.Lock()
-LLM_TIMEOUT_SECONDS = float(os.environ.get("LLM_TIMEOUT_SECONDS", "180"))
+LLM_TIMEOUT_SECONDS = float(os.environ.get("LLM_TIMEOUT_SECONDS", "300"))
 
 # 没读到 key 时统一报这一句：光靠 OpenAI 客户端自己抛的错，用户看不出要去哪配。
 _NO_KEY = ("没读到聊天用的 API Key：请在本项目的 .env 里配 DEEPSEEK_API_KEY，"
@@ -42,10 +42,10 @@ def _client(api_key, base_url):
         if client is None:
             # 上游偶尔会「握手成功但一直不吐数据」：不设超时就会挂到 SDK 默认的 10 分钟，
             # 前端等不住先断了，用户看到的就是「一直思考中 / 断在半路」。
-            # 这里给每段数据一个 60 秒的空闲上限，兜住卡死的连接。
+            # 与 DSH 对齐：长推理/多模态请求给 300 秒空闲上限，兜住卡死连接。
             client = OpenAI(
                 api_key=api_key, base_url=base_url,
-                timeout=LLM_TIMEOUT_SECONDS,  # 长任务/慢上游：180 秒收不到新数据才断
+                timeout=LLM_TIMEOUT_SECONDS,  # 长任务/慢上游：300 秒收不到新数据才断
                 max_retries=0,
             )
             _clients[slot] = client

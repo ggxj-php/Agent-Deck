@@ -73,3 +73,31 @@ def test_docx_placeholders_and_extract():
     assert any(f.endswith(".png") or f.endswith(".jpg")
                for f in os.listdir(os.path.join(base, "extract")))
     shutil.rmtree(base, ignore_errors=True)
+
+
+def test_pdf_page_filter_keeps_global_image_numbers(tmp_path, monkeypatch):
+    from deck import sandbox
+
+    monkeypatch.setattr(sandbox, "WORKSPACE", str(tmp_path))
+    monkeypatch.setattr(sandbox, "current_owner", lambda: None)
+    monkeypatch.setattr(sandbox, "current_session", lambda: None)
+    img = tmp_path / "src.png"
+    pdf = tmp_path / "multi.pdf"
+    _png(str(img))
+    c = canvas.Canvas(str(pdf), pagesize=(600, 400))
+    for page in range(1, 4):
+        c.drawString(30, 370, f"page {page}")
+        c.drawImage(str(img), 40, 80, width=320, height=240)
+        c.showPage()
+    c.save()
+
+    out = docs.read_pdf("multi.pdf", pages="1,3")
+    assert "图片 #1" in out
+    assert "图片 #3" in out
+    assert "图片 #2" not in out
+    extracted = docs.extract_images(
+        "multi.pdf", images="3", pages="1,3", out_dir="extract"
+    )
+    assert "图片 #3" in extracted
+    assert "没有匹配的图片" not in extracted
+    assert (tmp_path / "extract" / "pdf_p3_img3.png").is_file()

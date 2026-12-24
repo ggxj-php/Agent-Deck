@@ -41,6 +41,19 @@ def test_消息往返():
     assert loaded == messages
 
 
+def test_保存保留消息原始时间且不把_ts写进_payload():
+    user = make_user("user1")
+    sess = store.create(user["id"])
+    original = 1735000000.0
+    store.save_messages(
+        sess["id"],
+        [{"role": "user", "_ts": original, "content": "带图任务"}],
+    )
+    assert store.load_messages(sess["id"]) == [{"role": "user", "content": "带图任务"}]
+    loaded = store.load_messages(sess["id"], for_model=True)
+    assert loaded[0]["_ts"] == original
+
+
 def test_标题自动取用户第一句话():
     user = make_user("user1")
     sess = store.create(user["id"])

@@ -492,6 +492,7 @@ def loop_env(monkeypatch):
             usage=lambda messages, limit, compress_at=None: {},
             compress_if_needed=lambda messages, limit=None, keep_recent=None, force=False: None,
             offload_images_before_today=lambda messages, cutoff=None: 0,
+            apply_image_budget=lambda messages: (messages, 0),
         ),
     )
     monkeypatch.setattr(

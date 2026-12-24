@@ -2,6 +2,7 @@
 import json
 import os
 import threading
+from pathlib import Path
 
 import pytest
 
@@ -137,6 +138,39 @@ def test_links_in_roots_are_rejected(identity):
         sandbox.user_workspace("eve", session_id="A")
     with pytest.raises(ValueError):
         sandbox.user_container("eve")
+
+
+def test_delete_session_workspace_is_scoped_idempotent_and_link_safe(identity, tmp_path):
+    alice_a = sandbox.user_workspace("alice", session_id="A")
+    alice_b = sandbox.user_workspace("alice", session_id="B")
+    bob_a = sandbox.user_workspace("bob", session_id="A")
+    for root, name in ((alice_a, "a.txt"), (alice_b, "b.txt"), (bob_a, "a.txt")):
+        with open(os.path.join(root, "nested-" + name), "w", encoding="utf-8") as fh:
+            fh.write(name)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "keep.txt").write_text("keep", encoding="utf-8")
+    # 目标工作区里的链接只删链接本身，不能把外部目录或另一个会话带走。
+    os.symlink(alice_b, os.path.join(alice_a, "link-to-b"))
+    os.symlink(outside, os.path.join(alice_a, "link-outside"))
+
+    assert sandbox.delete_session_workspace("alice", "A") is True
+    assert not os.path.lexists(alice_a)
+    assert (Path(alice_b) / "nested-b.txt").read_text(encoding="utf-8") == "b.txt"
+    assert (Path(bob_a) / "nested-a.txt").read_text(encoding="utf-8") == "a.txt"
+    assert (outside / "keep.txt").read_text(encoding="utf-8") == "keep"
+    assert sandbox.delete_session_workspace("alice", "A") is False
+    assert not os.path.lexists(alice_a)
+
+    # 会话根本身是链接：拒绝删除链接指向的内容。
+    alice_c = sandbox.user_workspace("alice", session_id="C")
+    os.rmdir(alice_c)
+    os.symlink(outside, alice_c)
+    with pytest.raises(ValueError):
+        sandbox.delete_session_workspace("alice", "C")
+    assert (outside / "keep.txt").read_text(encoding="utf-8") == "keep"
+    with pytest.raises(ValueError):
+        sandbox.delete_session_workspace("alice", "../C")
 
 
 def test_browser_mapping_is_session_scoped(identity):

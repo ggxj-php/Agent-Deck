@@ -1984,12 +1984,16 @@ function renderSessionList() {
     del.setAttribute('aria-label', '删除这个会话');
     del.addEventListener('click', async (event) => {
       event.stopPropagation();
-      if (!window.confirm(`删掉「${item.title || '新会话'}」？删了就回不来了`)) return;
+      if (!window.confirm(`删掉「${item.title || '新会话'}」？会话和对应工作区文件都会一起删除，删了就回不来了`)) return;
       // 记住它在列表里的位置，删完跳到「附近」的那条去，而不是新建一个
       const index = sessions.findIndex((row) => row.id === item.id);
       const wasCurrent = item.id === sessionId;
       const resp = await fetch(`/api/sessions/${item.id}`, { method: 'DELETE' });
       // 404 说明它本来就已经没了（别的设备删过），也按删成功处理
+      if (resp.status === 409) {
+        statusEl.textContent = t('deleteBusy');
+        return;
+      }
       if (!resp.ok && resp.status !== 404) {
         statusEl.textContent = t('deleteFailed', { code: resp.status });
         return;

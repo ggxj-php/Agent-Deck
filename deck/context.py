@@ -24,6 +24,10 @@ from .config import (
     CONTEXT_COMPRESS_AT,
     CONTEXT_HEADROOM_TOKENS,
     CONTEXT_RETAIN_RATIO,
+    IMAGE_OFFLOAD_BYTE_QUANTUM,
+    IMAGE_OFFLOAD_COUNT_QUANTUM,
+    IMAGE_OFFLOAD_MAX,
+    IMAGE_OFFLOAD_MAX_BYTES,
     MAX_TOKENS,
 )
 
@@ -136,17 +140,26 @@ def offload_images_before_today(messages, cutoff=None):
             continue
         new_content = []
         changed = False
+        paths = _aligned_image_paths(message)
+        image_index = 0
         for part in content:
             if isinstance(part, dict) and part.get("type") == "image_url":
                 url = str((part.get("image_url") or {}).get("url") or "")
-                digest = hashlib.sha256(url.encode("utf-8")).hexdigest()[:8]
-                new_content.append({
-                    "type": "text",
-                    "text": (f"[image omitted; created before today; "
-                             f"attachment sha256:{digest}. Today's images are preserved.]"),
-                })
-                removed += 1
-                changed = True
+                path = paths[image_index] if image_index < len(paths) else ""
+                image_index += 1
+                if float(ts) < float(cutoff):
+                    digest = hashlib.sha256(url.encode("utf-8")).hexdigest()[:8]
+                    new_content.append({
+                        "type": "text",
+                        "text": _omitted_image_text(
+                            digest, path,
+                            prefix="[image omitted; created before today",
+                        ),
+                    })
+                    removed += 1
+                    changed = True
+                else:
+                    new_content.append(part)
             else:
                 new_content.append(part)
         if changed:
@@ -174,26 +187,140 @@ def offload_oldest_images(messages, count):
             continue
         new_content = []
         changed = False
+        paths = _aligned_image_paths(message)
+        image_index = 0
         for part in content:
             if (removed < count and isinstance(part, dict)
                     and part.get("type") == "image_url"):
                 url = str((part.get("image_url") or {}).get("url") or "")
                 digest = hashlib.sha256(url.encode("utf-8")).hexdigest()[:8]
-                # 文案照 DSH offloadedImageText；这里没有可用的本地 normalized path，
-                # 所以使用 DSH 的 fallback 句，不伪造路径。
+                path = paths[image_index] if image_index < len(paths) else ""
+                image_index += 1
                 new_content.append({
                     "type": "text",
-                    "text": (f"[image omitted to fit request image limits; "
-                             f"attachment sha256:{digest}. No local normalized image "
-                             f"path is available; ask the user to attach it again if needed.]"),
+                    "text": _omitted_image_text(digest, path),
                 })
                 removed += 1
                 changed = True
             else:
+                if isinstance(part, dict) and part.get("type") == "image_url":
+                    image_index += 1
                 new_content.append(part)
         if changed:
             messages[index] = {**message, "content": new_content}
     return removed
+
+
+def _image_path_hints(message):
+    """从大肥鱼已有的内部文字里取原图路径，适配 DSH 的可回读占位语义。"""
+    content = message.get("content")
+    if not isinstance(content, list):
+        return []
+    text = "\n".join(
+        str(part.get("text") or "")
+        for part in content
+        if isinstance(part, dict) and part.get("type") == "text"
+    )
+    paths = re.findall(r"\[系统自动附加图片\]\s*(.+?)。这是工具读取的资料图片", text)
+    if not paths:
+        paths = re.findall(r"\[图片 #[0-9a-fA-F]{6,32}\s+([^：\]]+?)\s*(?=：|\])", text)
+    return [path.strip() for path in paths if path.strip()]
+
+
+def _aligned_image_paths(message):
+    """只有提示路径数恰好等于该消息图片数时才按序对齐，避免缺图时路径错配。"""
+    content = message.get("content")
+    if not isinstance(content, list):
+        return []
+    image_count = sum(
+        1 for part in content
+        if isinstance(part, dict) and part.get("type") == "image_url"
+    )
+    paths = _image_path_hints(message)
+    return paths if image_count and len(paths) == image_count else []
+
+
+def _omitted_image_text(digest, path, prefix="[image omitted to fit request image limits"):
+    if not path:
+        return (
+            f"{prefix}; attachment sha256:{digest}. No local normalized image path "
+            "is available; ask the user to attach it again if needed.]"
+        )
+    return (
+        f"{prefix}; attachment sha256:{digest}. 原图仍保存在工作区：{path}；"
+        f"需要时可重新调用 read_img(path=\"{path}\")。]"
+    )
+
+
+def _image_request_lengths(messages):
+    """按 DSH 口径取每个保留图片出现位置的 base64 载荷长度（最深优先顺序）。"""
+    lengths = []
+    for message in messages:
+        if not isinstance(message, dict):
+            continue
+        content = message.get("content")
+        if not isinstance(content, list):
+            continue
+        for part in content:
+            if not isinstance(part, dict) or part.get("type") != "image_url":
+                continue
+            url = str((part.get("image_url") or {}).get("url") or "")
+            payload = url.split(",", 1)[1] if url.startswith("data:") and "," in url else url
+            lengths.append(len(payload))
+    return lengths
+
+
+def offload_count_for_image_budget(
+    messages, *, max_images, max_bytes, count_quantum=1, byte_quantum=1
+):
+    """照 DSH requiredImageOffload：按数量和载荷双预算算出卸载最老几张。"""
+    lengths = _image_request_lengths(messages)
+    total = sum(lengths)
+    excess_count = max(0, len(lengths) - max_images)
+    excess_bytes = max(0, total - max_bytes)
+    if excess_count == 0 and excess_bytes == 0:
+        return 0
+    count_quantum = max(1, int(count_quantum))
+    byte_quantum = max(1, int(byte_quantum))
+    remove_count = (
+        0 if excess_count == 0
+        else int((excess_count + count_quantum - 1) // count_quantum) * count_quantum
+    )
+    remove_bytes = (
+        0 if excess_bytes == 0
+        else int((excess_bytes + byte_quantum - 1) // byte_quantum) * byte_quantum
+    )
+    count = removed_bytes = 0
+    for length in lengths:
+        byte_target_met = remove_bytes == 0 or (
+            removed_bytes >= remove_bytes if byte_quantum == 1
+            else removed_bytes > remove_bytes
+        )
+        if count >= remove_count and byte_target_met:
+            break
+        removed_bytes += length
+        count += 1
+    return count
+
+
+def apply_image_budget(
+    messages, *, max_images=None, max_bytes=None,
+    count_quantum=None, byte_quantum=None,
+):
+    """返回 (请求投影, 卸载张数)；不修改传入消息，完整历史仍由调用方保存。"""
+    max_images = IMAGE_OFFLOAD_MAX if max_images is None else max_images
+    max_bytes = IMAGE_OFFLOAD_MAX_BYTES if max_bytes is None else max_bytes
+    count_quantum = IMAGE_OFFLOAD_COUNT_QUANTUM if count_quantum is None else count_quantum
+    byte_quantum = IMAGE_OFFLOAD_BYTE_QUANTUM if byte_quantum is None else byte_quantum
+    count = offload_count_for_image_budget(
+        messages, max_images=max_images, max_bytes=max_bytes,
+        count_quantum=count_quantum, byte_quantum=byte_quantum,
+    )
+    if count <= 0:
+        return messages, 0
+    projected = list(messages)
+    removed = offload_oldest_images(projected, count)
+    return projected, removed
 
 
 def compaction_policy(window=None, output_reserve=None):

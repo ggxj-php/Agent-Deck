@@ -22,6 +22,8 @@ owner”把共享目录退化成可写的全局目录。
 """
 import os
 import re
+import shutil
+import stat
 import threading
 
 from .config import PROJECT_ROOT
@@ -170,6 +172,64 @@ def user_workspace(owner=None, *, session_id=None):
     if owner_segment is None:
         return WORKSPACE
     return _user_root(owner_segment, session_segment)
+
+
+def delete_session_workspace(owner, session_id):
+    """删除用户的某个会话工作区；不存在返回 False。
+
+    与 user_workspace 不同，这里**绝不创建目录**，也不遍历链接：users、用户根、
+    sessions 容器和会话根只要有一层是链接或不是普通目录就拒绝。目录不存在视为
+    已经清理过（幂等）；删除目标内部的符号链接只删除链接本身，不跟随到外部。
+    """
+    owner_segment = _owner_segment(owner)
+    session_segment = _session_segment(session_id)
+    workspace = os.path.realpath(WORKSPACE)
+
+    def existing_dir(path, label):
+        try:
+            st = os.lstat(path)
+        except FileNotFoundError:
+            return None
+        except OSError as exc:
+            raise ValueError(f"{label}不合法：{exc}") from exc
+        if stat.S_ISLNK(st.st_mode):
+            raise ValueError(f"{label}是链接，拒绝访问")
+        if not stat.S_ISDIR(st.st_mode):
+            raise ValueError(f"{label}不合法，拒绝访问")
+        return os.path.realpath(path)
+
+    users_real = existing_dir(os.path.join(workspace, USERS), "users 目录")
+    if users_real is None:
+        return False
+    if not _under(users_real, workspace) or os.path.normcase(users_real) == os.path.normcase(workspace):
+        raise ValueError("users 目录不合法，拒绝访问用户工作区")
+
+    owner_real = existing_dir(os.path.join(users_real, owner_segment), "用户工作区目录")
+    if owner_real is None:
+        return False
+    if (not _under(owner_real, users_real)
+            or os.path.normcase(owner_real) == os.path.normcase(users_real)):
+        raise ValueError("用户工作区目录不合法，拒绝访问")
+
+    sessions_real = existing_dir(os.path.join(owner_real, SESSIONS), "会话目录")
+    if sessions_real is None:
+        return False
+    if (not _under(sessions_real, owner_real)
+            or os.path.normcase(sessions_real) == os.path.normcase(owner_real)):
+        raise ValueError("会话目录不合法，拒绝访问")
+
+    root_real = existing_dir(os.path.join(sessions_real, session_segment), "会话工作区目录")
+    if root_real is None:
+        return False
+    if (not _under(root_real, sessions_real)
+            or os.path.normcase(root_real) == os.path.normcase(sessions_real)):
+        raise ValueError("会话工作区目录不合法，拒绝访问")
+    standalone_real = os.path.realpath(os.path.join(owner_real, STANDALONE))
+    if _under(root_real, standalone_real):
+        raise ValueError("会话工作区不能位于独立兼容根内")
+
+    shutil.rmtree(root_real)
+    return True
 
 
 def _browser_root(owner_segment, session_segment) -> str:

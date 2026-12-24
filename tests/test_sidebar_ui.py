@@ -859,7 +859,7 @@ def test_sidebar_css_scoped_and_assets_versioned():
 
     html = INDEX_HTML.read_text(encoding="utf-8")
     assert f"/static/sidebar.css?v={ASSET_VERSION}" in html
-    assert html.count('/static/app.js?v=20261223-session') == 2
+    assert html.count('/static/app.js?v=20261224-delwork') == 2
     order = [
         html.find("/static/style.css?v="),
         html.find("/static/memory.css?v="),

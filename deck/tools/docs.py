@@ -401,25 +401,22 @@ def read_pdf(path: str, pages: str = "", with_images: bool = True,
              "；内嵌图不再自动送视觉模型，下面给图片占位符。"]
 
     # 图片序号按整份文档的全局顺序编号，保证 extract_images(images="n") 对得上。
+    # 页码可以不连续：跳过某页时也要累计该页的图片数，不能只看第一页之前。
     image_no = 0
-    prior_pages = range(1, wanted[0])
-    for number in prior_pages:
-        try:
-            image_no += len(list(reader.pages[number - 1].images))
-        except Exception:                          # noqa: BLE001
-            pass
-
-    for number in wanted:
+    wanted_set = set(wanted)
+    for number in range(1, wanted[-1] + 1):
         page = reader.pages[number - 1]
-        try:
-            text = (page.extract_text() or "").strip()
-        except Exception:                          # noqa: BLE001
-            text = ""
-        images = []
         try:
             images = list(page.images)
         except Exception:                          # noqa: BLE001
             images = []
+        if number not in wanted_set:
+            image_no += len(images)
+            continue
+        try:
+            text = (page.extract_text() or "").strip()
+        except Exception:                          # noqa: BLE001
+            text = ""
 
         lines.append(f"\n--- 第 {number} 页 ---")
         if text:
@@ -559,14 +556,15 @@ def extract_images(path: str, images: str = "all", pages: str = "all",
         page_wanted = set(_parse_pages(pages, total_pages)) if pages not in ("", "all", "*") else None
         idx = 0
         for page_no, page in enumerate(reader.pages, 1):
-            if page_wanted is not None and page_no not in page_wanted:
-                continue
             try:
                 imgs = list(page.images)
             except Exception:  # noqa: BLE001
                 continue
             for img in imgs:
                 idx += 1
+                # 图片编号始终按整份文档累计；pages 只是筛选输出，不能重置编号。
+                if page_wanted is not None and page_no not in page_wanted:
+                    continue
                 try:
                     data = img.data
                 except Exception:  # noqa: BLE001
@@ -604,12 +602,13 @@ def extract_images(path: str, images: str = "all", pages: str = "all",
     else:
         return f"错误：extract_images 只支持 .pdf / .docx，收到 {ext or '无扩展名'}"
 
-    if not entries:
+    if not idx:
         return f"《{path}》里没有可提取的内嵌图片"
-    wanted = set(_parse_number_spec(images, len(entries)))
+    # 图片序号是整份文档的全局编号；pages 过滤后的 entries 数量不能拿来截断范围。
+    wanted = set(_parse_number_spec(images, idx))
     selected = [e for e in entries if e["index"] in wanted]
     if not selected:
-        return f"没有匹配的图片（共 {len(entries)} 张，images={images}）"
+        return f"没有匹配的图片（共 {idx} 张，images={images}）"
     lines = [f"《{path}》共 {len(entries)} 张内嵌图，提取 {len(selected)} 张："]
     for e in selected:
         target = os.path.join(out_full, e["name"])

@@ -246,8 +246,24 @@ CONTEXT_HEADROOM_TOKENS = int(os.environ.get("CONTEXT_HEADROOM_TOKENS", "65536")
 CONTEXT_RETAIN_RATIO = float(os.environ.get("CONTEXT_RETAIN_RATIO", "0.16") or 0.16)
 
 # ---- 工具结果修剪（照 DSH 的 tool-result-pruner：超长结果只留头+尾）----
-# 单次请求最多保留多少张内联图片；超出后照 DSH image-offload 从最老的输入图片开始换成文本占位
-IMAGE_OFFLOAD_MAX = max(1, int(os.environ.get("IMAGE_OFFLOAD_MAX", "8") or 8))
+# DSH DeepSeek 路由默认图片预算：600 张、base64 总载荷 128MiB；数量超限每次卸 20 张。
+# 大肥鱼是 DeepSeek 模型且走 inline，没有 Files API，但沿用 DeepSeek 路由的预算，
+# 避免多图长任务过早卸载导致模型回头重读。
+IMAGE_OFFLOAD_MAX = max(1, int(os.environ.get("IMAGE_OFFLOAD_MAX", "600") or 600))
+IMAGE_OFFLOAD_MAX_BYTES = max(
+    1, int(os.environ.get("IMAGE_OFFLOAD_MAX_BYTES", str(128 * 1024 * 1024)) or 128 * 1024 * 1024)
+)
+IMAGE_OFFLOAD_COUNT_QUANTUM = min(
+    IMAGE_OFFLOAD_MAX,
+    max(1, int(os.environ.get("IMAGE_OFFLOAD_COUNT_QUANTUM", "20") or 20)),
+)
+IMAGE_OFFLOAD_BYTE_QUANTUM = min(
+    IMAGE_OFFLOAD_MAX_BYTES,
+    # 大肥鱼每次请求都从完整历史重算投影，不持久化“已卸载”事件；字节量子取 1，
+    # 这样已卸载的旧图不会在下一轮重复计入超限字节，避免像 DSH Files 档 64MiB
+    # 量子那样在后续请求里多卸图片。数量量子仍按 DSH 的 20 张。
+    max(1, int(os.environ.get("IMAGE_OFFLOAD_BYTE_QUANTUM", "1") or 1)),
+)
 
 TOOL_RESULT_PRUNE_AT = int(os.environ.get("TOOL_RESULT_PRUNE_AT", "8192") or 8192)
 TOOL_RESULT_PRUNE_HEAD = int(os.environ.get("TOOL_RESULT_PRUNE_HEAD", "4096") or 4096)

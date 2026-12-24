@@ -116,8 +116,18 @@ def save_messages(session_id, messages, cut_off=False, first_user_text=""):
     顺便把 updated_at / cut_off / 标题一起更新。
     """
     now = time.time()
-    payloads = [(session_id, index, json.dumps(item, ensure_ascii=False), now)
-                for index, item in enumerate(messages or [])]
+    payloads = []
+    for index, item in enumerate(messages or []):
+        payload = item
+        ts = now
+        if isinstance(item, dict) and "_ts" in item:
+            # 原消息时间只用于跨天图片卸载；写回数据库行，不进入 API 可见 payload。
+            try:
+                ts = float(item["_ts"])
+            except (TypeError, ValueError):
+                ts = now
+            payload = {k: v for k, v in item.items() if k != "_ts"}
+        payloads.append((session_id, index, json.dumps(payload, ensure_ascii=False), ts))
     with db.cursor() as conn:
         conn.execute("DELETE FROM messages WHERE session_id = ?", (session_id,))
         if payloads:

@@ -38,6 +38,7 @@ from .. import (
     context,
     db,
     git_approval,
+    sandbox,
     settings,
     share,
     state_store,
@@ -775,8 +776,30 @@ def create_session(req: NewSessionRequest, request: Request):
 @app.delete("/api/sessions/{session_id}")
 def delete_session(session_id: str, request: Request):
     user = _user_of(request)
+    if not store.get(user["id"], session_id):
+        raise HTTPException(status_code=404, detail="会话不存在")
+    turn = hub.live(session_id)
+    if turn is not None and turn.owner_id == user["id"] and turn.state().get("running"):
+        raise HTTPException(status_code=409, detail="会话还在运行，等这一轮结束再删")
+    try:
+        workspace_removed = sandbox.delete_session_workspace(user["id"], session_id)
+        purged = uploads.purge_session(user["id"], session_id)
+    except Exception as exc:         # noqa: BLE001
+        print(
+            f"[session-delete] cleanup failed sid={str(session_id)[:8]} "
+            f"err={type(exc).__name__}",
+            flush=True,
+        )
+        raise HTTPException(
+            status_code=503, detail="会话工作区清理失败，会话未删除，请稍后再试"
+        ) from exc
     if not store.delete(user["id"], session_id):
         raise HTTPException(status_code=404, detail="会话不存在")
+    print(
+        f"[session-delete] sid={str(session_id)[:8]} "
+        f"workspace_removed={int(workspace_removed)} upload_records={purged}",
+        flush=True,
+    )
     return {"ok": True}
 
 
