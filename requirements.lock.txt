@@ -14,5 +14,6 @@ lxml==6.1.3
 charset-normalizer==3.5.2
 fastapi==0.143.2
 uvicorn==0.54.0
+websockets==17.3
 # 可选：让 pypdf 解析嵌入的 CFF 字体编码（不装也能跑，个别 PDF 会抽乱码）
 fonttools==4.67.0

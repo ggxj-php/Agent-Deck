@@ -355,10 +355,16 @@ async def lifespan(_app):
         gateway_tool.stop_monitor()
 
 
+def _mount_novnc(app, directory):
+    """仅浏览器接管用到 noVNC，基础安装和容器可以不装它。"""
+    if os.path.isdir(directory):
+        app.mount("/novnc", StaticFiles(directory=directory, html=True), name="novnc")
+
+
 app = FastAPI(title="Agent Deck", lifespan=lifespan)
 # /static 走守卫版 StaticFiles：备份 / 隐藏 / 编辑器临时文件一律 404
 app.mount("/static", _GuardedStaticFiles(directory=STATIC_DIR), name="static")
-app.mount("/novnc", StaticFiles(directory="/usr/share/novnc", html=True), name="novnc")
+_mount_novnc(app, "/usr/share/novnc")
 app.include_router(admin_router)
 app.include_router(content_router)
 app.include_router(issues_router)

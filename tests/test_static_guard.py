@@ -7,46 +7,11 @@
   正常静态文件 200 且 Cache-Control 仍是 no-cache，其他公开接口不受影响。
 """
 import asyncio
-import importlib.util
-import os
-import sys
-import types
 
 import pytest
 from fastapi import FastAPI
 
-
-def _import_app():
-    """只为 import 期扫清两个与本任务无关的环境缺口，运行行为一点不改：
-
-    - app.py 顶层 `import websockets`（语音代理的 WS 用），测试环境没装时补个空模块；
-    - `app.mount("/novnc", StaticFiles("/usr/share/novnc"))` 在目录不存在时 import
-      期就抛 RuntimeError（本机没装 noVNC），这里让那一次存在性检查通过——测试
-      不会请求 /novnc。
-    """
-    stubbed_ws = None
-    if importlib.util.find_spec("websockets") is None:
-        stubbed_ws = types.ModuleType("websockets")
-        sys.modules["websockets"] = stubbed_ws
-    real_isdir = os.path.isdir
-
-    def _isdir(path):
-        if str(path) == "/usr/share/novnc":
-            return True
-        return real_isdir(path)
-
-    os.path.isdir = _isdir
-    try:
-        from deck.web import app as app_module  # noqa: F401
-    finally:
-        os.path.isdir = real_isdir
-        if stubbed_ws is not None:                  # 别把桩留给别的测试
-            sys.modules.pop("websockets", None)
-    return app_module
-
-
-web_app = _import_app()
-
+from deck.web import app as web_app
 
 # ---------------- ASGI 小工具 ----------------
 
@@ -169,6 +134,20 @@ def static_app(tmp_path):
 
 
 # ---------------- 真实 app 的挂载与集成 ----------------
+
+def test_noVNC缺失时启动正常且安装后能访问接管页面(tmp_path):
+    directory = tmp_path / "novnc"
+    app = FastAPI()
+    web_app._mount_novnc(app, directory)
+    assert _get(app, "/novnc/vnc_lite.html")[0] == 404
+
+    directory.mkdir()
+    (directory / "vnc_lite.html").write_text("VNC", encoding="utf-8")
+    web_app._mount_novnc(app, directory)
+    status, _, body = _get(app, "/novnc/vnc_lite.html")
+    assert status == 200
+    assert body == b"VNC"
+
 
 def test_static挂载已换成守卫版():
     mount = _static_mount(web_app.app)
