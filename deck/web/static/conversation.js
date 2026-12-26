@@ -212,11 +212,12 @@ window.createConversation = function createConversation(hooks) {
     const cancel = () => { clearTimeout(timer); timer = null; };
     bubble.addEventListener('pointerdown', event => {
       cancel();
-      if (event.pointerType !== 'touch' || event.target.closest('a, button, input, textarea, details, img, iframe')) return;
+      if (event.pointerType !== 'touch' || event.target.closest('a, button, input, textarea, summary, img, iframe')) return;
+      if (event.target.closest('details') && !event.target.closest('.content')) return;
       x = event.clientX;
       y = event.clientY;
       timer = setTimeout(() => {
-        if (bubble.isConnected && !dialog) show();
+        if (bubble.isConnected && !dialog) show(event.target);
       }, 450);
     });
     bubble.addEventListener('pointermove', event => {
@@ -243,25 +244,39 @@ window.createConversation = function createConversation(hooks) {
       }
       state = { bar, column };
       messages.set(row, state);
-      const show = () => {
+      const sourceAt = node => {
+        for (; node && node !== bubble; node = node.parentNode) {
+          const source = hooks.sourceOf(node);
+          if (source) return source;
+        }
+      };
+      const show = target => {
         const selection = window.getSelection();
         const selected = selection && bubble.contains(selection.anchorNode) && bubble.contains(selection.focusNode)
           ? selection.toString().trim() : '';
-        actions(state, selected);
+        // 点击时锁定对应段，后续流式正文仍可继续更新这个气泡。
+        const start = selected && sourceAt(selection.anchorNode);
+        const source = sourceAt(target) || start || state.item;
+        const withinSource = !start || (start === source && sourceAt(selection.focusNode) === source);
+        actions({ item: source }, withinSource ? selected : '');
       };
-      const more = button('引用 ···', show, 'msg-act cv-more');
+      const more = button('', () => show(), 'msg-act cv-more');
+      more.innerHTML = `<span><svg viewBox="0 0 20 20" aria-hidden="true" fill="currentColor">
+        <path d="M3 4h6v5c0 3.7-1.9 6.1-5.3 7.1l-.8-2.2C5 13.1 6 12 6.1 10H3zm9 0h6v5c0 3.7-1.9 6.1-5.3 7.1l-.8-2.2C14 13.1 15 12 15.1 10H12z"/>
+      </svg>引用</span>`;
       more.title = '引用或创建分支';
-      more.setAttribute('aria-label', '消息操作');
+      more.setAttribute('aria-label', '引用及更多消息操作');
+      more.setAttribute('aria-haspopup', 'dialog');
       more.addEventListener('mousedown', event => event.preventDefault()); // 保留鼠标选区
       bar.append(more);
       state.more = more;
-      longPress(bubble, () => { if (!more.hidden) show(); });
+      longPress(bubble, target => { if (!more.hidden) show(target); });
     }
     state.item = item;
     state.more.hidden = !item.id && !item.turn_id;
-    // 同一轮的多条答复可能包含相同文字，只有当初选中的那一段能绑定草稿。
+    // 只给生成中的草稿补编号。旧历史可能没有段号，重绘时不能覆盖已选的消息。
     if (item.id && item.turn_id && item.role === 'assistant' && reply?.turn === item.turn_id &&
-        reply.sid === sessionId() && reply.segment === item.segment) {
+        !reply.id && reply.sid === sessionId() && reply.segment === item.segment) {
       reply.id = item.id;
     }
     if (item.reply) {

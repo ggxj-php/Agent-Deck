@@ -259,8 +259,17 @@ const el = (tag, cls) => {
   return node;
 };
 
+// 每个正文块保留自己的引用来源。工具可能把它移入折叠区，编号也可能稍后才到。
+const answerSources = new WeakMap();
+function markAnswerPart(turn, node) {
+  if (!turn.item) return;
+  answerSources.set(node, turn.item);
+  turn.item.anchor ||= node;
+}
+
 const conversation = window.createConversation?.({
   sessionId: () => sessionId,
+  sourceOf: node => answerSources.get(node),
   refreshSessions: loadSessions,
   jump: (sid, mid) => switchSession(sid, mid),
   branch: async ({ id }) => {
@@ -294,7 +303,10 @@ const chatQueue = window.createChatQueue?.({
 });
 
 function describeMessage(row, item) {
-  if (item.id) row.dataset.messageId = item.id;
+  if (item.id) {
+    row.dataset.messageId = item.id;
+    if (item.anchor) item.anchor.dataset.segmentId = item.id;
+  }
   conversation?.message(row, item);
 }
 
@@ -1193,14 +1205,14 @@ function _isInternalHistoryItem(item) {
 }
 
 function renderHistory(items, parent = messagesEl, opts = {}) {
-  // 只合并旧接口中没有编号的连续助手消息。可定位消息必须各自保留原文和编号。
+  // 旧接口没有任何编号时沿用拼接逻辑。其余段落即使共用气泡也保留各自的原文。
   const blocks = [];
   (items || []).forEach((item) => {
     if (_isInternalHistoryItem(item)) return;
     const role = item.role === 'user' ? 'user' : 'assistant';
     const text = role === 'user' ? _cleanHistoryUserText(item.text) : String(item.text || '');
     const last = blocks[blocks.length - 1];
-    if (!item.id && !last?.id && role === 'assistant' && last?.role === 'assistant') {
+    if (!item.id && !last?.id && !item.turn_id && !last?.turn_id && role === 'assistant' && last?.role === 'assistant') {
       last.text += (last.text ? '\n' : '') + text;
     } else {
       blocks.push({ ...item, role, text });
@@ -1208,8 +1220,10 @@ function renderHistory(items, parent = messagesEl, opts = {}) {
   });
 
   const scroll = opts.scroll !== false;
+  let turn;
   blocks.forEach((block) => {
     if (block.role === 'user') {
+      turn = null;
       const ids = [];
       const re = new RegExp(HISTORY_IMG_MARK);
       let hit;
@@ -1224,15 +1238,17 @@ function renderHistory(items, parent = messagesEl, opts = {}) {
       if (block.id) describeMessage(row, { ...block, text: body });
       return;
     }
-    const row = renderAssistantBlock(block.text, parent, scroll);
-    if (block.id) describeMessage(row, block);
+    if (!block.turn_id || block.turn_id !== turn?.item.turn_id) turn = addAgent(parent, scroll);
+    turn.item = block;
+    turn.content = null;
+    renderAssistantBlock(turn, block.text);
+    if (block.id) describeMessage(turn.row, block);
   });
   if (parent === messagesEl) updateEmptyHero(blocks.length > 0);
 }
 
 /* 渲染一条 assistant 正文：按 [[artifact:...]] 切成几段，段内再处理表情包标记 */
-function renderAssistantBlock(text, parent = messagesEl, scroll = true) {
-  const turn = addAgent(parent, scroll);
+function renderAssistantBlock(turn, text) {
   ARTIFACT_MARK.lastIndex = 0;
   let last = 0;
   let hit;
@@ -1241,15 +1257,17 @@ function renderAssistantBlock(text, parent = messagesEl, scroll = true) {
     // 关键：把当前正文块「封口」，卡片后面的文字会另起一块排到卡片下方，
     // 不然它们还会往同一个 .content 里追加，DOM 上就都跑到卡片前面去了
     turn.content = null;
-    turn.bubble.appendChild(buildArtifactCard(hit[1], hit[2] || '', String(hit[3] || '').toLowerCase() === 'deliverable'));
+    const card = buildArtifactCard(hit[1], hit[2] || '', String(hit[3] || '').toLowerCase() === 'deliverable');
+    markAnswerPart(turn, card);
+    turn.bubble.appendChild(card);
     last = hit.index + hit[0].length;
   }
   renderAssistantText(turn, text.slice(last));
+  flushQueuedStickers(turn, true);
   if (turn.content) scheduleRender(turn.content);
   // 历史消息里也可能残留“画完图又接着写正文”的中间位置标记：渲染完统一把交付图沉到底部
   const deliverables = Array.from(turn.bubble.querySelectorAll('.artifact.deliverable'));
   deliverables.forEach((node) => turn.bubble.appendChild(node));
-  return turn.row;
 }
 
 /* 段内：正文 + 表情包标记 */
@@ -1357,6 +1375,7 @@ function contentChunk(turn, text) {
   settleThinking(turn);
   if (!turn.content) {
     const box = el('div', 'content');
+    markAnswerPart(turn, box);
     // 流式正文始终放在执行过程组外面：组默认折叠，答案在跑的时候就该看得见。
     // 后面的工具/中间产物开始时，toolStart / addArtifact 才把上一段收进组里。
     turn.bubble.appendChild(box);
@@ -1755,11 +1774,8 @@ function finishTodo(turn) {
 function removeArtifactCard(turn, event) {
   const id = String(event.id || '').replace(/[^0-9a-f]/gi, '');
   if (!id) return;
-  [turn.bubble, ...(turn.segments || []).map(({ row }) => row)].forEach((root) => {
-    if (!root || !root.querySelectorAll) return;
-    root.querySelectorAll('.artifact').forEach((card) => {
-      if (card.dataset && card.dataset.artifactId === id) card.remove();
-    });
+  turn.bubble.querySelectorAll('.artifact').forEach((card) => {
+    if (card.dataset.artifactId === id) card.remove();
   });
 }
 
@@ -2173,8 +2189,11 @@ function streamUrl(id, since, turnId) {
 }
 
 function messageById(id) {
-  return Number.isSafeInteger(id) && id > 0
-    ? messagesEl.querySelector(`.msg[data-message-id="${id}"]`) : null;
+  if (!Number.isSafeInteger(id) || id <= 0) return null;
+  const row = messagesEl.querySelector(`.msg[data-message-id="${id}"]`);
+  if (row) return row;
+  const part = messagesEl.querySelector(`[data-segment-id="${id}"]`);
+  return answerSources.get(part)?.id === id ? part.closest('.msg') : null;
 }
 
 async function maybeAttachLive(id, tail, { expected, retries = 2 } = {}) {
@@ -2334,7 +2353,7 @@ async function fetchHistoryPage(id, cursor = 0, newer = false) {
     const q = cursor
       ? `?limit=${HISTORY_PAGE_SIZE}&${newer ? 'after' : 'before'}=${cursor}&with_context=0`
       : `?limit=${HISTORY_PAGE_SIZE}`;
-    const resp = await fetch(`/api/sessions/${id}/messages${q}`, { cache: 'no-store', signal: AbortSignal.timeout(15000) });
+    const resp = await fetch(`/api/sessions/${id}/messages${q}&whole_turns=1`, { cache: 'no-store', signal: AbortSignal.timeout(15000) });
     if (!resp.ok) return null;
     return await resp.json();
   } catch (err) {
@@ -2366,12 +2385,16 @@ async function loadTodoSnapshot(id) {
 function locateMessage(mid) {
   const row = messageById(mid);
   if (!row) return false;
+  const parts = row.querySelectorAll('[data-segment-id]');
+  const target = parts.length > 1 ? Array.from(parts).find(node => answerSources.get(node)?.id === mid) || row : row;
+  const process = target.closest('details.process');
+  if (process) process.open = true;
   clearInterval(pinTimer);
   messagesEl.querySelector('.history-target')?.classList.remove('history-target');
-  row.classList.add('history-target');
-  row.scrollIntoView({ block: 'center' });
+  target.classList.add('history-target');
+  target.scrollIntoView({ block: 'center' });
   requestAnimationFrame(() => {
-    if (row.isConnected && row.classList.contains('history-target')) row.scrollIntoView({ block: 'center' });
+    if (target.isConnected && target.classList.contains('history-target')) target.scrollIntoView({ block: 'center' });
   });
   return true;
 }
@@ -2427,7 +2450,7 @@ async function switchSession(id, anchor = 0, { resetAttachments = false } = {}) 
   const request = ++sessionRequest;
   try {
     const q = anchor ? `&anchor=${encodeURIComponent(anchor)}` : '';
-    const resp = await fetch(`/api/sessions/${id}/messages?limit=${HISTORY_PAGE_SIZE}${q}`, { cache: 'no-store' });
+    const resp = await fetch(`/api/sessions/${id}/messages?limit=${HISTORY_PAGE_SIZE}&whole_turns=1${q}`, { cache: 'no-store' });
     if (busy || request !== sessionRequest) return false;
     if (!resp.ok) {
       if (anchor && resp.status === 404) {
@@ -3566,38 +3589,34 @@ function bindMessageIds(turn, event) {
   }
   if (event.assistant_id) {
     const ids = event.assistant_ids?.length ? event.assistant_ids : [event.assistant_id];
-    const segments = [...(turn.segments || []), { row: turn.row, item: turn.item }];
+    const segments = [...(turn.segments || []), turn.item];
     if (ids.length !== segments.length || ids.at(-1) !== event.assistant_id) {
       // 若旧服务的流缺少分段信息，由历史恢复准确的引用目标，不能猜测段号。
       turn.needsHistory = true;
       return;
     }
     savedStreamIds.set(turn.item.turn_id, ids);
-    segments.forEach(({ row, item }, index) => {
+    segments.forEach((item, index) => {
       item.id = ids[index];
       // 长回复可能只在历史第一页留下末几段，看不见最初的提问。用保存编号兜底去重。
       const existing = messageById(item.id);
-      if (existing && existing !== row && existing.matches('.agent')) existing.remove();
+      if (existing && existing !== turn.row && existing.matches('.agent')) existing.remove();
       item.memory_count = item.id === event.assistant_id ? event.memory_count : 0;
-      describeMessage(row, item);
+      describeMessage(turn.row, item);
     });
   }
 }
 
-// 工具可能连续执行，也可能被停止。直到出现新的可见回答才开始下一条消息。
+// 工具前后各段有独立的引用编号，但同一轮始终共用气泡、执行过程和操作栏。
 function startAnswerSegment(turn) {
   if (!turn.item || !turn.splitAnswer) return;
   turn.splitAnswer = false;
   if (!turn.item.text.trim()) return;
   settleThinking(turn);
   flushQueuedStickers(turn, true);
-  collapseProcess(turn);
   turn.segments ||= [];
-  turn.segments.push({ row: turn.row, item: turn.item });
-  const { row, bubble } = addAgent();
-  turn.row = row;
-  turn.bubble = bubble;
-  turn.process = turn.content = null;
+  turn.segments.push(turn.item);
+  turn.content = null;
   turn.item = { role: 'assistant', text: '', turn_id: turn.item.turn_id, segment: turn.segments.length };
 }
 
@@ -3714,6 +3733,7 @@ function showAskCard(turn, event, restored = false) {
   const box = el('div', 'ask-card');
   if (!restored) {
     const q = el('div', 'ask-question');
+    markAnswerPart(turn, q);
     q.textContent = event.question || '要我怎么做？';
     box.appendChild(q);
   }

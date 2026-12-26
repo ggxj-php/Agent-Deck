@@ -318,13 +318,14 @@ def test_replaying_a_partially_saved_answer_does_not_duplicate_the_first_segment
         frame({type:'content',text:'另一段'});
     }""")
     expect(chat.locator('.agent .content').last).to_have_text('另一段')
-    expect(chat.locator('.agent')).to_have_count(3,timeout=1000)
+    expect(chat.locator('.agent')).to_have_count(2, timeout=1000)  # 上一轮 + 接回的这一轮
     chat.evaluate("""() => {
         frame({type:'message_ids',user_id:11,assistant_id:13,assistant_ids:[12,13]});
         frame('[DONE]'); pipe.close();
     }""")
     expect(chat.locator('.agent[data-message-id="13"]')).to_contain_text('另一段')
-    expect(chat.locator('.agent[data-message-id="12"]')).to_have_count(1)
+    expect(chat.locator('.agent .content', has_text='半句话')).to_have_count(1)
+    assert chat.evaluate('messageById(12) === messageById(13)')
 
 
 def test_reattached_stream_times_out_and_resumes_with_its_own_offset(chat):
@@ -386,8 +387,12 @@ def test_turn_segments_keep_their_individual_ids_and_quotes(chat, boundary):
         frame({type:'message_ids',assistant_id:13,assistant_ids:[12,13],memory_count:2});
         state.running=false; frame('[DONE]'); pipe.close();
     }""", boundary)
-    expect(chat.locator('.agent[data-message-id="12"]')).to_contain_text('半句话', timeout=1200)
-    expect(chat.locator('.agent[data-message-id="13"]')).to_contain_text('最后一段')
+    row = chat.locator('.agent[data-message-id="13"]')
+    expect(row).to_contain_text('最后一段')
+    expect(row).to_contain_text('半句话')
+    expect(row.locator('.cv-more')).to_have_count(1)
+    expect(row.locator('.cv-trace')).to_have_text('本次带入了 2 条记忆')
+    assert chat.evaluate('messageById(12) === messageById(13)')
     assert chat.evaluate('replyDraft().fields.reply_to') == 12
     chat.locator('.agent[data-message-id="13"] .cv-more').click()
     chat.locator('dialog[open] .cv-quote').click()
@@ -408,12 +413,14 @@ def test_identical_segments_keep_the_newer_reference_while_enqueue_is_pending(ch
           return original(url,opts);
         };
     }""")
-    expect(chat.locator('.agent .cv-more')).to_have_count(3)
+    current = chat.locator('.agent').last
+    expect(current.locator('.content')).to_have_count(2)
+    expect(chat.locator('.agent .cv-more')).to_have_count(2)
     chat.locator('.agent .cv-more').last.click()
     chat.locator('dialog[open] .cv-quote').click()
     chat.fill('#input', '引用第二段')
     chat.click('#queue-add')
-    chat.locator('.agent .cv-more').nth(1).click()
+    current.locator('.content').first.dispatch_event('pointerdown', {'pointerType': 'touch'})
     chat.locator('dialog[open] .cv-quote').click()
     chat.evaluate("""() => {
         frame({type:'message_ids',user_id:11,assistant_id:13,assistant_ids:[12,13]});

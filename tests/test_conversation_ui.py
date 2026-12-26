@@ -27,6 +27,19 @@ def page(make_page):  # noqa: F811
     return p
 
 
+def test_quote_control_fits_narrow_screen_and_opens_menu(page):
+    for row in page.locator('.msg').all():
+        control = row.locator('.cv-more')
+        expect(control).to_have_text('引用')
+        expect(control.locator('svg')).to_be_visible()
+        expect(control).to_have_attribute('aria-haspopup', 'dialog')
+        assert control.bounding_box()['height'] >= 40
+        assert row.locator('.msg-acts').evaluate('bar => bar.scrollWidth <= bar.clientWidth')
+    page.locator('.msg.agent .cv-more').click()
+    expect(page.get_by_role('button', name='选段引用')).to_be_visible()
+    expect(page.get_by_role('button', name='从这里创建分支')).to_be_visible()
+
+
 def test_reply_uses_selected_id_preserves_draft_and_ignores_old_sessions(page):
     page.fill("#input", "还没写完")
     page.locator(".msg.user").last.get_by_role("button", name="消息操作").click()
@@ -118,7 +131,9 @@ def test_two_matching_segments_keep_the_selected_message_id(page):
           handleEvent(liveTurn, {type:'content', text:'同一段话'});
         }"""
     )
-    page.locator(".msg.agent").nth(-2).get_by_role("button", name="消息操作").click()
+    row = page.locator('.msg.agent').last
+    expect(row.locator('.content')).to_have_count(2)
+    row.locator('.content').first.dispatch_event('pointerdown', {'pointerType': 'touch'})
     page.get_by_role("button", name="引用当前内容").click()
     assert page.evaluate("conversation.payload()") == {
         "reply_turn_id": "run-2", "quote": "同一段话", "reply_segment": 0,
@@ -127,6 +142,83 @@ def test_two_matching_segments_keep_the_selected_message_id(page):
     page.evaluate("""handleEvent(liveTurn, {type:'message_ids', turn_id:'run-2',
                    assistant_id:42, assistant_ids:[41,42]})""")
     assert page.evaluate("conversation.payload()") == {"reply_to": 41, "quote": "同一段话"}
+
+
+def test_fish_and_tools_share_one_reply_and_keep_earlier_text_reachable(page):
+    page.route('**/api/shoal?*', lambda route: route.fulfill(json={'items': [
+        {'slot': 1, 'title': '查长春天气', 'state': 'done'}]}))
+    page.evaluate("""() => {
+      messagesEl.replaceChildren();
+      const turn = addAgent();
+      turn.item = {role:'assistant', text:'', turn_id:'weather', segment:0};
+      for (const event of [
+        {type:'thinking', text:'检查日期'}, {type:'content', text:'派一条小鱼。'},
+        {type:'tool_start', name:'delegate_fish'},
+        {type:'shoal', session_id:sessionId, batch:'fish', finished:true},
+        {type:'tool_end', name:'delegate_fish'}, {type:'thinking', text:'核对温度'},
+        {type:'content', text:'查到了。'}, {type:'tool_start', name:'search'},
+        {type:'tool_end', name:'search', result:'原始结果'},
+        {type:'content', text:'搜索结果有缓存。'}, {type:'answer_break'},
+        {type:'content', text:'宽城区今天晴。'}, {type:'answer'},
+        {type:'message_ids', turn_id:'weather', assistant_id:44, assistant_ids:[41,42,43,44], memory_count:5},
+      ]) handleEvent(turn, event);
+      collapseProcess(turn);
+    }""")
+    row = page.locator('.msg.agent')
+    expect(row).to_have_count(1)
+    for selector in ['.avatar', '.bubble', '.process', '.cv-more', '.cv-trace', '.shoal-card']:
+        expect(row.locator(selector)).to_have_count(1)
+    expect(row.locator('.shoal-card')).to_contain_text('查长春天气')
+    expect(row.locator('.cv-trace')).to_have_text('本次带入了 5 条记忆')
+    expect(row.locator('.process[open]')).to_have_count(0)
+    expect(row.locator('.content').last).to_be_visible()
+    expect(row.locator('.content').last).to_have_text('宽城区今天晴。')
+    assert page.evaluate('locateMessage(42)')
+    expect(page.locator('.history-target')).to_have_text('查到了。')
+    expect(page.locator('.history-target')).to_be_in_viewport()
+    page.locator('.history-target').dispatch_event('pointerdown', {'pointerType': 'touch'})
+    page.get_by_role('button', name='引用这条消息').click()
+    assert page.evaluate('conversation.payload()') == {'reply_to': 42}
+
+
+def test_history_groups_only_one_turn_and_selection_resolves_its_source(page):
+    page.evaluate("""() => {
+      messagesEl.replaceChildren();
+      renderHistory([
+        {id:31, role:'assistant', turn_id:'a', text:'第一段原文'},
+        {id:32, role:'assistant', turn_id:'a', text:'第二段原文', memory_count:2},
+        {id:33, role:'assistant', turn_id:'b', text:'另一轮'},
+        {id:34, role:'user', text:'接着说'},
+        {id:35, role:'assistant', turn_id:'b', text:'新的回答'},
+      ]);
+    }""")
+    expect(page.locator('.agent')).to_have_count(3)
+    row = page.locator('.agent').first
+    expect(row.locator('.content')).to_have_text(['第一段原文', '第二段原文'])
+    expect(row.locator('.cv-more')).to_have_count(1)
+    expect(row.locator('.cv-trace')).to_have_count(1)
+    row.locator('.content p').first.evaluate('p => getSelection().setBaseAndExtent(p.firstChild, 0, p.firstChild, 3)')
+    row.locator('.cv-more').click()
+    page.get_by_role('button', name='引用所选文字').click()
+    assert page.evaluate('conversation.payload()') == {'reply_to': 31, 'quote': '第一段'}
+
+
+def test_reloading_legacy_turn_without_segment_numbers_keeps_quoted_id(page):
+    page.evaluate("""() => {
+      window.reloadHistory = () => {
+        messagesEl.replaceChildren();
+        renderHistory([
+          {id:31, role:'assistant', turn_id:'old', text:'第一段原文'},
+          {id:32, role:'assistant', turn_id:'old', text:'第二段原文'},
+        ]);
+      };
+      reloadHistory();
+    }""")
+    page.locator('.content').first.dispatch_event('pointerdown', {'pointerType': 'touch'})
+    page.get_by_role('button', name='引用这条消息').click()
+    assert page.evaluate('conversation.payload()') == {'reply_to': 31}
+    page.evaluate('reloadHistory()')
+    assert page.evaluate('conversation.payload()') == {'reply_to': 31}
 
 
 def test_branch_double_click_creates_only_one_session(page):

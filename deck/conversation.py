@@ -112,12 +112,19 @@ def branch(owner, sid, mid):
         conn.execute('INSERT INTO sessions(id,user_id,title,created_at,updated_at) VALUES(?,?,?,?,?)',
                      (new_sid, owner, title, now, now))
         mapping = {}
+        turns = {}
         for row in conn.execute('SELECT id,payload,ts FROM messages WHERE session_id=? ORDER BY seq', (sid,)):
             item = _visible(row)
             if not item:
                 continue
             body = {'role': item['role'], 'content': item['text'] or '（原消息仅含媒体或附件）',
                     '_branched': True}
+            if tid := item.get('turn_id'):
+                if tid not in turns:
+                    turns[tid] = uuid.uuid4().hex
+                body['_turn_id'] = turns[tid]
+                if 'segment' in item:
+                    body['_turn_segment'] = item['segment']
             ref = item.get('reply')
             if ref and ref['id'] in mapping:
                 body['_reply'] = {**ref, 'id': mapping[ref['id']]}

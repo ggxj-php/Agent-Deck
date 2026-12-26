@@ -83,6 +83,44 @@ def test_search_all_owned_sessions_redaction_and_exact_jump(chats):
     assert more['history'][0]['id'] > page['newest_id']
 
 
+def test_history_keeps_turn_together_at_page_edges_and_in_a_branch(chats):
+    c, sid, _ = chats
+    ids = store.save_messages(sid, [
+        {'role': 'user', 'content': '天气'},
+        {'role': 'assistant', 'content': '去看看'},
+        {'role': 'tool', 'content': '内部'},
+        {'role': 'assistant', 'content': '天气晴'},
+        {'role': 'user', 'content': '好'},
+    ], answer_turns={1: ('sun', 0), 3: ('sun', 1)})
+    path = f'/api/sessions/{sid}/messages'
+    assert len(c.get(path, params={'limit': 1, 'anchor': ids[1]}).json()['history']) == 1
+    for params in [{'anchor': ids[0]}, {'anchor': ids[1]}, {'anchor': ids[3]}, {'before': ids[4]}, {'after': ids[0]}]:
+        page = c.get(path, params={'limit': 1, 'whole_turns': True, **params}).json()
+        expected = [ids[1], ids[3]] if 'after' in params else [ids[0], ids[1], ids[3]]
+        assert [item['id'] for item in page['history']] == expected
+        assert page['has_more'] == ('after' in params) and page['has_newer']
+        assert (page['oldest_id'], page['newest_id']) == (expected[0], ids[3])
+    fork = web.conversation.branch(1, sid, ids[3])
+    first, second = rows(fork['id'])[-2:]
+    assert first['turn_id'] == second['turn_id'] != 'sun'
+    assert [first['id'], second['id']] != [ids[1], ids[3]]
+
+
+def test_reconnect_page_includes_the_question_before_a_long_partial_answer(chats):
+    c, sid, _ = chats
+    messages = [{'role': 'user', 'content': '上一轮'}, {'role': 'assistant', 'content': '已完成'},
+                {'role': 'user', 'content': '本轮提问'}]
+    messages.extend({'role': 'assistant', 'content': f'第{i}段'} for i in range(31))
+    ids = store.save_messages(sid, messages, answer_turns={i + 3: ('live', i) for i in range(31)})
+    path = f'/api/sessions/{sid}/messages'
+    params = {'limit': 30, 'whole_turns': True}
+    latest = c.get(path, params=params).json()
+    assert latest['oldest_id'] == ids[2]
+    assert [item['id'] for item in latest['history']] == ids[2:]
+    earlier = c.get(path, params={**params, 'before': latest['oldest_id']}).json()
+    assert [item['id'] for item in earlier['history']] == ids[:2]
+
+
 def test_branch_copies_only_visible_prefix_and_remaps_replies(chats):
     c, sid, other = chats
     history = store.load_messages(sid, for_model=True)
@@ -190,6 +228,8 @@ def test_live_ids_align_with_history_and_only_latest_answer_has_refs(chats, monk
             assert events[0]['user_id'] == events[-1]['user_id'] and events[0]['assistant_id'] is None
         assert events[-1]['assistant_id'] == current[-1]['id']
         assert events[-1]['assistant_ids'] == [current[-2]['id'], current[-1]['id']]
+        page = c.get(f'/api/sessions/{sid}/messages', params={'limit': 2}).json()
+        assert [(p['turn_id'], p['segment']) for p in page['history']] == [(tid, 0), (tid, 1)]
         assert web.conversation.resolve_reply(sid, reply_turn_id=tid, quote='先看')['id'] == current[-2]['id']
         assert events[-1]['memory_count'] == current[-1]['memory_count'] == 1
         assert 'memory_count' not in current[-2] and refs[0]['tag'] not in resp.text
@@ -235,7 +275,7 @@ def test_offline_confirmation_is_a_durable_visible_question_only(chats, monkeypa
     resp = c.post('/api/chat', json={'session_id': sid, 'message': '选目的地'})
     question = rows(sid)[-1]
     assert question == {'role': 'assistant', 'id': _ids(resp)[-1]['assistant_id'],
-                        'text': ask['question'], 'await_user': ask}
+                        'text': ask['question'], 'await_user': ask, 'turn_id': resp.headers['X-Turn-Id'], 'segment': 0}
     assert web.hub.live(sid).awaiting_user and not web.hub.live(sid).advance_queue
     assert '_await_user' not in core._sendable(store.load_messages(sid, for_model=True))[-1]
     branch = web.conversation.branch(1, sid, question['id'])
@@ -260,7 +300,7 @@ def test_stopped_quote_matches_only_published_text(chats, monkeypatch):
     first = c.post('/api/chat', json={'session_id': sid, 'message': '开始'})
     tid = first.headers['X-Turn-Id']
     mid = _ids(first)[-1]['assistant_id']
-    assert rows(sid)[-1] == {'role': 'assistant', 'text': '刚说到第三站', 'id': mid}
+    assert rows(sid)[-1] == {'role': 'assistant', 'text': '刚说到第三站', 'id': mid, 'turn_id': tid, 'segment': 0}
     body = {'session_id': sid, 'message': '详细说', 'reply_turn_id': tid, 'after_turn_id': tid}
     assert c.post('/api/chat', json={**body, 'reply_turn_id': 'other', 'quote': '第三站'}).status_code == 422
     assert c.post('/api/chat', json={**body, 'quote': '未公开'}).status_code in (404, 422)
@@ -308,7 +348,7 @@ def test_stopped_after_todo_nudge_keeps_separate_ids(chats, monkeypatch):
     save = store.save_messages
 
     def late_save(*args, **kwargs):
-        if 'answer_turns' not in kwargs:
+        if not kwargs.get('answer_turns'):
             raise OSError('初次保存和部分保存都失败')
         return save(*args, **kwargs)
 

@@ -211,6 +211,10 @@ def display(messages, with_ids=False):
             item = {"role": role, "text": text}
             if with_ids and message.get("_msg_id") is not None:
                 item["id"] = int(message["_msg_id"])
+                if role == 'assistant' and message.get('_turn_id'):
+                    item['turn_id'] = message['_turn_id']
+                    if '_turn_segment' in message:
+                        item['segment'] = message['_turn_segment']
                 if role == 'user' and message.get('_reply'):
                     item['reply'] = message['_reply']
                 if role == 'assistant' and message.get('_memory_refs'):

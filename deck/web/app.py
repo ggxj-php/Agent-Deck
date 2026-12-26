@@ -1067,7 +1067,8 @@ def branch_session(session_id: str, req: BranchRequest, request: Request):
 
 @app.get("/api/sessions/{session_id}/messages")
 def session_messages(session_id: str, request: Request, limit: int = 0,
-                     before: int = 0, with_context: bool = True, anchor: int = 0, after: int = 0):
+                     before: int = 0, with_context: bool = True, anchor: int = 0, after: int = 0,
+                     whole_turns: bool = False):
     """侧边栏切换会话时，把历史取回来渲染。
 
     limit=0 保留旧行为（一次返回全部），兼容 App / 第三方客户端。
@@ -1103,6 +1104,17 @@ def session_messages(session_id: str, request: Request, limit: int = 0,
         if not anchor and not after:
             start = max(0, end - size)
         end = min(end, start + size)
+        # 重接实时流时需要原提问来替换已保存的半轮回复。补齐页边缘，但不越过游标。
+        if whole_turns and start < end:
+            def inside_turn(index):
+                turn_id = items[index].get('turn_id')
+                previous = items[index - 1]
+                return turn_id and (previous['role'] == 'user' or previous.get('turn_id') == turn_id)
+
+            while not after and start > 0 and inside_turn(start):
+                start -= 1
+            while not before and end < total and inside_turn(end):
+                end += 1
         items = items[start:end]
     return {
         "session": {"id": sess["id"], "title": sess["title"]},
@@ -1548,6 +1560,7 @@ def _start_chat(req: ChatRequest, user: dict, interactive: bool):
                         req.session_id, current_messages,
                         bool(agent.cut_off or needs_resume),
                         first_user_text=(memory_source if is_first else ""),
+                        answer_turns={i: (turn.id, n) for n, i in enumerate(_answer_indices(current_messages))},
                     )
                     if ids:
                         for msg, mid in zip(current_messages, ids):
