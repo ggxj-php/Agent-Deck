@@ -267,6 +267,43 @@ def test_切换会话清空待发附件并丢弃迟到的上传(make_page):
     assert page.evaluate('() => pendingFiles.length') == 0
 
 
+@pytest.mark.parametrize('deleted_elsewhere', [False, True])
+def test_唯一会话删除后新会话不继承待发附件(make_page, deleted_elsewhere):
+    page, fake = make_page()
+    page.wait_for_function("() => sessionId === 's0' && !busy")
+    fake.sessions = fake.sessions[:1]
+    page.evaluate('loadSessions()')
+    page.evaluate("""() => {
+        pendingImages.push('data:image/png;base64,AA==');
+        pendingFiles.push({id: 'ready', name: 'ready.txt', size: 5});
+        renderAttachBar();
+        const original = window.fetch;
+        window.fetch = (url, ...args) => url !== '/api/uploads/file' ? original(url, ...args)
+          : new Promise(resolve => {
+              window.finishUpload = () => resolve({ok: true, json: async () => ({
+                file: {id: 'late', name: 'late.txt', size: 4}
+              })});
+            });
+        uploadFileEntry(new File(['late'], 'late.txt', {type: 'text/plain'}));
+    }""")
+    page.wait_for_function("() => typeof window.finishUpload === 'function'")
+    expect(page.locator('#attach-bar')).to_be_visible()
+    _open_sidebar(page)
+    fake.sessions.clear()
+    if deleted_elsewhere:
+        page.route('**/api/sessions/s0/messages?*', lambda route: route.fulfill(status=404))
+        page.locator('.side-item-title').click()
+    else:
+        page.once('dialog', lambda dialog: dialog.accept())
+        page.locator('.side-item-del').click()
+    page.wait_for_function("() => sessionId === 's-new'")
+    if not deleted_elsewhere:
+        assert fake.called('DELETE', '/api/sessions/s0')
+    page.evaluate('window.finishUpload()')
+    assert page.evaluate('[pendingImages.length, pendingFiles.map(f => f.id)]') == [0, []]
+    expect(page.locator('#attach-bar')).to_be_hidden()
+
+
 def _new_turn(page):
     """清空聊天区，造一条靠 app.js 真实函数驱动的 turn。"""
     page.evaluate(

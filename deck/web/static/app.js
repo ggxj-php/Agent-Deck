@@ -2242,6 +2242,7 @@ async function maybeAttachLive(id, tail, { expected, retries = 2 } = {}) {
 
 function leaveSession() {
   sessionRequest += 1;
+  clearImage();
   sessionId = null;
   sessionStorage.removeItem(STORAGE_KEY);
   resetHistoryPager();
@@ -2481,7 +2482,6 @@ sideToggleEl.addEventListener('click', openSidebar);
 sideScrimEl.addEventListener('click', closeSidebar);
 sideNewEl.addEventListener('click', async () => {
   if (busy) return;
-  clearImage();
   messagesEl.innerHTML = '';
   leaveSession();
   paintContext(null);
@@ -4270,7 +4270,6 @@ formEl.addEventListener('submit', (e) => {
 
 newChatEl.addEventListener('click', async () => {
   if (busy) return;
-  clearImage();
   messagesEl.innerHTML = '';
   leaveSession();
   paintContext(null);      // 新会话，占用归零
