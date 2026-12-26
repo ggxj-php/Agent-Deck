@@ -10,6 +10,7 @@ import asyncio
 import base64
 import hashlib
 import io
+import ipaddress
 import json
 import os
 import re
@@ -37,7 +38,10 @@ from .. import (
     cleanup,
     context,
     db,
+    email_auth,
     git_approval,
+    mail_queue,
+    memory_growth,
     sandbox,
     settings,
     share,
@@ -163,22 +167,27 @@ class _Limiter:
         self._lock = threading.Lock()
 
     def ok(self, key):
-        now = time.time()
+        return not self.retry_after(key)
+
+    def retry_after(self, key):
+        import math
         with self._lock:
+            now = time.time()
             if len(self._hits) > 5000:        # 兜底防内存涨爆
                 self._hits.clear()
             stamps = [t for t in self._hits.get(key, []) if now - t < self.window]
             if len(stamps) >= self.limit:
                 self._hits[key] = stamps
-                return False
+                return max(1, math.ceil(stamps[0] + self.window - now))
             stamps.append(now)
             self._hits[key] = stamps
-            return True
+            return 0
 
 
 _login_limiter = _Limiter(10 * 60, 10)     # 10 分钟内最多试 10 次
 _register_limiter = _Limiter(3600, 5)      # 1 小时最多注册 5 个（按 IP）
 _captcha_limiter = _Limiter(10 * 60, 40)   # 10 分钟最多刷 40 张验证码（按 IP）
+_forgot_limiter = _Limiter(10 * 60, 30)    # 忘记密码查用户名/发链接：每 IP+UA 10 分钟 30 次
 
 
 # ---------------- 每会话的串行锁 ----------------
@@ -208,7 +217,15 @@ PUBLIC_PREFIXES = (
     # 公网直链：机器之间拉文件用（视频渲染服务下载背景音乐），靠 token 授权，不是登录态
     "/s/",
 )
-PUBLIC_EXACT = {"/login"}
+PUBLIC_EXACT = {
+    "/login",
+    "/reset-password",
+    "/api/auth/email/send-code",
+    "/api/auth/email/register",
+    "/api/auth/password/reset/hint",
+    "/api/auth/password/reset/request",
+    "/api/auth/password/reset",
+}
 
 
 def _is_https(request):
@@ -228,10 +245,43 @@ def _set_login_cookie(response, token, request):
 
 
 def _client_ip(request):
-    forwarded = request.headers.get("x-forwarded-for")
-    if forwarded:
-        return forwarded.split(",")[0].strip()
-    return request.client.host if request.client else ""
+    """真实客户端 IP：只有来自本机/内网反代时才采信代理头。
+
+    线上 Nginx 在 127.0.0.1 上反代并写 X-Real-IP；直连公网端口的请求即使伪造
+    X-Forwarded-For 也不会被当成真实 IP，避免邮箱限频被绕过。
+    """
+    peer = request.client.host if request.client else ""
+    try:
+        peer_ip = ipaddress.ip_address(peer)
+    except ValueError:
+        peer_ip = None
+    trusted_nets = (
+        ipaddress.ip_network("127.0.0.0/8"),
+        ipaddress.ip_network("::1/128"),
+        ipaddress.ip_network("10.0.0.0/8"),
+        ipaddress.ip_network("172.16.0.0/12"),
+        ipaddress.ip_network("192.168.0.0/16"),
+    )
+    trusted = bool(
+        peer_ip and any(peer_ip in net for net in trusted_nets
+                        if peer_ip.version == net.version)
+    )
+    if trusted:
+        candidates = []
+        real = (request.headers.get("x-real-ip") or "").strip()
+        if real:
+            candidates.append(real)
+        forwarded = request.headers.get("x-forwarded-for") or ""
+        if forwarded:
+            candidates.extend(part.strip() for part in forwarded.split(","))
+        for candidate in candidates:
+            try:
+                return str(ipaddress.ip_address(candidate))
+            except ValueError:
+                continue
+    if peer_ip is not None:
+        return str(peer_ip)
+    return peer
 
 
 def _user_of(request):
@@ -290,9 +340,13 @@ async def lifespan(_app):
     _start_upload_sweeper()
     # 备用网关体检：启动就查一次，之后每 30 秒一次；没配 token 的话它自己不查也不发。
     gateway_tool.start_monitor()
+    stop_mail = mail_queue.start()
+    stop_growth = memory_growth.start()
     try:
         yield
     finally:
+        stop_growth()
+        stop_mail()
         gateway_tool.stop_monitor()
 
 
@@ -447,11 +501,25 @@ def login_page(request: Request):
     return FileResponse(os.path.join(STATIC_DIR, "login.html"))
 
 
+@app.get("/reset-password", include_in_schema=False)
+def reset_password_page():
+    """邮箱改密码链接打开的页面。不要求登录，也不透传 Referer。"""
+    return FileResponse(
+        os.path.join(STATIC_DIR, "reset-password.html"),
+        headers={
+            "Cache-Control": "no-store, no-cache, must-revalidate, private",
+            "Referrer-Policy": "no-referrer",
+            "X-Robots-Tag": "noindex, nofollow",
+        },
+    )
+
+
 # ---------------- 账号 ----------------
 
 
 class AuthRequest(BaseModel):
     name: str = ""
+    identifier: str = ""       # 新客户端用：用户名或邮箱；老客户端仍传 name
     password: str = ""
     invite: str = ""
     # 只有注册要填：图形验证码的 id 和用户看到的答案
@@ -463,8 +531,8 @@ class AuthRequest(BaseModel):
 def get_captcha(request: Request):
     """发一张图形验证码。注册前要先拿到它，不然注册接口一律拒绝。"""
     ip = _client_ip(request)
-    if not _captcha_limiter.ok(ip):
-        raise HTTPException(status_code=429, detail="验证码刷太多次了，过一会儿再试")
+    if wait := _captcha_limiter.retry_after(ip):
+        return _email_error(email_auth.EmailAuthError("验证码刷太多次了，过一会儿再试", 429, wait))
     ident, data_url = captcha.new_data_url(ip)
     return {"id": ident, "image": data_url, "ttl": captcha.TTL}
 
@@ -472,8 +540,8 @@ def get_captcha(request: Request):
 @app.post("/api/auth/register")
 def register(req: AuthRequest, request: Request):
     ip = _client_ip(request)
-    if not _register_limiter.ok(ip):
-        raise HTTPException(status_code=429, detail="注册太频繁了，过一会儿再试")
+    if wait := _register_limiter.retry_after(ip):
+        return _email_error(email_auth.EmailAuthError("注册太频繁了，过一会儿再试", 429, wait))
     ok, why = captcha.verify(req.captcha_id, req.captcha)
     if not ok:
         raise HTTPException(status_code=400, detail=why)
@@ -489,9 +557,12 @@ def register(req: AuthRequest, request: Request):
 @app.post("/api/auth/login")
 def login(req: AuthRequest, request: Request):
     ip = _client_ip(request)
-    if not _login_limiter.ok(ip + "|" + (req.name or "")):
-        raise HTTPException(status_code=429, detail="试太多次了，歇 10 分钟再来")
-    user, reason = auth.lookup(req.name, req.password)
+    identifier = (req.identifier or req.name or "").strip()
+    if not identifier or not req.password:
+        raise HTTPException(status_code=400, detail="用户名/邮箱和密码都得填")
+    if wait := _login_limiter.retry_after(ip + "|" + identifier.lower()):
+        return _email_error(email_auth.EmailAuthError("试太多次了，歇 10 分钟再来", 429, wait))
+    user, reason = auth.lookup(identifier, req.password)
     if reason == "banned":
         # 403 而不是 401：密码可能没错，是账号被封。把解封时间也带上，
         # 免得用户以为是自己记错密码。
@@ -545,6 +616,138 @@ def me(request: Request):
         "sessions": store.count_for_user(user["id"]),
         "db": db.health()["ok"],
     }
+
+
+# ---------------- 邮箱注册 / 绑定 / 改密码 ----------------
+
+
+def _email_error(exc):
+    """把邮箱认证错误映射成接口响应；429 带重试秒数和 Retry-After。"""
+    body = {"ok": False, "detail": exc.message}
+    headers = {}
+    if exc.retry_after:
+        body["retry_after"] = exc.retry_after
+        headers["Retry-After"] = str(exc.retry_after)
+    return JSONResponse(status_code=exc.status, content=body, headers=headers)
+
+
+class EmailSendCodeRequest(BaseModel):
+    email: str = ""
+    purpose: str = "register"
+
+
+class EmailRegisterRequest(BaseModel):
+    name: str = ""
+    password: str = ""
+    email: str = ""
+    code: str = ""
+    invite: str = ""
+
+
+class EmailBindRequest(BaseModel):
+    email: str = ""
+    code: str = ""
+
+
+class ResetRequest(BaseModel):
+    email: str = ""
+    identifier: str = ""       # 用户名找回时带上第一步的账号
+
+
+class ResetHintRequest(BaseModel):
+    identifier: str = ""
+
+
+class ResetConfirmRequest(BaseModel):
+    token: str = ""
+    new_password: str = ""
+
+
+@app.post("/api/auth/email/send-code")
+def email_send_code(req: EmailSendCodeRequest, request: Request):
+    """发注册验证码。绑定邮箱有单独的登录接口；改密码走发送链接接口。"""
+    ip = _client_ip(request)
+    ua = request.headers.get("user-agent", "")
+    try:
+        return email_auth.send_code(req.email, req.purpose, ip=ip, ua=ua)
+    except email_auth.EmailAuthError as exc:
+        return _email_error(exc)
+
+
+@app.post("/api/auth/email/register")
+def email_register(req: EmailRegisterRequest, request: Request):
+    ip = _client_ip(request)
+    if wait := _register_limiter.retry_after(ip):
+        return _email_error(email_auth.EmailAuthError("注册太频繁了，过一会儿再试", 429, wait))
+    user, err = email_auth.register_with_email(
+        req.name, req.password, req.email, req.code, invite=req.invite,
+        ip=ip, ua=request.headers.get("user-agent", ""),
+    )
+    if err:
+        raise HTTPException(status_code=400, detail=err)
+    token = auth.issue_token(user["id"], ip, request.headers.get("user-agent", ""))
+    resp = JSONResponse({"ok": True, "user": auth.public_user(user)})
+    _set_login_cookie(resp, token, request)
+    return resp
+
+
+@app.post("/api/auth/email/bind/send-code")
+def email_bind_send_code(req: EmailSendCodeRequest, request: Request):
+    user = _user_of(request)
+    ip = _client_ip(request)
+    ua = request.headers.get("user-agent", "")
+    try:
+        return email_auth.bind_send_code(user["id"], req.email, ip=ip, ua=ua)
+    except email_auth.EmailAuthError as exc:
+        return _email_error(exc)
+
+
+@app.post("/api/auth/email/bind")
+def email_bind(req: EmailBindRequest, request: Request):
+    user = _user_of(request)
+    fresh, err = email_auth.bind_verify(user["id"], req.email, req.code)
+    if err:
+        raise HTTPException(status_code=400, detail=err)
+    return {"ok": True, "user": auth.public_user(fresh or user)}
+
+
+@app.post("/api/auth/password/reset/request")
+def password_reset_request(req: ResetRequest, request: Request):
+    ip = _client_ip(request)
+    ua = request.headers.get("user-agent", "")
+    if wait := _forgot_limiter.retry_after(email_auth.rate_token(ip, ua)):
+        return _email_error(email_auth.EmailAuthError("操作太频繁了，过一会儿再试", 429, wait))
+    try:
+        origin = _approval_origin(request)
+    except ValueError:
+        origin = ""
+    try:
+        return email_auth.request_password_reset(
+            req.email, ip=ip, ua=ua, origin=origin, identifier=req.identifier
+        )
+    except email_auth.EmailAuthError as exc:
+        return _email_error(exc)
+
+
+@app.post("/api/auth/password/reset/hint")
+def password_reset_hint(req: ResetHintRequest, request: Request):
+    """忘记密码第一步：输入用户名时，只返回打码邮箱，要求用户补全完整邮箱。"""
+    ip = _client_ip(request)
+    ua = request.headers.get("user-agent", "")
+    if wait := _forgot_limiter.retry_after(email_auth.rate_token(ip, ua)):
+        return _email_error(email_auth.EmailAuthError("操作太频繁了，过一会儿再试", 429, wait))
+    try:
+        return email_auth.password_reset_hint(req.identifier)
+    except email_auth.EmailAuthError as exc:
+        return _email_error(exc)
+
+
+@app.post("/api/auth/password/reset")
+def password_reset_confirm(req: ResetConfirmRequest, request: Request):
+    user, err = email_auth.reset_password(req.token, req.new_password)
+    if err:
+        raise HTTPException(status_code=400, detail=err)
+    return {"ok": True, "user": auth.public_user(user) if user else None}
 
 
 # ---------------- 通用 ----------------
@@ -1136,6 +1339,10 @@ def chat(req: ChatRequest, request: Request):
     # 自动记忆只收用户本人**这句话的原始文字**：附件标记、断点提示都是服务端拼的，
     # 必须在它们拼进来之前截下来，否则会被模型当成本人原话存进记忆。
     memory_source = (req.message or "").strip()
+    try:
+        memory_ticket = memory_growth.ticket(user['id']) if memory_source else None
+    except Exception:
+        memory_ticket = None  # 私有库不可用不阻断聊天
     # 客户端能力协商：只有声明支持交互的客户端才启用「弹选择框」（ask_user），
     # 老版 App / 第三方客户端继续走纯文本，行为不变。
     ua = (request.headers.get("user-agent") or "")
@@ -1316,6 +1523,11 @@ def chat(req: ChatRequest, request: Request):
                     _save_checkpoint(req.session_id, cp)
                 else:
                     _clear_checkpoint(req.session_id)
+                    if memory_ticket and not turn.cancelled:
+                        try:
+                            memory_growth.enqueue(owner_id, memory_ticket, memory_source)
+                        except Exception as exc:
+                            print(f'[memory] enqueue skipped: {type(exc).__name__}', flush=True)
                 try:
                     messages = list(agent.messages[1:])
                     store.save_messages(

@@ -6,7 +6,8 @@ from deck.tools import docs
 
 def test_read_img_tiles_run_in_parallel(monkeypatch, tmp_path):
     path = tmp_path / "long.jpg"
-    path.write_bytes(b"x" * 8000)
+    from PIL import Image
+    Image.new('RGB', (200, 1800)).save(path)
     # 显式关掉多模态直通，测的是视觉转录的分块并发路径
     monkeypatch.setattr(docs.settings, "chat_supports_image", lambda: False)
     monkeypatch.setattr(docs, "safe_path", lambda p: str(path))

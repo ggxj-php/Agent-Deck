@@ -6,7 +6,7 @@
 <meta name="theme-color" content="#5b6b8c">
 <title>登录 · Agent Deck</title>
 <link rel="icon" href="/static/avatar.jpg" id="auth-icon">
-<link rel="stylesheet" href="/static/style.css">
+<link rel="stylesheet" href="/static/style.css?v=20261226-email">
 </head>
 <body class="auth-body">
 
@@ -17,15 +17,15 @@
 
   <div class="auth-tabs" role="tablist">
     <button type="button" class="auth-tab on" id="tab-login" role="tab">登录</button>
-    <button type="button" class="auth-tab" id="tab-register" role="tab">用邀请码注册</button>
+    <button type="button" class="auth-tab" id="tab-register" role="tab">注册</button>
   </div>
 
-  <!-- 登录：只有用户名 + 密码，完全不涉及邀请码 -->
+  <!-- 登录：用户名或邮箱 + 密码，老 APP 也继续用这套 -->
   <form id="login-form" class="auth-form" autocomplete="on">
     <label class="auth-field">
-      <span>用户名</span>
+      <span>用户名 / 邮箱</span>
       <input id="login-name" name="username" type="text" autocomplete="username"
-             minlength="3" maxlength="20" required placeholder="3~20 个字">
+             maxlength="254" required placeholder="用户名或邮箱">
     </label>
     <label class="auth-field">
       <span>密码</span>
@@ -33,33 +33,84 @@
              autocomplete="current-password" minlength="8" required placeholder="至少 8 位">
     </label>
     <button type="submit" class="auth-submit" id="login-submit">登录</button>
+    <button type="button" class="auth-link" id="forgot-open">忘记密码？用邮箱重置</button>
   </form>
 
-  <!-- 注册：用户名 + 密码 + 邀请码 + 图形验证码 -->
+  <!-- 忘记密码：发 15 分钟一次性改密码链接 -->
+  <form id="forgot-form" class="auth-form" autocomplete="off" hidden>
+    <div id="forgot-step1">
+      <p class="auth-hint">输入邮箱会直接发送改密码链接；输入用户名会先显示打码邮箱，补全完整邮箱后才能发送。</p>
+      <label class="auth-field">
+        <span>用户名 / 邮箱</span>
+        <input id="forgot-id" type="text" autocomplete="username" maxlength="254"
+               required placeholder="用户名或绑定邮箱">
+      </label>
+      <button type="submit" class="auth-submit" id="forgot-next">下一步</button>
+    </div>
+    <div id="forgot-step2" hidden>
+      <p class="auth-hint" id="forgot-step2-hint">请补全要接收改密码链接的邮箱：</p>
+      <div class="forgot-masked" id="forgot-masked"></div>
+      <label class="auth-field">
+        <span>完整邮箱</span>
+        <input id="forgot-email" type="email" autocomplete="email" maxlength="254"
+               placeholder="name@example.com">
+      </label>
+      <button type="submit" class="auth-submit" id="forgot-submit">发送改密码链接</button>
+      <button type="button" class="auth-link" id="forgot-step-back">← 换一个账号 / 邮箱</button>
+    </div>
+    <button type="button" class="auth-link" id="forgot-back">← 返回登录</button>
+  </form>
+
+  <!-- 注册：邀请码或邮箱，二选一 -->
   <form id="register-form" class="auth-form" autocomplete="off" hidden>
+    <div class="auth-subtabs" id="reg-subtabs" role="tablist">
+      <button type="button" class="auth-subtab on" id="tab-reg-invite" role="tab">用邀请码注册</button>
+      <button type="button" class="auth-subtab" id="tab-reg-email" role="tab">用邮箱注册</button>
+    </div>
     <label class="auth-field">
       <span>用户名</span>
       <input id="reg-name" type="text" minlength="3" maxlength="20" required
-             placeholder="3~20 个字">
+             placeholder="3~20 个字，之后也能用邮箱登录">
     </label>
     <label class="auth-field">
       <span>密码</span>
       <input id="reg-password" type="password" autocomplete="new-password"
              minlength="8" required placeholder="至少 8 位">
     </label>
-    <label class="auth-field">
-      <span>邀请码</span>
-      <input id="reg-invite" type="text" maxlength="16" required
-             placeholder="找已经在用的人要一个" id="reg-invite">
-    </label>
-    <label class="auth-field">
-      <span>图形验证码（点图换一张）</span>
-      <div class="auth-captcha">
-        <input id="reg-captcha" type="text" maxlength="6" required
-               autocomplete="off" placeholder="图里的 4 个字">
-        <img id="captcha-img" alt="图形验证码" title="点一下换一张">
-      </div>
-    </label>
+
+    <div id="reg-invite-block">
+      <label class="auth-field">
+        <span>邀请码</span>
+        <input id="reg-invite" type="text" maxlength="16" required
+               placeholder="找已经在用的人要一个">
+      </label>
+      <label class="auth-field">
+        <span>图形验证码（点图换一张）</span>
+        <div class="auth-captcha">
+          <input id="reg-captcha" type="text" maxlength="6" required
+                 autocomplete="off" placeholder="图里的 4 个字">
+          <img id="captcha-img" alt="图形验证码" title="点一下换一张">
+        </div>
+      </label>
+    </div>
+
+    <div id="reg-email-block" hidden>
+      <label class="auth-field">
+        <span>邮箱</span>
+        <input id="reg-email" type="email" autocomplete="email" maxlength="254"
+               placeholder="name@example.com">
+      </label>
+      <label class="auth-field">
+        <span>邮箱验证码</span>
+        <div class="auth-code-row">
+          <input id="reg-email-code" type="text" inputmode="numeric" maxlength="6"
+                 autocomplete="one-time-code" placeholder="6 位数字">
+          <button type="button" class="auth-send" id="reg-send-code">发送验证码</button>
+        </div>
+      </label>
+      <p class="auth-hint">没有邀请码也能注册；验证码 10 分钟内有效。</p>
+    </div>
+
     <button type="submit" class="auth-submit" id="reg-submit">注册并登录</button>
   </form>
 
@@ -73,13 +124,32 @@
   const tabLoginEl = document.getElementById('tab-login');
   const tabRegisterEl = document.getElementById('tab-register');
   const loginFormEl = document.getElementById('login-form');
+  const forgotFormEl = document.getElementById('forgot-form');
   const registerFormEl = document.getElementById('register-form');
+  const regSubtabsEl = document.getElementById('reg-subtabs');
+  const regInviteBlockEl = document.getElementById('reg-invite-block');
+  const regEmailBlockEl = document.getElementById('reg-email-block');
+  const tabRegInviteEl = document.getElementById('tab-reg-invite');
+  const tabRegEmailEl = document.getElementById('tab-reg-email');
   const loginSubmitEl = document.getElementById('login-submit');
   const regSubmitEl = document.getElementById('reg-submit');
+  const forgotSubmitEl = document.getElementById('forgot-submit');
+  const forgotNextEl = document.getElementById('forgot-next');
+  const forgotIdEl = document.getElementById('forgot-id');
+  const forgotStep1El = document.getElementById('forgot-step1');
+  const forgotStep2El = document.getElementById('forgot-step2');
+  const forgotMaskedEl = document.getElementById('forgot-masked');
+  const forgotEmailEl = document.getElementById('forgot-email');
+  const forgotStepBackEl = document.getElementById('forgot-step-back');
+  const forgotStep2HintEl = document.getElementById('forgot-step2-hint');
+  const regSendCodeEl = document.getElementById('reg-send-code');
   const captchaImgEl = document.getElementById('captcha-img');
   const msgEl = document.getElementById('auth-msg');
 
   let captchaId = '';
+  let mode = 'login';          // login / register / forgot
+  let regMode = 'invite';      // invite / email
+  let forgotAccount = '';      // 忘记密码第一步输入的用户名
 
   /* 登录页也跟身份卡走：标题、头像、名字、欢迎语、网页图标、主题色都从 /api/persona 拿 */
   function mixColor(hex, target, ratio) {
@@ -110,7 +180,6 @@
       inviteEl.placeholder = `找已经在用的${info.user_name}要一个`;
     }
     if (info.icon) {
-      // 和聊天页一样：删旧 link 再建新的，绕开浏览器图标缓存
       const full = info.icon + (info.icon.includes('?') ? '&' : '?') + 'v=' + Date.now();
       document.querySelectorAll('link[rel="icon"], link[rel="shortcut icon"]').forEach((n) => n.remove());
       const link = document.createElement('link');
@@ -143,18 +212,56 @@
     msgEl.classList.toggle('ok', Boolean(ok));
   }
 
-  function setMode(register) {
-    tabLoginEl.classList.toggle('on', !register);
-    tabRegisterEl.classList.toggle('on', register);
-    loginFormEl.hidden = register;
-    registerFormEl.hidden = !register;
-    showMsg('');
-    if (register) {
-      refreshCaptcha();
-      document.getElementById('reg-name').focus();
+  function focusCurrent() {
+    if (mode === 'login') document.getElementById('login-name').focus();
+    else if (mode === 'register') {
+      if (regMode === 'email') document.getElementById('reg-email').focus();
+      else document.getElementById('reg-name').focus();
     } else {
-      document.getElementById('login-name').focus();
+      document.getElementById('forgot-email').focus();
     }
+  }
+
+  function setMode(next) {
+    mode = next;
+    tabLoginEl.classList.toggle('on', mode === 'login');
+    tabRegisterEl.classList.toggle('on', mode === 'register');
+    loginFormEl.hidden = mode !== 'login';
+    forgotFormEl.hidden = mode !== 'forgot';
+    registerFormEl.hidden = mode !== 'register';
+    regSubtabsEl.hidden = mode !== 'register';
+    if (mode === 'forgot') {
+      forgotAccount = '';
+      forgotStep1El.hidden = false;
+      forgotStep2El.hidden = true;
+      forgotMaskedEl.innerHTML = '';
+      forgotEmailEl.value = '';
+      forgotEmailEl.required = false;
+      forgotIdEl.required = true;
+      clearCountdown(forgotNextEl, '下一步');
+      clearCountdown(forgotSubmitEl, '发送改密码链接');
+    }
+    showMsg('');
+    if (mode === 'register') {
+      setRegMode(regMode);
+    } else {
+      focusCurrent();
+    }
+  }
+
+  function setRegMode(next) {
+    regMode = next;
+    regInviteBlockEl.hidden = regMode !== 'invite';
+    regEmailBlockEl.hidden = regMode !== 'email';
+    tabRegInviteEl.classList.toggle('on', regMode === 'invite');
+    tabRegEmailEl.classList.toggle('on', regMode === 'email');
+    document.getElementById('reg-invite').required = regMode === 'invite';
+    document.getElementById('reg-captcha').required = regMode === 'invite';
+    document.getElementById('reg-email').required = regMode === 'email';
+    document.getElementById('reg-email-code').required = regMode === 'email';
+    showMsg('');
+    if (regMode === 'invite') refreshCaptcha();
+    focusCurrent();
   }
 
   async function refreshCaptcha() {
@@ -171,13 +278,66 @@
     }
   }
 
-  tabLoginEl.addEventListener('click', () => setMode(false));
-  tabRegisterEl.addEventListener('click', () => setMode(true));
-  captchaImgEl.addEventListener('click', refreshCaptcha);
+  function startCountdown(button, seconds, idleText) {
+    if (button._timer) clearInterval(button._timer);
+    let left = Math.max(1, Math.ceil(Number(seconds) || 60));
+    const paint = () => {
+      if (left > 0) {
+        button.disabled = true;
+        button.textContent = `${left} 秒后重发`;
+        left -= 1;
+      } else {
+        clearInterval(button._timer);
+        button._timer = null;
+        button.disabled = false;
+        button.textContent = idleText;
+      }
+    };
+    paint();
+    if (left >= 0) button._timer = setInterval(paint, 1000);
+  }
 
-  async function post(url, payload, button) {
-    button.disabled = true;
+  function clearCountdown(button, idleText) {
+    if (button._timer) {
+      clearInterval(button._timer);
+      button._timer = null;
+    }
+    button.disabled = false;
+    button.textContent = idleText;
+  }
+
+  function showForgotStep1() {
+    forgotAccount = '';
+    forgotStep1El.hidden = false;
+    forgotStep2El.hidden = true;
+    forgotMaskedEl.innerHTML = '';
+    forgotEmailEl.value = '';
+    forgotEmailEl.required = false;
+    forgotIdEl.required = true;
     showMsg('');
+    forgotIdEl.focus();
+  }
+
+  function showForgotStep2(account, masked) {
+    forgotAccount = account;
+    forgotStep1El.hidden = true;
+    forgotStep2El.hidden = false;
+    forgotMaskedEl.innerHTML = '';
+    masked.forEach((item) => {
+      const chip = document.createElement('span');
+      chip.className = 'forgot-masked-item';
+      chip.textContent = item;
+      forgotMaskedEl.appendChild(chip);
+    });
+    forgotStep2HintEl.textContent = masked.length > 1
+      ? '该账号绑定了多个邮箱，请补全其中一个完整地址：'
+      : '该账号绑定了这个邮箱，请补全完整地址：';
+    forgotEmailEl.value = '';
+    forgotEmailEl.required = true;
+    forgotEmailEl.focus();
+  }
+
+  async function postJson(url, payload) {
     try {
       const resp = await fetch(url, {
         method: 'POST',
@@ -186,60 +346,179 @@
       });
       let data = null;
       try { data = await resp.json(); } catch (err) { data = null; }
-      if (!resp.ok) {
-        showMsg((data && data.detail) || ('失败了（' + resp.status + '）'));
-        button.disabled = false;
-        return false;
-      }
-      const next = new URLSearchParams(location.search).get('next') || '/';
-      location.replace(next.startsWith('/') ? next : '/');
-      return true;
+      return { ok: resp.ok, status: resp.status, data };
     } catch (err) {
-      showMsg('连不上服务器：' + (err && err.message ? err.message : err));
-      button.disabled = false;
-      return false;
+      return { ok: false, status: 0, data: { detail: '连不上服务器：' + (err && err.message ? err.message : err) } };
     }
   }
 
-  // 登录：只发用户名和密码，没有邀请码
+  function loginSuccessRedirect() {
+    const next = new URLSearchParams(location.search).get('next') || '/';
+    location.replace(next.startsWith('/') ? next : '/');
+  }
+
+  async function authPost(url, payload, button, onFail) {
+    button.disabled = true;
+    showMsg('');
+    const result = await postJson(url, payload);
+    if (result.ok) {
+      loginSuccessRedirect();
+      return true;
+    }
+    showMsg((result.data && result.data.detail) || ('失败了（' + result.status + '）'));
+    button.disabled = false;
+    if (onFail) onFail(result);
+    return false;
+  }
+
+  tabLoginEl.addEventListener('click', () => setMode('login'));
+  tabRegisterEl.addEventListener('click', () => setMode('register'));
+  tabRegInviteEl.addEventListener('click', () => setRegMode('invite'));
+  tabRegEmailEl.addEventListener('click', () => setRegMode('email'));
+  captchaImgEl.addEventListener('click', refreshCaptcha);
+  document.getElementById('forgot-open').addEventListener('click', () => setMode('forgot'));
+  document.getElementById('forgot-back').addEventListener('click', () => setMode('login'));
+  document.getElementById('forgot-step-back').addEventListener('click', showForgotStep1);
+
+  // 登录：用户名或邮箱 + 密码
   loginFormEl.addEventListener('submit', (event) => {
     event.preventDefault();
-    const name = document.getElementById('login-name').value.trim();
+    const identifier = document.getElementById('login-name').value.trim();
     const password = document.getElementById('login-password').value;
-    if (!name || !password) {
-      showMsg('用户名和密码都得填');
+    if (!identifier || !password) {
+      showMsg('用户名/邮箱和密码都得填');
       return;
     }
-    post('/api/auth/login', { name, password }, loginSubmitEl);
+    authPost('/api/auth/login', { identifier, password }, loginSubmitEl);
   });
 
-  // 注册：邀请码 + 图形验证码都要
+  // 忘记密码：输入邮箱直接发；输入用户名先打码，补全完整邮箱后再发
+  forgotFormEl.addEventListener('submit', async (event) => {
+    event.preventDefault();
+    showMsg('');
+    if (forgotStep2El.hidden) {
+      const value = forgotIdEl.value.trim();
+      if (!value) {
+        showMsg('要填用户名或邮箱');
+        return;
+      }
+      if (!value.includes('@')) {
+        forgotNextEl.disabled = true;
+        const hint = await postJson('/api/auth/password/reset/hint', { identifier: value });
+        forgotNextEl.disabled = false;
+        if (!hint.ok) {
+          showMsg((hint.data && hint.data.detail) || '查询失败，请稍后再试');
+          return;
+        }
+        if (hint.data && hint.data.kind === 'email') {
+          // 理论上不会走到这里；真有人把带 @ 的值传进来就按邮箱发
+          forgotIdEl.value = value;
+        } else {
+          const masked = (hint.data && hint.data.masked) || [];
+          if (!masked.length) {
+            if (hint.data && hint.data.has_account) {
+              showMsg('这个账号还没有绑定邮箱。请先登录后在用户中心绑定邮箱，再回来找回密码。');
+            } else {
+              showMsg('没有找到这个用户名，请检查是否输入正确。');
+            }
+            return;
+          }
+          showForgotStep2(value, masked);
+          return;
+        }
+      }
+      // 输入是邮箱：直接请求发送
+      forgotNextEl.disabled = true;
+      const direct = await postJson('/api/auth/password/reset/request', { email: value });
+      if (direct.ok) {
+        showMsg('如果这个邮箱已经绑定账号，我们已发送 15 分钟内有效的改密码链接，请查收邮箱（包括垃圾箱）。', true);
+        startCountdown(forgotNextEl, (direct.data && direct.data.retry_after) || 60, '重新发送');
+        return;
+      }
+      showMsg((direct.data && direct.data.detail) || '发送失败，请稍后再试');
+      if (direct.status === 429) {
+        startCountdown(forgotNextEl, (direct.data && direct.data.retry_after) || 60, '重新发送');
+      } else {
+        forgotNextEl.disabled = false;
+      }
+      return;
+    }
+
+    // 第二步：用户名 + 补全后的完整邮箱
+    const email = forgotEmailEl.value.trim();
+    if (!email) {
+      showMsg('要补全完整邮箱');
+      forgotEmailEl.focus();
+      return;
+    }
+    forgotSubmitEl.disabled = true;
+    const result = await postJson('/api/auth/password/reset/request', {
+      email, identifier: forgotAccount,
+    });
+    if (result.ok) {
+      showMsg('账号和邮箱匹配，已发送 15 分钟内有效的改密码链接，请查收邮箱（包括垃圾箱）。', true);
+      startCountdown(forgotSubmitEl, (result.data && result.data.retry_after) || 60, '重新发送');
+      return;
+    }
+    showMsg((result.data && result.data.detail) || '发送失败，请稍后再试');
+    if (result.status === 429) {
+      startCountdown(forgotSubmitEl, (result.data && result.data.retry_after) || 60, '重新发送');
+    } else {
+      forgotSubmitEl.disabled = false;
+    }
+  });
+
+  // 注册发邮箱验证码
+  regSendCodeEl.addEventListener('click', async () => {
+    const email = document.getElementById('reg-email').value.trim();
+    if (!email) {
+      showMsg('先填邮箱');
+      document.getElementById('reg-email').focus();
+      return;
+    }
+    regSendCodeEl.disabled = true;
+    showMsg('');
+    const result = await postJson('/api/auth/email/send-code', { email, purpose: 'register' });
+    if (result.ok) {
+      showMsg('验证码已发到邮箱，10 分钟内有效。', true);
+      startCountdown(regSendCodeEl, (result.data && result.data.retry_after) || 60, '重新发送');
+      return;
+    }
+    showMsg((result.data && result.data.detail) || '发送失败，请稍后再试');
+    if (result.status === 429) {
+      startCountdown(regSendCodeEl, (result.data && result.data.retry_after) || 60, '重新发送');
+    } else {
+      regSendCodeEl.disabled = false;
+    }
+  });
+
+  // 注册：邀请码或邮箱
   registerFormEl.addEventListener('submit', (event) => {
     event.preventDefault();
     const name = document.getElementById('reg-name').value.trim();
     const password = document.getElementById('reg-password').value;
-    const invite = document.getElementById('reg-invite').value.trim();
-    const captcha = document.getElementById('reg-captcha').value.trim();
     if (!name || !password) {
       showMsg('用户名和密码都得填');
       return;
     }
-    if (!invite) {
-      showMsg('要填邀请码');
+    if (regMode === 'email') {
+      const email = document.getElementById('reg-email').value.trim();
+      const code = document.getElementById('reg-email-code').value.trim();
+      if (!email) { showMsg('要填邮箱'); return; }
+      if (!code) { showMsg('要填邮箱验证码'); return; }
+      authPost('/api/auth/email/register', { name, password, email, code }, regSubmitEl);
       return;
     }
-    if (!captcha) {
-      showMsg('要填图形验证码');
-      return;
-    }
-    post('/api/auth/register',
+    const invite = document.getElementById('reg-invite').value.trim();
+    const captcha = document.getElementById('reg-captcha').value.trim();
+    if (!invite) { showMsg('要填邀请码'); return; }
+    if (!captcha) { showMsg('要填图形验证码'); return; }
+    authPost('/api/auth/register',
       { name, password, invite, captcha_id: captchaId, captcha },
-      regSubmitEl).then((ok) => {
-        if (!ok) refreshCaptcha();   // 验证码一次一用，失败了换一张
-      });
+      regSubmitEl, () => refreshCaptcha());
   });
 
-  // 已经是登录状态就直接进聊天页
+  // 已经是登录状态就直接进聊天页；重置密码页不受这个影响
   fetch('/api/auth/me', { cache: 'no-store' })
     .then((resp) => { if (resp.ok) location.replace('/'); })
     .catch(() => {});

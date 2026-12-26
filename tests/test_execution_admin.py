@@ -638,4 +638,4 @@ def test_后台脚本接真实接口并给用户行加个人设置():
     assert "恢复继承" in js
     # 改过前端脚本就要换缓存版本号，免得用户拿到旧的 admin.js
     assert "/static/admin.js?v=" in html
-    assert "admin.js?v=20261220-exec-policy" in html
+    assert "admin.js?v=20261226-memory-model" in html

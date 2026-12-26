@@ -137,6 +137,8 @@ body {
   color: var(--ink-soft);
 }
 
+.modal-hint.ok { color: #3d9970; }
+
 .modal-hint code {
   padding: 1px 5px;
   border-radius: 6px;
@@ -2250,6 +2252,37 @@ sup, sub { font-size: 0.72em; line-height: 0; }
   box-shadow: 0 2px 8px rgba(60, 40, 50, 0.10);
 }
 
+.auth-subtabs {
+  display: flex;
+  gap: 6px;
+  margin: -2px 0 2px;
+  padding: 3px;
+  border: 1px solid var(--line, #f0d9e6);
+  border-radius: 11px;
+  background: #fffafc;
+}
+
+.auth-subtabs[hidden] { display: none; }
+
+.auth-subtab {
+  flex: 1;
+  border: none;
+  background: transparent;
+  border-radius: 8px;
+  padding: 7px 4px;
+  font: inherit;
+  font-size: 12.5px;
+  color: #9a8a94;
+  cursor: pointer;
+}
+
+.auth-subtab.on {
+  background: #fff;
+  color: var(--pink-deep, #d63f86);
+  font-weight: 600;
+  box-shadow: 0 1px 5px rgba(60, 40, 50, 0.08);
+}
+
 .auth-form { display: flex; flex-direction: column; gap: 12px; text-align: left; }
 /* 登录 / 注册是两张独立的表单，切换时靠 hidden；.auth-form 自己带 display:flex，
    所以必须再声明一次「隐藏时不显示」 */
@@ -2270,6 +2303,76 @@ sup, sub { font-size: 0.72em; line-height: 0; }
 }
 
 .auth-field input:focus { border-color: var(--pink, #f39ac6); background: #fff; }
+
+.auth-hint {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.65;
+  color: #9a8a94;
+}
+
+.forgot-masked {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 0 0 2px;
+}
+
+.forgot-masked-item {
+  display: inline-block;
+  padding: 4px 9px;
+  border: 1px dashed var(--line, #f0d9e6);
+  border-radius: 8px;
+  background: #fffafc;
+  color: #4a3b43;
+  font-family: var(--mono, ui-monospace, monospace);
+  font-size: 12.5px;
+  letter-spacing: 0.2px;
+}
+
+.auth-code-row {
+  display: flex;
+  gap: 8px;
+  align-items: stretch;
+}
+
+.auth-code-row input {
+  flex: 1;
+  min-width: 0;
+}
+
+.auth-send {
+  flex: none;
+  min-width: 108px;
+  border: 1px solid var(--line, #f0d9e6);
+  border-radius: 11px;
+  padding: 0 11px;
+  background: var(--pink-mist, #fff2f8);
+  color: var(--pink-deep, #d63f86);
+  font: inherit;
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.auth-send:hover { background: #fff0f7; border-color: var(--pink-dark, #f39ac6); }
+.auth-send:disabled { opacity: 0.6; cursor: default; }
+
+.auth-link {
+  align-self: center;
+  border: none;
+  background: transparent;
+  padding: 2px 4px;
+  font: inherit;
+  font-size: 12.5px;
+  color: var(--pink-deep, #d63f86);
+  cursor: pointer;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.auth-link:hover { color: var(--pink-dark, #f0569b); }
 
 .auth-submit {
   margin-top: 4px;
@@ -2558,6 +2661,104 @@ body.chat-page .topbar { padding-left: 50px; }
 
 .user-ops { white-space: nowrap; }
 
+.user-detail-body { margin: 10px 0 4px; }
+
+.ud-section-title {
+  margin: 14px 0 6px;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: #9a8a94;
+}
+
+.ud-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px 14px;
+}
+
+.ud-row {
+  min-width: 0;
+  padding: 7px 9px;
+  border: 1px solid var(--line, #f0d9e6);
+  border-radius: 9px;
+  background: #fffafc;
+}
+
+.ud-label { display: block; font-size: 11px; color: #a795a0; margin-bottom: 2px; }
+.ud-value { display: block; font-size: 12.5px; line-height: 1.55; color: #4a3b43; word-break: break-all; }
+.ud-email-list { display: flex; flex-direction: column; gap: 5px; }
+.ud-email {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 6px;
+  padding: 7px 9px; border: 1px solid var(--line, #f0d9e6);
+  border-radius: 9px; background: #fffafc; font-size: 12.5px;
+  word-break: break-all;
+}
+.ud-email small { color: #a795a0; font-size: 11px; }
+
+.email-field { display: flex; flex-direction: column; gap: 6px; margin: 12px 0; font-size: 13px; color: #7c6b75; }
+.email-field[hidden] { display: none; }
+.email-field input,
+.email-field textarea {
+  width: 100%;
+  border: 1px solid var(--line, #f0d9e6);
+  border-radius: 10px;
+  padding: 9px 11px;
+  background: #fffafc;
+  color: #4a3b43;
+  font: inherit;
+  font-size: 13.5px;
+  line-height: 1.65;
+  outline: none;
+}
+.email-field textarea { resize: vertical; min-height: 150px; }
+.email-field input:focus,
+.email-field textarea:focus { border-color: var(--pink-dark, #ff9ec7); background: #fff; }
+
+.email-target-row { display: flex; flex-wrap: wrap; gap: 14px; font-size: 13px; color: #4a3b43; }
+.email-target-row label { display: inline-flex; align-items: center; gap: 5px; cursor: pointer; }
+.email-target-row input { width: auto; }
+
+.email-recipient-list {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(190px, 1fr));
+  gap: 6px;
+  max-height: 220px;
+  overflow-y: auto;
+  padding: 8px;
+  border: 1px solid var(--line, #f0d9e6);
+  border-radius: 10px;
+  background: #fffafc;
+}
+.email-recipient-list[hidden] { display: none; }
+.email-recipient-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  padding: 4px 6px;
+  border-radius: 7px;
+  font-size: 12px;
+  line-height: 1.5;
+  color: #4a3b43;
+  cursor: pointer;
+}
+.email-recipient-item:hover { background: #fff0f7; }
+.email-recipient-item input { flex: none; margin-top: 3px; width: auto; }
+.email-recipient-item small { display: block; color: #a795a0; font-size: 11px; word-break: break-all; }
+
+.email-result {
+  margin-top: 10px;
+  padding: 10px 12px;
+  border: 1px solid var(--line, #f0d9e6);
+  border-radius: 10px;
+  background: #fffafc;
+  font-size: 12.5px;
+  line-height: 1.7;
+  color: #4a3b43;
+}
+.email-result.ok { background: #f1faf5; border-color: #bfe6d2; }
+.email-result.bad { background: #fff5f6; border-color: #f5cdd2; }
+.email-result ul { margin: 6px 0 0 18px; padding: 0; }
+
 .user-op {
   border: 1px solid var(--line, #f0d9e6);
   background: #fffafc;
@@ -2625,6 +2826,10 @@ body.chat-page .topbar { padding-left: 50px; }
   position: relative;
   max-width: 380px;
   text-align: left;
+  max-height: calc(100dvh - 36px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
 }
 
 .user-close {
@@ -2676,6 +2881,111 @@ body.chat-page .topbar { padding-left: 50px; }
 
 .user-row + .user-row { border-top: 1px dashed #f6e3ee; }
 .user-row b { color: #4a3b43; font-weight: 600; }
+
+.user-email-section {
+  margin: 0 0 14px;
+  padding: 10px 12px;
+  border: 1px solid var(--line, #f0d9e6);
+  border-radius: 12px;
+  background: #fffafc;
+}
+
+.user-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 6px;
+}
+
+.user-section-head .user-h4 { margin: 0; }
+
+.user-mini {
+  border: 1px solid var(--line, #f0d9e6);
+  background: #fff;
+  color: var(--pink-deep, #d63f86);
+  border-radius: 999px;
+  padding: 3px 9px;
+  font: inherit;
+  font-size: 11.5px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.user-mini:hover { background: var(--pink-mist, #fff2f8); }
+
+.user-email-list { display: flex; flex-direction: column; gap: 4px; }
+
+.user-email-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 4px 0;
+  font-size: 12.5px;
+  color: #4a3b43;
+  word-break: break-all;
+}
+
+.user-email-item + .user-email-item { border-top: 1px dashed #f6e3ee; }
+
+.user-email-meta { flex: none; font-size: 11px; color: #a795a0; }
+
+.user-email-empty {
+  margin: 2px 0 4px;
+  font-size: 12px;
+  line-height: 1.6;
+  color: #a795a0;
+}
+
+.bind-form {
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px dashed #f6e3ee;
+}
+
+.bind-form[hidden] { display: none; }
+
+.user-box .modal-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 8px;
+}
+
+.user-box .modal-actions button {
+  border: none;
+  border-radius: 10px;
+  padding: 9px 14px;
+  font: inherit;
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+  background: linear-gradient(135deg, var(--pink-dark, #ff8fc4), var(--pink-deep, #f0569b));
+  color: #fff;
+}
+
+.user-box .modal-actions button:disabled { opacity: .55; cursor: default; }
+
+.user-box .modal-actions .user-close-inline {
+  border: 1px solid var(--line, #f0d9e6);
+  background: #fff;
+  color: #6b7688;
+}
+
+.user-box select {
+  width: 100%;
+  border: 1px solid var(--line, #f0d9e6);
+  border-radius: 10px;
+  padding: 9px 10px;
+  font: inherit;
+  font-size: 14px;
+  color: #4a3b43;
+  background: #fffafc;
+  outline: none;
+}
+
+.user-box select:focus { border-color: var(--pink, #f39ac6); background: #fff; }
 
 .user-invite {
   border: none;

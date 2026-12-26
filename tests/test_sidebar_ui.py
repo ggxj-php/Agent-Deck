@@ -34,7 +34,7 @@ INDEX_HTML = STATIC_DIR / "index.html"
 FAKE_ORIGIN = "http://sidebar.test"
 VIEWPORT = {"width": 360, "height": 740}
 LONG_TITLE = "一个特别长的会话标题" * 8
-ASSET_VERSION = "20261220-git-approval"
+ASSET_VERSION = "20261226-email"
 
 
 class FakeDeck:
@@ -437,11 +437,16 @@ def test_more_menu_collects_low_frequency_actions(make_page):
         """() => {
           const menu = document.getElementById('side-more-menu');
           const admin = document.getElementById('side-admin');
-          const items = [...menu.children].filter((node) => node !== admin);
+          const bind = document.getElementById('side-bind-email');
+          const items = [...menu.children].filter(
+            (node) => node !== admin && node !== bind);
           const adminRect = admin.getBoundingClientRect();
+          const bindRect = bind.getBoundingClientRect();
           return {
             order: getComputedStyle(admin).order,
             others: items.length,
+            bindVisible: bind.offsetParent !== null,
+            bindWidth: bindRect.width,
             adminWidth: adminRect.width,
             menuWidth: menu.getBoundingClientRect().width,
             adminTop: adminRect.top,
@@ -452,6 +457,8 @@ def test_more_menu_collects_low_frequency_actions(make_page):
     assert layout["order"] == "-1"
     assert layout["others"] % 2 == 0
     assert layout["adminWidth"] >= layout["menuWidth"] - 2
+    if layout["bindVisible"]:
+        assert layout["bindWidth"] >= layout["menuWidth"] - 2
     assert all(top >= layout["adminTop"] - 1 for top in layout["otherTops"])
 
     # 可开合：再点一下合上
@@ -859,7 +866,7 @@ def test_sidebar_css_scoped_and_assets_versioned():
 
     html = INDEX_HTML.read_text(encoding="utf-8")
     assert f"/static/sidebar.css?v={ASSET_VERSION}" in html
-    assert html.count('/static/app.js?v=20261224-delwork') == 2
+    assert html.count(f'/static/app.js?v={ASSET_VERSION}') == 2
     order = [
         html.find("/static/style.css?v="),
         html.find("/static/memory.css?v="),

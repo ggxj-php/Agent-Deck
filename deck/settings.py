@@ -107,6 +107,17 @@ def _load():
         "memory_dim": raw.get("memory_dim") or 0,
         # 语义向量开关：None / True = 启用；False = 仅关键词模式
         "memory_semantic": raw.get("memory_semantic"),
+        # 独立记忆分析模型（长期记忆后台任务用的 LLM，跟上面的向量模型是两套）：
+        # 默认模型 + 复用聊天地址 / Key；模型、地址、思考可单独覆盖，Key 绑定保存时的地址
+        "memory_llm_model": str(raw.get("memory_llm_model") or ""),
+        "memory_llm_base": str(raw.get("memory_llm_base") or ""),
+        "memory_llm_key": str(raw.get("memory_llm_key") or ""),
+        "memory_llm_key_base": str(raw.get("memory_llm_key_base") or ""),
+        "memory_llm_thinking": (
+            raw.get("memory_llm_thinking")
+            if isinstance(raw.get("memory_llm_thinking"), bool)
+            else None
+        ),
         # 后台改过的系统提示词（人设）。空串 = 没改过，用 config.py 里内置的那份
         "prompt": str(raw.get("prompt") or ""),
         # 当前用的人设 id（见 persona.py）。空 = 用默认人设
@@ -392,9 +403,13 @@ def update_keys(chat_key_new, vision_key_new, chat_base, vision_base,
 
     每一项留空就表示「这项不改」——这样只想换聊天 key 的时候，不用把图片那套
     重新填一遍。
+
+    换聊天接口地址时，独立记忆分析模型若仍在「复用聊天接口」模式下，原本绑在旧
+    聊天地址上的独立 Key 会立即作废：既不会跟着去新地址，也不会在地址改回来时复活。
     """
     with _lock:
         data = _load()
+        old_chat_base = _memory_model_chat_base(data)
         if chat_key_new:
             data["chat_key"] = chat_key_new
         if vision_key_new:
@@ -407,6 +422,17 @@ def update_keys(chat_key_new, vision_key_new, chat_base, vision_base,
             data["translate_key"] = translate_key_new
         if translate_base:
             data["translate_base"] = translate_base
+        new_chat_base = _memory_model_chat_base(data)
+        if (
+            new_chat_base
+            and new_chat_base != old_chat_base
+            and not _clean_memory_model_base(data.get("memory_llm_base") or "")
+        ):
+            # 复用聊天接口时，独立 Key 只属于保存时的那个聊天地址；聊天地址变了就作废
+            bound = _clean_memory_model_base(data.get("memory_llm_key_base") or "")
+            if bound and bound != new_chat_base:
+                data["memory_llm_key"] = ""
+                data["memory_llm_key_base"] = ""
         _write(data)
 
 
@@ -654,7 +680,18 @@ def set_memory_feature_enabled(value):
     with _lock:
         data = dict(_load())
         data["memory_feature"] = bool(value)
-        _write(data)
+        _write_memory_switch(data)
+
+
+def _write_memory_switch(data):
+    # 先关闭再撤销；若清理失败，保持停用，重新开启前再次清理。
+    from . import memory_records
+    was_enabled = memory_feature_enabled()
+    if not was_enabled and data.get('memory_feature') is not False:
+        memory_records.revoke_all()
+    _write(data)
+    if data.get('memory_feature') is False:
+        memory_records.revoke_all()
 
 
 def memory_vector_enabled():
@@ -762,7 +799,227 @@ def update_memory_vector(
             data["memory_model"] = model
         if dimension:
             data["memory_dim"] = dimension
+        _write_memory_switch(data)
+
+
+# ---------- 独立记忆分析模型 ----------
+# 长期记忆的自动提取 / 日记 / 周反思由独立模型完成（不是聊天主模型，也不是上面的向量模型）。
+# 默认固定用 deepseek-v4.1-flash，复用聊天接口地址和聊天 Key，关闭思考；管理员可在后台
+# 单独改模型 / 接口地址 / Key / 思考。安全规则（改代码时别松掉）：
+#   · 自定义接口地址绝不回退聊天 Key（没设独立 Key 就不带 Authorization 发请求）；
+#   · 独立 Key 只属于保存时的生效地址：换地址（含自定义 <-> 复用切换）旧 Key 立即作废；
+#   · 复用聊天接口时设置独立 Key，之后聊天地址变动，旧独立 Key 不会跟去新地址；
+#   · 任何后台状态 / 报错 / 日志都不回显 Key 原文。
+# 前端只拿 memory_model_state() 里的非秘密字段（见 web/admin.py），Key 只给内部调用方。
+
+MEMORY_MODEL_DEFAULT = "deepseek-v4.1-flash"
+MEMORY_MODEL_THINKING_DEFAULT = False
+
+
+def validate_memory_model_base(value):
+    """校验并规范独立记忆分析模型的接口 base 地址；空串表示复用聊天接口。
+
+    和记忆向量地址同一套约束：拒绝用户名 / 密码、query、fragment、没有主机或非
+    http(s) 的地址，避免把秘密写进状态或让请求打到意外主机。调用方处理 ValueError。
+    """
+    raw = (value or "").strip()
+    if not raw:
+        return ""
+    if any(char.isspace() for char in raw):
+        raise ValueError("记忆模型接口地址不能包含空白字符")
+    if "?" in raw or "#" in raw:
+        raise ValueError("记忆模型接口地址不能带 query 或 fragment")
+    try:
+        parsed = urlsplit(raw)
+        host = parsed.hostname
+        _ = parsed.port
+    except ValueError as exc:
+        raise ValueError("记忆模型接口地址格式不正确") from exc
+    if parsed.scheme not in ("http", "https") or not host:
+        raise ValueError("记忆模型接口地址要以 http:// 或 https:// 开头，并带主机名")
+    if "@" in parsed.netloc or parsed.username is not None or parsed.password is not None:
+        raise ValueError("记忆模型接口地址不能包含用户名或密码")
+    base = raw.rstrip("/")
+    if base.casefold().endswith("/chat/completions"):
+        base = base[: -len("/chat/completions")].rstrip("/")
+    return base
+
+
+def _clean_memory_model_base(value):
+    """读取历史 / 聊天配置时的安全规范化：非法地址一律当空，不把秘密带进状态。"""
+    try:
+        return validate_memory_model_base(value)
+    except ValueError:
+        return ""
+
+
+def _memory_model_chat_base(data):
+    """同一份配置快照里聊天接口当前生效的 base（复用模式用），已做安全规范化。"""
+    raw = str(data.get("chat_base") or "").strip() or str(BASE_URL or "").strip()
+    return _clean_memory_model_base(raw)
+
+
+def _memory_model_chat_key(data):
+    """同一份配置快照里聊天 Key 当前生效的值（复用模式用）。"""
+    return str(data.get("chat_key") or "").strip() or str(API_KEY or "").strip()
+
+
+def memory_model_state():
+    """一次读盘得到独立记忆分析模型当前生效的完整配置（含 Key，只给内部调用方用）。
+
+    模型、接口地址、Key 来源、思考开关都来自同一次 _load() 快照，避免并发更新拼出
+    「新地址 + 旧 Key」。Key 归属：
+      · 独立 Key 只在其 memory_llm_key_base 等于当前生效地址时使用；
+      · 自定义接口地址（memory_llm_base 非空）绝不回退聊天 Key；
+      · 复用聊天接口（memory_llm_base 为空）且没有可用独立 Key 时使用聊天 Key；
+      · 聊天地址变了以后，旧独立 Key 因绑定地址不匹配自动停用（不会跟过去）。
+    """
+    data = _load()
+    model_override = str(data.get("memory_llm_model") or "").strip()
+    model = model_override or MEMORY_MODEL_DEFAULT
+    chat_base = _memory_model_chat_base(data)
+    base_override = _clean_memory_model_base(str(data.get("memory_llm_base") or "").strip())
+    custom_base = bool(base_override)
+    effective_base = base_override or chat_base
+
+    admin_key = str(data.get("memory_llm_key") or "")
+    key_bound = _clean_memory_model_base(str(data.get("memory_llm_key_base") or ""))
+    key = ""
+    key_source = "none"
+    if admin_key and effective_base and key_bound and key_bound == effective_base:
+        key, key_source = admin_key, "dedicated"
+    elif not custom_base:
+        chat_key_value = _memory_model_chat_key(data)
+        if chat_key_value:
+            key, key_source = chat_key_value, "chat"
+    key_stale = bool(admin_key) and bool(effective_base) and key_bound != effective_base
+
+    thinking_raw = data.get("memory_llm_thinking")
+    thinking = thinking_raw if isinstance(thinking_raw, bool) else MEMORY_MODEL_THINKING_DEFAULT
+    # 自定义地址允许不带 Key（自建 / 内网无鉴权服务）；复用聊天接口时必须拿得到聊天 Key。
+    configured = bool(model and effective_base and (key or custom_base))
+
+    return {
+        "model": model,
+        "model_override": model_override,
+        "default_model": MEMORY_MODEL_DEFAULT,
+        "base_url": effective_base,
+        "base_override": base_override,
+        "base_mode": "custom" if custom_base else "reuse",
+        "custom_base": custom_base,
+        "chat_base_url": chat_base,
+        "key": key,
+        "key_source": key_source,
+        "key_stale": key_stale,
+        "thinking": thinking,
+        "thinking_override": thinking_raw if isinstance(thinking_raw, bool) else None,
+        "thinking_default": MEMORY_MODEL_THINKING_DEFAULT,
+        "configured": configured,
+    }
+
+
+def memory_model_configured():
+    """独立记忆分析模型当前配置是否足以发起调用（不含网络连通性探测）。"""
+    return memory_model_state()["configured"]
+
+
+def reset_memory_model():
+    """恢复独立记忆模型全部默认：默认模型、复用聊天接口与聊天 Key、关闭思考。"""
+    with _lock:
+        data = dict(_load())
+        data["memory_llm_model"] = ""
+        data["memory_llm_base"] = ""
+        data["memory_llm_key"] = ""
+        data["memory_llm_key_base"] = ""
+        data["memory_llm_thinking"] = None
         _write(data)
+    return memory_model_state()
+
+
+def update_memory_model(
+    model=None,
+    base_url=None,
+    key="",
+    thinking=None,
+    clear_key=False,
+    reset=False,
+):
+    """改独立记忆模型配置。None = 这项不改。
+
+    model:
+      None = 不改；"" = 恢复默认模型；非空 = 单独指定模型。
+    base_url:
+      None = 不改；"" = 复用聊天接口；非空 = 自定义接口地址（校验并去掉 /chat/completions）。
+    key:
+      非空 = 设独立 Key，绑定到本次更新后的生效地址；
+      空 = 不改 Key（但换地址时旧 Key 会作废）。
+    thinking:
+      None = 不改；True / False = 显式设置（默认关闭）。
+    clear_key:
+      True = 清掉独立 Key。复用聊天接口时回到聊天 Key；自定义地址时变为不带 Key
+      （不回退聊天 Key）。和 key 同时给会报错。
+    reset:
+      True = 恢复全部默认（等价于 reset_memory_model），不能和其他修改项一起提交。
+    """
+    key = (key or "").strip()
+    if clear_key and key:
+        raise ValueError("清除独立 Key 和填写新 Key 不能同时进行")
+    if reset:
+        if (
+            model is not None
+            or base_url is not None
+            or key
+            or thinking is not None
+            or clear_key
+        ):
+            raise ValueError("恢复默认不能和修改项一起提交")
+        return reset_memory_model()
+
+    base_provided = base_url is not None
+    new_base_raw = validate_memory_model_base(base_url) if base_provided else None
+
+    # 先做参数校验，再进锁；避免拿着锁做地址解析。
+    with _lock:
+        data = dict(_load())
+        old_raw_base = _clean_memory_model_base(str(data.get("memory_llm_base") or ""))
+        chat_base = _memory_model_chat_base(data)
+        changed = False
+
+        if base_provided and new_base_raw != old_raw_base:
+            # 接口地址变了：旧独立 Key 只属于旧地址，立即作废（除非这次同时给了新 Key）
+            data["memory_llm_base"] = new_base_raw
+            changed = True
+            if not key:
+                data["memory_llm_key"] = ""
+                data["memory_llm_key_base"] = ""
+
+        current_raw_base = new_base_raw if base_provided else old_raw_base
+        effective_base = current_raw_base or chat_base
+
+        if key:
+            data["memory_llm_key"] = key
+            data["memory_llm_key_base"] = effective_base
+            changed = True
+        elif clear_key:
+            data["memory_llm_key"] = ""
+            data["memory_llm_key_base"] = ""
+            changed = True
+
+        if model is not None:
+            model_name = (model or "").strip()
+            if data.get("memory_llm_model") != model_name:
+                data["memory_llm_model"] = model_name
+                changed = True
+
+        if thinking is not None:
+            thinking_value = bool(thinking)
+            if data.get("memory_llm_thinking") is not thinking_value:
+                data["memory_llm_thinking"] = thinking_value
+                changed = True
+
+        if changed:
+            _write(data)
+    return memory_model_state()
 
 
 # ---------- 检查更新 ----------

@@ -246,3 +246,93 @@
     padding: 14px 12px calc(12px + env(safe-area-inset-bottom));
   }
 }
+
+#memory-dialog .memory-scroll {
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 2px;
+}
+#memory-dialog .memory-hint { margin: 12px 0 4px; }
+#memory-dialog summary { cursor: pointer; }
+#memory-dialog .memory-nav {
+  display: flex;
+  justify-content: space-between;
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  background: var(--bubble, #fff);
+  border-bottom: 1px solid var(--line, #e3e9f3);
+  margin: 0 0 10px;
+}
+#memory-dialog .memory-nav button, #memory-dialog #memory-refresh {
+  padding: 10px 2px;
+  background: transparent;
+  color: var(--ink-soft, #6b7688);
+  font: inherit;
+  font-size: 13px;
+  border: 0;
+  border-bottom: 2px solid transparent;
+  cursor: pointer;
+}
+#memory-dialog .memory-nav button[aria-pressed=true] {
+  color: var(--pink-deep, #4a5b7d);
+  border-bottom-color: currentColor;
+  font-weight: 650;
+}
+#memory-dialog .memory-item[data-kind] {
+  flex-direction: column;
+  align-items: stretch;
+  padding: 10px 6px;
+  border: 0;
+  border-bottom: 1px solid var(--line, #e3e9f3);
+  background: transparent;
+  border-radius: 0;
+}
+#memory-dialog .memory-item small { font-size: 12px; color: var(--pink-deep, #4a5b7d); }
+#memory-dialog .memory-item[data-kind=diary] .memory-text {
+  line-height: 1.9;
+  font-size: 14px;
+  white-space: pre-wrap;
+  padding-left: 12px;
+  border-left: 2px solid var(--pink, #8fa3c8);
+}
+#memory-dialog .memory-actions { justify-content: flex-end; }
+#memory-dialog .memory-actions button { min-height: 32px; }
+#memory-dialog .memory-foot { align-items: center; justify-content: space-between; }
+#memory-dialog #memory-settings { font-size: 13px; line-height: 1.65; }
+#memory-dialog #memory-settings h3 { font-size: 14px; margin: 14px 0 4px; }
+#memory-dialog #memory-settings p { margin: 6px 0; color: var(--ink-soft, #6b7688); }
+#memory-dialog .memory-review-row { display: flex; gap: 8px; margin: 12px 0; }
+#memory-dialog .memory-review-row > * {
+  flex: 1;
+  min-width: 0;
+  padding: 9px 6px;
+  border: 1px solid var(--line, #e3e9f3);
+  border-radius: 8px;
+  color: inherit;
+  background: var(--bubble, #fff);
+  font: inherit;
+  cursor: pointer;
+}
+#memory-dialog #memory-review { color: white; background: var(--pink-deep, #4a5b7d); }
+#memory-dialog .memory-review-row :disabled { opacity: .55; cursor: default; }
+#memory-dialog #memory-confirm-row:not([hidden]) {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 6px;
+  color: var(--ink-soft, #6b7688);
+  font-size: 13px;
+}
+#memory-dialog button.memory-confirm {
+  color: var(--pink-deep, #4a5b7d);
+  background: var(--pink-mist, #eef2f8);
+  border: 1px solid transparent;
+  border-radius: 999px;
+  padding: 6px 12px;
+  min-height: 34px;
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+}

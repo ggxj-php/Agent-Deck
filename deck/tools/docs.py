@@ -9,6 +9,7 @@ PDF 和 Word 里的**文字**直接抽出来；抽不出文字的图（扫描页
 """
 import base64
 import hashlib
+import io
 import json
 import os
 from collections import OrderedDict
@@ -20,7 +21,6 @@ from ..sandbox import safe_path
 
 MAX_OUTPUT_CHARS = 20000          # 一次返回给模型的文字上限
 MAX_IMAGE_BYTES = 4 * 1024 * 1024  # 和聊天发图的上限保持一致
-MIN_IMAGE_BYTES = 6 * 1024         # 太小的多半是图标 / 装饰，不值得花一次调用
 DEFAULT_MAX_IMAGES = 3             # 单次最多描述几张图
 HARD_MAX_IMAGES = 10
 DEFAULT_PAGE_CAP = 12              # 不给 pages 时最多读多少页
@@ -81,8 +81,6 @@ def _prepare_image(data):
     没装 Pillow 或者压不了就原样返回，不影响主流程。
     """
     try:
-        import io
-
         from PIL import Image, ImageOps
 
         img = Image.open(io.BytesIO(data))
@@ -107,8 +105,6 @@ def _vision_tiles(data):
     返回 [(段标签, JPEG bytes), ...]。
     """
     try:
-        import io
-
         from PIL import Image, ImageFilter, ImageOps
 
         img = Image.open(io.BytesIO(data))
@@ -249,6 +245,79 @@ def _cap(text, budget):
     return keep + f"\n…（内容太长，后面省略了；总长 {len(text)} 字）", 0
 
 
+_IMAGE_DECODE_ERROR = (
+    '读图失败：这份图片无法完整解码，未发送给模型。不要据此判断用户的原文档损坏。'
+    '如果图片是你用脚本提取的，先检查并修正自己的提取脚本，不要重复读同一份失败结果。'
+    'JPEG 可能内嵌缩略图，不能按第一个 FF D9 截断。请从原文档的正确数据流重新提取，'
+    '用图片解码器读取完整主图并调用 load() 验证，另存后再调用 read_img。'
+)
+_DECODED_SIZES = OrderedDict()
+
+
+def _decode_feedback(data):
+    # 若在开头的 APP 元数据段中就到达 EOF，FF D9 不可能是主图结束标记。
+    pos = 2
+    if data.startswith(b'\xff\xd8') and data.endswith(b'\xff\xd9'):
+        while pos + 4 <= len(data) and data[pos] == 255 and 224 <= data[pos+1] <= 239:
+            length = int.from_bytes(data[pos+2:pos+4], 'big')
+            if length < 2:
+                break
+            if pos + 2 + length >= len(data) and b'\xff\xd8\xff' in data[pos+4:]:
+                return ('检测到提取结果在 JPEG 元数据中的内嵌图结束处截断，主图尚未开始。'
+                        '优先修正你自己的截取脚本。' + _IMAGE_DECODE_ERROR)
+            pos += 2 + length
+    return _IMAGE_DECODE_ERROR
+
+
+def _decoded_size(data):
+    # 只缓存摘要与尺寸，不让长会话每次请求都解码同一张图。
+    digest = hashlib.sha256(data).digest()
+    with _DIRECT_IMAGES_LOCK:
+        if digest in _DECODED_SIZES:
+            return _DECODED_SIZES[digest]
+    try:
+        from PIL import Image
+        with Image.open(io.BytesIO(data)) as im:
+            im.load()  # 只读文件头可能拿到尺寸，但像素流仍然是截断的。
+            size = im.size
+    except Exception:  # 不同 Pillow 解码插件抛出的异常类型各异，均不能透传原字节。
+        return None
+    with _DIRECT_IMAGES_LOCK:
+        _DECODED_SIZES[digest] = size
+        if len(_DECODED_SIZES) > 256:
+            _DECODED_SIZES.popitem(last=False)
+    return size
+
+
+def checked_image_messages(messages):
+    """只修复发送副本中 read_img 自动附加的旧图片，不修改历史或用户上传。"""
+    out = list(messages)
+    for index, msg in enumerate(messages):
+        parts = msg.get('content')
+        if not (msg.get('internal') and msg.get('role') == 'user' and isinstance(parts, list)):
+            continue
+        if not any(isinstance(p, dict) and str(p.get('text', '')).startswith('[系统自动附加图片]')
+                   for p in parts):
+            continue
+        for i, part in enumerate(parts):
+            if not isinstance(part, dict) or part.get('type') != 'image_url':
+                continue
+            image = part.get('image_url') or {}
+            url = str(image.get('url', '')) if isinstance(image, dict) else ''
+            if not url.startswith('data:image/'):
+                continue
+            try:
+                data = base64.b64decode(url.partition(',')[2], validate=True)
+            except ValueError:
+                data = b''
+            if data and _decoded_size(data):
+                continue
+            if out[index] is msg:
+                out[index] = {**msg, 'content': list(parts)}
+            out[index]['content'][i] = {'type': 'text', 'text': '更正此前的图片已附加回执：' + _decode_feedback(data)}
+    return out
+
+
 def read_image(path: str) -> str:
     """多模态主模型直通：读图、压缩、缓存，返回 image_id，不调用视觉模型。
 
@@ -262,14 +331,18 @@ def read_image(path: str) -> str:
     size = os.path.getsize(full)
     if size > MAX_IMAGE_BYTES:
         return f"错误：图片 {size} 字节，超过 {MAX_IMAGE_BYTES} 上限"
-    if size < MIN_IMAGE_BYTES:
-        return f"错误：图片只有 {size} 字节，太小了，多半不是正经图"
     try:
         with open(full, "rb") as fh:
             raw = fh.read()
     except OSError as exc:
         return f"读不了这个文件：{exc}"
+    if not _decoded_size(raw):
+        return _decode_feedback(raw)
     data = _prepare_image(raw)
+    dimensions = _decoded_size(data)
+    if not dimensions:
+        return _IMAGE_DECODE_ERROR
+    width, height = dimensions
     mime = _sniff_mime(data)
     if not mime:
         return "读图失败：格式认不出来（不是常见图片）"
@@ -282,14 +355,6 @@ def read_image(path: str) -> str:
         _DIRECT_IMAGES.move_to_end(key)
         while len(_DIRECT_IMAGES) > _DIRECT_IMAGES_MAX:
             _DIRECT_IMAGES.popitem(last=False)
-    try:
-        import io
-
-        from PIL import Image
-        with Image.open(io.BytesIO(data)) as im:
-            width, height = im.size
-    except Exception:  # noqa: BLE001
-        width = height = 0
     return json.dumps({
         "__taffy_image__": True,
         "image_id": key,
@@ -345,13 +410,13 @@ def read_img(path: str, prompt: str = "") -> str:
     size = os.path.getsize(full)
     if size > MAX_IMAGE_BYTES:
         return f"错误：图片 {size} 字节，超过 {MAX_IMAGE_BYTES} 上限（和聊天发图一致，先压小一点）"
-    if size < MIN_IMAGE_BYTES:
-        return f"错误：图片只有 {size} 字节，太小了，多半不是正经图"
     try:
         with open(full, "rb") as fh:
             data = fh.read()
     except OSError as exc:
         return f"读不了这个文件：{exc}"
+    if not _decoded_size(data):
+        return _decode_feedback(data)
     tiles = _vision_tiles(data)
     if len(tiles) == 1:
         desc, err = _describe_image(tiles[0][1], prompt)
@@ -700,7 +765,8 @@ SPECS = [
                 "读取工作区里的一张图片。主模型支持图片输入时直接把原图挂到上下文，"
                 "由主模型自己看；不支持时才走视觉逐字转录。"
                 "支持 png/jpg/gif/webp/bmp，单张不超过 4MB；同一张图会复用缓存，"
-                "不要为了同一个目的反复读同一张图。"
+                "不要为了同一个目的反复读同一张图。自行提取 JPEG 时勿按首个 FF D9 截断，"
+                "它可能只是缩略图结尾；提取结果无法解码时先修正自己的脚本并重新提取。"
             ),
             "parameters": {
                 "type": "object",

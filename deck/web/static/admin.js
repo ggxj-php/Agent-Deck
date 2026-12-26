@@ -85,6 +85,15 @@ const memoryDimEl = document.getElementById('memory-dim');
 const clearMemoryKeyEl = document.getElementById('clear-memory-key');
 const saveMemoryEl = document.getElementById('save-memory');
 const memorySaveStateEl = document.getElementById('memory-save-state');
+const memoryLlmStateEl = document.getElementById('memory-llm-state');
+const memoryLlmModelEl = document.getElementById('memory-llm-model');
+const memoryLlmBaseEl = document.getElementById('memory-llm-base');
+const memoryLlmKeyEl = document.getElementById('memory-llm-key');
+const memoryLlmThinkingEl = document.getElementById('memory-llm-thinking');
+const saveMemoryLlmEl = document.getElementById('save-memory-llm');
+const clearMemoryLlmKeyEl = document.getElementById('clear-memory-llm-key');
+const resetMemoryLlmEl = document.getElementById('reset-memory-llm');
+const memoryLlmSaveStateEl = document.getElementById('memory-llm-save-state');
 
 const cpuValueEl = document.getElementById('cpu-value');
 const cpuNoteEl = document.getElementById('cpu-note');
@@ -321,6 +330,7 @@ const VIEW_HOOKS = {
   tools: loadTools,
   personas: loadPersonas,
   users: loadUsers,
+  email: loadEmailPage,
   videos: loadVideos,
   issues: loadIssues,
   dashboard: refreshSysinfo,
@@ -476,6 +486,7 @@ function render(state) {
   embedStateEl.textContent = embedStateText(state);
   renderKb(state.kb, embedEff);
   renderMemory(state.memory);
+  renderMemoryModel(state.memory_model);
   updateRemoteEl.value = state.update_remote || 'gitee';
 
   contextLimitEl.value = state.context_limit;
@@ -730,6 +741,41 @@ function renderMemory(cfg) {
     }
   }
   memoryVectorStateEl.textContent = `服务状态：${bits.join('；')}。`;
+}
+
+/* 独立记忆分析模型状态：默认复用聊天接口 / Key、关闭思考；只展示 Key 来源，不回显 Key。 */
+function renderMemoryModel(cfg) {
+  if (!memoryLlmModelEl || !cfg) return;
+  memoryLlmModelEl.value = cfg.model_override || '';
+  memoryLlmModelEl.placeholder = cfg.default_model
+    ? `留空 = ${cfg.default_model}`
+    : '留空 = 默认模型';
+  memoryLlmBaseEl.value = cfg.base_override || '';
+  memoryLlmBaseEl.placeholder = cfg.chat_base_url
+    ? `留空 = 复用聊天接口（${cfg.chat_base_url}）`
+    : '留空 = 复用聊天接口';
+  if (memoryLlmThinkingEl) memoryLlmThinkingEl.checked = Boolean(cfg.thinking);
+  if (!memoryLlmStateEl) return;
+  const bits = [];
+  bits.push(`当前模型 ${cfg.model || '未配置'}`);
+  if (cfg.base_mode === 'custom') {
+    bits.push(`自定义接口 ${cfg.base_url || '未配置'}（不回退聊天 Key）`);
+  } else {
+    bits.push(`复用聊天接口 ${cfg.base_url || '（未配置）'}`);
+  }
+  bits.push(cfg.thinking
+    ? '思考已开启（沿用服务商默认思考行为）'
+    : '思考已关闭（固定发送关闭思考参数，默认 enable_thinking=false，报错也不回退重试）');
+  if (cfg.key_source === 'dedicated') {
+    bits.push('Key 来自独立 Key（只用于当前接口地址）');
+  } else if (cfg.key_source === 'chat') {
+    bits.push('Key 来自聊天配置（仅因为复用聊天接口）');
+  } else {
+    bits.push('没有可用 Key（自定义接口不回退聊天 Key；不需要鉴权的服务可留空）');
+  }
+  if (cfg.key_stale) bits.push('已保存的独立 Key 属于旧地址，已停用；请重新填写或恢复默认');
+  if (!cfg.configured) bits.push('配置不完整，自动记忆任务会跳过');
+  memoryLlmStateEl.textContent = `当前状态：${bits.join('；')}。`;
 }
 
 /* 秒数说成人话：45 秒 / 12 分 30 秒 / 3 小时 20 分 */
@@ -2039,6 +2085,96 @@ if (clearMemoryKeyEl) clearMemoryKeyEl.addEventListener('click', async () => {
   }
 });
 
+if (saveMemoryLlmEl) saveMemoryLlmEl.addEventListener('click', async () => {
+  const prev = (lastState && lastState.memory_model) || {};
+  const model = memoryLlmModelEl ? memoryLlmModelEl.value.trim() : '';
+  const base = memoryLlmBaseEl ? memoryLlmBaseEl.value.trim() : '';
+  const key = memoryLlmKeyEl ? memoryLlmKeyEl.value.trim() : '';
+  const thinking = memoryLlmThinkingEl ? Boolean(memoryLlmThinkingEl.checked) : false;
+  // 模型 / 地址 / 思考每次按当前输入提交（清空 = 恢复默认 / 复用聊天），Key 留空 = 不改动
+  const body = {};
+  if (model !== (prev.model_override || '')) body.model = model;
+  if (base !== (prev.base_override || '')) body.base_url = base;
+  if (thinking !== Boolean(prev.thinking)) body.thinking = thinking;
+  if (key) body.key = key;
+  if (!Object.keys(body).length) {
+    if (memoryLlmSaveStateEl) memoryLlmSaveStateEl.textContent = '什么都没改。';
+    return;
+  }
+  saveMemoryLlmEl.disabled = true;
+  if (memoryLlmSaveStateEl) memoryLlmSaveStateEl.textContent = '保存中…';
+  try {
+    render(await api('/api/admin/memory-model', body));
+    if (memoryLlmKeyEl) memoryLlmKeyEl.value = '';
+    if (memoryLlmSaveStateEl) {
+      memoryLlmSaveStateEl.textContent =
+        '存好了，下一次自动记忆任务就按新配置走（不用重启）。';
+    }
+    flash('独立记忆模型配置已保存', true);
+  } catch (err) {
+    if (memoryLlmSaveStateEl) {
+      memoryLlmSaveStateEl.textContent = (err && err.message) || '保存失败';
+    }
+    flash((err && err.message) || '保存失败', false);
+  } finally {
+    saveMemoryLlmEl.disabled = false;
+  }
+});
+
+if (clearMemoryLlmKeyEl) clearMemoryLlmKeyEl.addEventListener('click', async () => {
+  if (!window.confirm(
+    '确定清除独立记忆模型的 Key？清除后：复用聊天接口时回到聊天 Key；' +
+    '自定义接口时变为不带 Key，不回退聊天 Key。'
+  )) {
+    return;
+  }
+  clearMemoryLlmKeyEl.disabled = true;
+  if (memoryLlmSaveStateEl) memoryLlmSaveStateEl.textContent = '正在清除独立 Key…';
+  try {
+    render(await api('/api/admin/memory-model', { clear_key: true }));
+    if (memoryLlmKeyEl) memoryLlmKeyEl.value = '';
+    if (memoryLlmSaveStateEl) {
+      memoryLlmSaveStateEl.textContent =
+        '已清除独立 Key：复用聊天接口时用聊天 Key；自定义接口时不带 Key（不回退聊天 Key）。';
+    }
+    flash('独立记忆模型 Key 已清除', true);
+  } catch (err) {
+    if (memoryLlmSaveStateEl) {
+      memoryLlmSaveStateEl.textContent = (err && err.message) || '清除失败';
+    }
+    flash((err && err.message) || '清除失败', false);
+  } finally {
+    clearMemoryLlmKeyEl.disabled = false;
+  }
+});
+
+if (resetMemoryLlmEl) resetMemoryLlmEl.addEventListener('click', async () => {
+  if (!window.confirm(
+    '确定恢复默认？会清空独立模型、接口地址、思考设置和独立 Key，' +
+    '回到默认模型 + 复用聊天接口与聊天 Key + 关闭思考。'
+  )) {
+    return;
+  }
+  resetMemoryLlmEl.disabled = true;
+  if (memoryLlmSaveStateEl) memoryLlmSaveStateEl.textContent = '正在恢复默认…';
+  try {
+    render(await api('/api/admin/memory-model', { reset: true }));
+    if (memoryLlmKeyEl) memoryLlmKeyEl.value = '';
+    if (memoryLlmSaveStateEl) {
+      memoryLlmSaveStateEl.textContent =
+        '已恢复默认：默认模型、复用聊天接口与聊天 Key、关闭思考。';
+    }
+    flash('独立记忆模型已恢复默认', true);
+  } catch (err) {
+    if (memoryLlmSaveStateEl) {
+      memoryLlmSaveStateEl.textContent = (err && err.message) || '恢复失败';
+    }
+    flash((err && err.message) || '恢复失败', false);
+  } finally {
+    resetMemoryLlmEl.disabled = false;
+  }
+});
+
 saveContextEl.addEventListener('click', async () => {
   const limit = parseInt(contextLimitEl.value.trim(), 10);
   if (!limit || limit < 4096) {
@@ -2412,15 +2548,13 @@ function renderUsers(meId) {
     } else if (user.disabled) {
       banned = '<span class="user-badge">已解封（到期）</span>';
     }
+    const emails = Array.isArray(user.emails) ? user.emails : [];
+    const emailCell = emails.length
+      ? `${escapeHtml(emails[0].email)}${emails.length > 1 ? ` <span class="hint">+${emails.length - 1}</span>` : ''}`
+      : '<span class="hint">—</span>';
     tr.innerHTML = `
       <td class="user-name">${escapeHtml(user.name)}${isMe ? ' <span class="user-badge me">我</span>' : ''}</td>
-      <td><code>${escapeHtml(user.invite_code)}</code></td>
-      <td>${escapeHtml(user.invited_by || '—')}</td>
-      <td>${user.sessions}</td>
-      <td>${fmtTime(user.created_at)}</td>
-      <td>${fmtTime(user.last_login)}</td>
-      <td>${fmtTime(user.last_active)}</td>
-      <td title="${escapeHtml(user.last_ip || '')}">${escapeHtml(user.ip_location || '—')}</td>
+      <td>${emailCell}</td>
       <td>${badge}${banned}</td>`;
     const ops = document.createElement('td');
     ops.className = 'user-ops';
@@ -2434,6 +2568,7 @@ function renderUsers(meId) {
     policyBtn.dataset.userPolicyName = user.name;
     policyBtn.dataset.userPolicyAdmin = user.is_admin ? '1' : '0';
     ops.append(
+      userOp('详细', () => showUserDetail(user)),
       userOp(isMe ? '自己' : (user.is_admin ? '取消管理员' : '设为管理员'),
         () => toggleAdmin(user), isMe),
       userOp(user.banned ? '解封' : '封号', () => toggleBan(user), isMe),
@@ -2446,6 +2581,102 @@ function renderUsers(meId) {
     tbody.appendChild(tr);
   });
 }
+
+function _detailRow(label, value) {
+  const row = document.createElement('div');
+  row.className = 'ud-row';
+  const lab = document.createElement('span');
+  lab.className = 'ud-label';
+  lab.textContent = label;
+  const val = document.createElement('span');
+  val.className = 'ud-value';
+  val.textContent = (value === undefined || value === null || value === '') ? '—' : String(value);
+  row.append(lab, val);
+  return row;
+}
+
+function _detailSection(title, rows) {
+  const box = document.createElement('div');
+  const head = document.createElement('div');
+  head.className = 'ud-section-title';
+  head.textContent = title;
+  const grid = document.createElement('div');
+  grid.className = 'ud-grid';
+  rows.forEach(([label, value]) => grid.appendChild(_detailRow(label, value)));
+  box.append(head, grid);
+  return box;
+}
+
+function showUserDetail(user) {
+  const modal = document.getElementById('user-detail-modal');
+  const title = document.getElementById('user-detail-title');
+  const body = document.getElementById('user-detail-body');
+  if (!modal || !title || !body) return;
+  title.textContent = `用户详细 · ${user.name}`;
+  body.innerHTML = '';
+
+  const status = user.banned
+    ? `已封号（${fmtBanLeft(user.ban_until)}）`
+    : (user.disabled ? '已解封（到期）' : '正常');
+  body.appendChild(_detailSection('基本信息', [
+    ['用户 ID', user.id],
+    ['用户名', user.name],
+    ['角色', user.is_admin ? '管理员' : '普通用户'],
+    ['状态', status],
+    ['邀请码', user.invite_code],
+    ['邀请人', user.invited_by],
+    ['注册时间', fmtTime(user.created_at)],
+    ['最后登录', fmtTime(user.last_login)],
+    ['最近使用', fmtTime(user.last_active)],
+    ['会话数', user.sessions],
+    ['备注', user.note],
+  ]));
+  body.appendChild(_detailSection('登录与网络（默认折叠）', [
+    ['最近 IP', user.last_ip],
+    ['IP 归属地', user.ip_location],
+    ['最近 User-Agent', user.last_ua],
+  ]));
+
+  const emailBox = document.createElement('div');
+  const emailHead = document.createElement('div');
+  emailHead.className = 'ud-section-title';
+  emailHead.textContent = `绑定邮箱（${Array.isArray(user.emails) ? user.emails.length : 0}）`;
+  emailBox.appendChild(emailHead);
+  const emails = Array.isArray(user.emails) ? user.emails : [];
+  if (!emails.length) {
+    const empty = document.createElement('p');
+    empty.className = 'hint';
+    empty.textContent = '这个用户还没有绑定邮箱。';
+    emailBox.appendChild(empty);
+  } else {
+    const list = document.createElement('div');
+    list.className = 'ud-email-list';
+    emails.forEach((item) => {
+      const row = document.createElement('div');
+      row.className = 'ud-email';
+      const addr = document.createElement('span');
+      addr.textContent = item.email || '';
+      const meta = document.createElement('small');
+      const source = item.source === 'register' ? '邮箱注册' : (item.source === 'bind' ? '绑定' : (item.source || '已验证'));
+      meta.textContent = `${source} · 验证于 ${fmtTime(item.verified_at)}`;
+      row.append(addr, meta);
+      list.appendChild(row);
+    });
+    emailBox.appendChild(list);
+  }
+  body.appendChild(emailBox);
+  modal.hidden = false;
+}
+
+function closeUserDetail() {
+  const modal = document.getElementById('user-detail-modal');
+  if (modal) modal.hidden = true;
+}
+
+document.getElementById('user-detail-close').addEventListener('click', closeUserDetail);
+document.getElementById('user-detail-modal').addEventListener('click', (event) => {
+  if (event.target === event.currentTarget) closeUserDetail();
+});
 
 async function patchUser(user, body, okText) {
   try {
@@ -2560,6 +2791,209 @@ document.getElementById('user-create').addEventListener('click', async () => {
     userMsg(err && err.message ? err.message : '建不了', false);
   }
 });
+
+/* ---------------- 后台群发邮件 ---------------- */
+
+let emailWired = false;
+let emailRecipients = [];
+let emailTotalUsers = 0;
+
+function emailTargetMode() {
+  const checked = document.querySelector('input[name="email-target"]:checked');
+  return checked ? checked.value : 'all';
+}
+
+function emailMsg(text, ok) {
+  const node = document.getElementById('email-msg');
+  if (!node) return;
+  node.hidden = !text;
+  node.textContent = text || '';
+  node.classList.toggle('ok', Boolean(ok));
+}
+
+function paintEmailSummary() {
+  const summary = document.getElementById('email-recipient-summary');
+  const picker = document.getElementById('email-recipient-picker');
+  if (!summary || !picker) return;
+  const emailCount = emailRecipients.reduce((n, user) => n + user.emails.length, 0);
+  const selected = [...document.querySelectorAll('#email-recipient-list input:checked')].length;
+  if (emailTargetMode() === 'all') {
+    summary.textContent = `所有有邮箱用户：${emailRecipients.length} 人、${emailCount} 个邮箱` +
+      `（共 ${emailTotalUsers} 个用户，没邮箱的自动跳过）`;
+    picker.hidden = true;
+  } else {
+    summary.textContent = `已勾选 ${selected} 个用户；每个用户的全部已验证邮箱都会发送。`;
+    picker.hidden = false;
+  }
+}
+
+function paintEmailRecipients() {
+  const list = document.getElementById('email-recipient-list');
+  if (!list) return;
+  list.innerHTML = '';
+  if (!emailRecipients.length) {
+    const empty = document.createElement('p');
+    empty.className = 'hint';
+    empty.textContent = '还没有用户绑定邮箱；等用户注册或绑定邮箱后才会出现在这里。';
+    list.appendChild(empty);
+    paintEmailSummary();
+    return;
+  }
+  emailRecipients.forEach((user) => {
+    const label = document.createElement('label');
+    label.className = 'email-recipient-item';
+    const cb = document.createElement('input');
+    cb.type = 'checkbox';
+    cb.value = String(user.id);
+    cb.addEventListener('change', paintEmailSummary);
+    const text = document.createElement('span');
+    const name = document.createElement('span');
+    name.textContent = user.name + (user.is_admin ? '（管理员）' : '');
+    const emails = document.createElement('small');
+    emails.textContent = user.emails.join('、');
+    text.append(name, emails);
+    label.append(cb, text);
+    list.appendChild(label);
+  });
+  paintEmailSummary();
+}
+
+let emailPollTimer;
+let emailGeneration = 0;
+
+function trackEmailJob(data, generation) {
+  if (generation !== emailGeneration) return;
+  clearTimeout(emailPollTimer);
+  const running = data.state === 'running';
+  document.getElementById('email-send').disabled = running;
+  paintEmailResult(data);
+  if (!running) {
+    emailMsg(data.failed ? '发送完成，有失败项，请核对明细' : '发送完成', !data.failed);
+    return;
+  }
+  emailMsg('后台正在发送，可以关闭页面。', true);
+  async function poll() {
+    if (generation !== emailGeneration) return;
+    try {
+      trackEmailJob(await api('/api/admin/email/jobs/' + data.job_id), generation);
+    } catch (err) {
+      if (generation !== emailGeneration) return;
+      emailMsg('进度暂不可用，正在重连，请勿重复提交。', false);
+      emailPollTimer = setTimeout(poll, 5000);
+    }
+  }
+  emailPollTimer = setTimeout(poll, 1500);
+}
+
+function paintEmailResult(data) {
+  const box = document.getElementById('email-result');
+  if (!box) return;
+  box.hidden = false;
+  box.className = data.state === 'running' ? 'email-result' : 'email-result ' + (
+    data.failed === 0 && data.sent > 0 ? 'ok' : (data.sent === 0 ? 'bad' : ''));
+  box.innerHTML = '';
+  const line = document.createElement('div');
+  line.textContent = `「${data.subject}」收件邮箱 ${data.recipients} 个：成功 ${data.sent}，失败 ${data.failed}，` +
+    `跳过无邮箱用户 ${data.skipped} 个，失效地址 ${data.removed} 个。`;
+  if (data.state === 'running') {
+    const progress = document.createElement('progress');
+    progress.setAttribute('aria-label', '已处理邮箱');
+    progress.max = data.recipients;
+    progress.value = data.sent + data.failed + data.removed;
+    box.appendChild(progress);
+  }
+  box.appendChild(line);
+  if (data.skipped_users && data.skipped_users.length) {
+    const skipped = document.createElement('div');
+    skipped.className = 'hint';
+    skipped.textContent = '未发（没有邮箱）：' +
+      data.skipped_users.map((u) => u.name || `#${u.id}`).join('、');
+    box.appendChild(skipped);
+  }
+  if (data.errors && data.errors.length) {
+    const ul = document.createElement('ul');
+    data.errors.forEach((item) => {
+      const li = document.createElement('li');
+      li.textContent = `${item.name || ('#' + item.user_id)} <${item.email}>：${item.error}`;
+      ul.appendChild(li);
+    });
+    box.appendChild(ul);
+    if (data.truncated_errors) {
+      const more = document.createElement('div');
+      more.className = 'hint';
+      more.textContent = `还有 ${data.truncated_errors} 条失败未显示。`;
+      box.appendChild(more);
+    }
+  }
+}
+
+async function loadEmailPage() {
+  if (!emailWired) {
+    emailWired = true;
+    document.querySelectorAll('input[name="email-target"]').forEach((radio) => {
+      radio.addEventListener('change', paintEmailSummary);
+    });
+    document.getElementById('email-select-all').addEventListener('click', () => {
+      document.querySelectorAll('#email-recipient-list input[type="checkbox"]')
+        .forEach((cb) => { cb.checked = true; });
+      paintEmailSummary();
+    });
+    document.getElementById('email-select-none').addEventListener('click', () => {
+      document.querySelectorAll('#email-recipient-list input[type="checkbox"]')
+        .forEach((cb) => { cb.checked = false; });
+      paintEmailSummary();
+    });
+    document.getElementById('email-send').addEventListener('click', async () => {
+      const subject = document.getElementById('email-subject').value.trim();
+      const body = document.getElementById('email-body').value.trim();
+      const all = emailTargetMode() === 'all';
+      const user_ids = all ? [] : [...document.querySelectorAll(
+        '#email-recipient-list input[type="checkbox"]:checked'
+      )].map((cb) => Number(cb.value));
+      if (!subject) { emailMsg('要填邮件主题', false); return; }
+      if (!body) { emailMsg('要填邮件正文', false); return; }
+      if (!all && !user_ids.length) { emailMsg('先勾选至少一个用户', false); return; }
+      const btn = document.getElementById('email-send');
+      const box = document.getElementById('email-result');
+      btn.disabled = true;
+      box.hidden = true;
+      const generation = ++emailGeneration;
+      emailMsg('正在提交…', true);
+      try {
+        const data = await api('/api/admin/email/send', {
+          all, user_ids, subject, body,
+        }, 'POST');
+        trackEmailJob(data, generation);
+      } catch (err) {
+        if (generation !== emailGeneration) return;
+        emailMsg(err.message || '提交结果未知，请刷新核对进度', false);
+        btn.disabled = false;
+      }
+    });
+  }
+  const generation = ++emailGeneration;
+  clearTimeout(emailPollTimer);
+  const sendButton = document.getElementById('email-send');
+  sendButton.disabled = true;
+  emailMsg('');
+  const box = document.getElementById('email-result');
+  if (box) box.hidden = true;
+  try {
+    const data = await api('/api/admin/email/recipients');
+    if (generation !== emailGeneration) return;
+    if (data.latest_job) trackEmailJob(data.latest_job, generation);
+    else sendButton.disabled = false;
+    emailRecipients = data.users || [];
+    emailTotalUsers = data.total_users || 0;
+    paintEmailRecipients();
+  } catch (err) {
+    if (generation !== emailGeneration) return;
+    emailMsg('暂时无法读取收件人和发送进度，5 秒后自动重试。', false);
+    emailPollTimer = setTimeout(() => {
+      if (generation === emailGeneration) loadEmailPage();
+    }, 5000);
+  }
+}
 
 /* ---------------- 身份卡（人设） ----------------
    一张身份卡 = 一套人设：名字、称呼、欢迎语、状态文案、提示词、表情包。

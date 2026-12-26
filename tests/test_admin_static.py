@@ -99,4 +99,40 @@ def test_后台长期记忆有清key和仅关键词选项():
     assert "仅关键词" in section
     assert "清除" in section
     # 改过前端脚本就要换缓存版本号，免得用户拿到旧的 admin.js
-    assert "/static/admin.js?v=20261220-exec-policy" in html
+    assert "/static/admin.js?v=20261226-memory-model" in html
+
+
+def test_后台长期记忆有独立模型配置卡():
+    """独立记忆分析模型在长期记忆页有紧凑配置卡；说明复用、清除与重置，不写死默认值。"""
+    html = _read("deck", "web", "static", "admin.html")
+    js = _read("deck", "web", "static", "admin.js")
+    for element_id in (
+        "memory-llm-card",
+        "memory-llm-state",
+        "memory-llm-model",
+        "memory-llm-base",
+        "memory-llm-key",
+        "memory-llm-thinking",
+        "save-memory-llm",
+        "clear-memory-llm-key",
+        "reset-memory-llm",
+        "memory-llm-save-state",
+    ):
+        assert f'id="{element_id}"' in html, element_id
+    assert "renderMemoryModel" in js
+    assert "renderMemoryModel(state.memory_model)" in js
+    assert "/api/admin/memory-model" in js
+    assert "clear_key" in js
+    assert "reset: true" in js
+    # 卡片在长期记忆页里，和记忆向量配置在一起；原来的表单还在
+    section = html.split('<section class="view" data-view="memory"', 1)[1].split(
+        "<!-- ----------", 1
+    )[0]
+    assert 'id="memory-llm-card"' in section
+    assert 'id="memory-model"' in section
+    # 页面明确说明复用、清除与重置机制
+    for word in ("复用", "清除独立 Key", "恢复默认", "不回退", "enable_thinking"):
+        assert word in section, word
+    # 通用部署：不写死默认模型名或 Key 示例
+    for hard_coded in ("deepseek-v4.1-flash", "sk-"):
+        assert hard_coded not in section

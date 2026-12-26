@@ -43,6 +43,67 @@ CREATE TABLE IF NOT EXISTS auth_tokens (
 );
 CREATE INDEX IF NOT EXISTS idx_tokens_user ON auth_tokens(user_id);
 
+CREATE TABLE IF NOT EXISTS user_emails (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id     INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    email       TEXT    NOT NULL,
+    verified_at REAL    NOT NULL,
+    created_at  REAL    NOT NULL,
+    source      TEXT    NOT NULL DEFAULT 'bind'
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_user_emails_email ON user_emails(email);
+CREATE INDEX IF NOT EXISTS idx_user_emails_user ON user_emails(user_id);
+
+CREATE TABLE IF NOT EXISTS mail_jobs (
+    id TEXT PRIMARY KEY, admin_id INTEGER NOT NULL, created REAL NOT NULL,
+    subject TEXT NOT NULL, payload TEXT, skipped TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS mail_items (
+    job_id TEXT NOT NULL REFERENCES mail_jobs(id) ON DELETE CASCADE,
+    email_id INTEGER NOT NULL, user_id INTEGER NOT NULL,
+    state TEXT NOT NULL DEFAULT 'pending', due REAL NOT NULL DEFAULT 0,
+    attempts INTEGER NOT NULL DEFAULT 0, first_try REAL, error TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY(job_id, email_id)
+);
+CREATE INDEX IF NOT EXISTS mail_due ON mail_items(due) WHERE state='pending';
+
+CREATE TABLE IF NOT EXISTS email_codes (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    email       TEXT    NOT NULL,
+    purpose     TEXT    NOT NULL,
+    user_id     INTEGER NOT NULL DEFAULT 0,
+    code_hash   TEXT    NOT NULL,
+    token_hash  TEXT    NOT NULL,
+    created_at  REAL    NOT NULL,
+    expires_at  REAL    NOT NULL,
+    used_at     REAL    NOT NULL DEFAULT 0,
+    attempts    INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_email_codes_lookup
+    ON email_codes(email, purpose, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS email_sends (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    email       TEXT    NOT NULL,
+    purpose     TEXT    NOT NULL,
+    token_hash  TEXT    NOT NULL,
+    created_at  REAL    NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_email_sends_token ON email_sends(token_hash, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_email_sends_email ON email_sends(email, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS password_reset_tokens (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id     INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    email_id    INTEGER NOT NULL REFERENCES user_emails(id) ON DELETE CASCADE,
+    token_hash  TEXT    NOT NULL UNIQUE,
+    created_at  REAL    NOT NULL,
+    expires_at  REAL    NOT NULL,
+    used_at     REAL    NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_reset_user
+    ON password_reset_tokens(user_id, created_at DESC);
+
 CREATE TABLE IF NOT EXISTS sessions (
     id         TEXT    PRIMARY KEY,
     user_id    INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,

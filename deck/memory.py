@@ -199,7 +199,9 @@ def _connect():
         conn.execute("PRAGMA foreign_keys=ON")
         with _schema_lock:
             if path not in _schema_ready:
+                from . import memory_records
                 conn.executescript(_SCHEMA)
+                conn.executescript(memory_records.SCHEMA)
                 # 老库没有向量身份列：补上，旧行保持 NULL（只按关键词，绝不重发历史）
                 columns = {
                     row["name"]
@@ -339,6 +341,9 @@ def set_enabled(owner, enabled):
         raise ValueError("长期记忆功能已在后台关闭")
     with _connect() as conn, _transaction(conn):
         _ensure_owner(conn, owner)
+        from . import memory_records
+        if not enabled:
+            memory_records.cancel(conn, owner)
         conn.execute(
             "UPDATE memory_owners SET enabled = ?, revision = revision + 1 WHERE owner = ?",
             (1 if enabled else 0, owner),
@@ -376,6 +381,8 @@ def edit(owner, item_id, text):
         )
         if changed.rowcount != 1:
             raise KeyError(item_id)
+        from . import memory_records
+        memory_records.invalidate(conn,owner,-item_id)
         _bump_revision(conn, owner)
     return snapshot(owner)
 
@@ -390,6 +397,8 @@ def remove(owner, item_id):
         )
         if changed.rowcount != 1:
             raise KeyError(item_id)
+        from . import memory_records
+        memory_records.invalidate(conn,owner,-item_id)
         _bump_revision(conn, owner)
     return snapshot(owner)
 
@@ -399,6 +408,7 @@ def clear(owner):
     _check_owner(owner)
     with _connect() as conn, _transaction(conn):
         conn.execute("DELETE FROM memory_items WHERE owner = ?", (owner,))
+        conn.execute("DELETE FROM growth_state WHERE owner = ?", (owner,))
         _bump_revision(conn, owner)
     return snapshot(owner)
 
@@ -410,6 +420,16 @@ def purge(owner):
         conn.execute("DELETE FROM memory_items WHERE owner = ?", (owner,))
         conn.execute("DELETE FROM memory_owners WHERE owner = ?", (owner,))
     return None
+
+
+def current(owner, revision):
+    """每次请求前复核，工具轮次之间关闭或清空不再沿用旧召回。"""
+    try:
+        with _connect() as conn:
+            row = _owner_row(conn,owner)
+            return bool(row and row['enabled'] and row['revision']==revision and settings.memory_feature_enabled())
+    except Exception:
+        return False
 
 
 def recall(owner, text):
@@ -447,13 +467,10 @@ def recall(owner, text):
             ]
     except sqlite3.Error:
         return (None, [])
-    if not items:
-        return (revision, [])
-
     query_terms = _terms(query)
     # 长文只拿开头一小段去向量化，绝不把整段用户原文发给 206。
     query_vector, query_origin = None, None
-    if not _sensitive(query):
+    if items and not _sensitive(query):
         query_vector, query_origin = _embed_request(
             query[:EMBED_QUERY_CHARS], "query"
         )
@@ -479,6 +496,8 @@ def recall(owner, text):
     # 向量请求可能耗掉 250ms：期间被关闭 / 清空 / 删除，就别再返回旧内容。
     try:
         with _connect() as conn:
+            from . import memory_records
+            texts.extend(memory_records.recall(conn, owner, query, set(texts)))
             row = _owner_row(conn, owner)
             if (
                 row is None
@@ -513,7 +532,8 @@ def remember(owner, revision, source, quote):
         return False
     if len(quote) > MAX_TEXT or quote not in source:
         return False
-    if _sensitive(source) or _sensitive(quote):
+    from .memory_analysis import private_or_refused
+    if _sensitive(source) or _sensitive(quote) or private_or_refused(source):
         return False
 
     # 先只读确认开关和版本，关闭 / 过期时连向量都不发（任务验收要求「关闭无调用」）。

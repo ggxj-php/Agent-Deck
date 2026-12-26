@@ -355,6 +355,17 @@ body.chat-page .sidebar .side-foot .side-link {
   font-size: 12px;
 }
 
+/* 没有邮箱的用户在「更多」菜单里看到绑定入口；有邮箱后 app.js 用 hidden 收起。
+   它占满一行，余下 6 个入口仍按两列成对摆齐。 */
+body.chat-page .sidebar .side-more-menu > #side-bind-email {
+  grid-column: 1 / -1;
+  order: 1;
+}
+
+body.chat-page .sidebar .side-more-menu > #side-bind-email[hidden] {
+  display: none;
+}
+
 @media (prefers-reduced-motion: reduce) {
   body.chat-page .sidebar .side-more-chevron { transition: none; }
 }

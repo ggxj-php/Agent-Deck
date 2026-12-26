@@ -16,7 +16,7 @@ import zipfile
 
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import FileResponse, RedirectResponse, Response
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from .. import (
     analytics,
@@ -28,6 +28,7 @@ from .. import (
     execution_policy,
     geoip,
     llm,
+    mail_queue,
     memory,
     observability,
     persona,
@@ -185,6 +186,28 @@ def _memory_view():
     }
 
 
+def _memory_model_view():
+    """独立记忆分析模型的后台状态：模型 / 接口 / Key 来源 / 思考 / 是否就绪。
+
+    只给非秘密字段；Key 原文和 Key 绑定地址都不出现在这里。
+    """
+    state = settings.memory_model_state()
+    return {
+        "model": state["model"],
+        "model_override": state["model_override"],
+        "default_model": state["default_model"],
+        "base_url": state["base_url"],
+        "base_override": state["base_override"],
+        "base_mode": state["base_mode"],
+        "chat_base_url": state["chat_base_url"],
+        "key_source": state["key_source"],
+        "key_stale": state["key_stale"],
+        "thinking": state["thinking"],
+        "thinking_default": state["thinking_default"],
+        "configured": state["configured"],
+    }
+
+
 def _state():
     return {
         "model": settings.chat_model(),
@@ -225,6 +248,8 @@ def _state():
         "embed_effective": _embed_effective_view(),
         # 长期记忆：全站开关 + 语义向量接口配置
         "memory": _memory_view(),
+        # 独立记忆分析模型（自动记忆后台任务用的 LLM，跟上面的记忆向量是两套）
+        "memory_model": _memory_model_view(),
         "kb": kb_stats(),
         # 对话上下文：模型的窗口有多大（聊天页那个百分比和自动压缩都按它算）
         "context_limit": settings.context_limit(),
@@ -800,6 +825,77 @@ def save_memory_config(req: MemoryConfigRequest, request: Request):
     return _state()
 
 
+# ---------- 独立记忆分析模型（长期记忆后台任务用的 LLM）----------
+# 默认 deepseek-v4.1-flash，复用聊天接口和聊天 Key、关闭思考；管理员可以单独改模型 /
+# 接口地址 / Key / 思考。和聊天配置、上面的记忆向量配置互不影响，独立保存。
+# 安全约束见 settings.update_memory_model：自定义地址不回退聊天 Key、换地址旧 Key 作废、
+# 状态与报错都不回显 Key。
+
+
+class MemoryModelConfigRequest(BaseModel):
+    # None = 这项不改；model 传 "" = 恢复默认模型，base_url 传 "" = 复用聊天接口
+    model: str | None = None
+    base_url: str | None = None
+    key: str = ""
+    # None = 不改；True / False = 设置是否允许思考（默认关闭）
+    thinking: bool | None = None
+    # True = 清除独立 Key（复用聊天接口时回到聊天 Key；自定义地址时变为不带 Key）
+    clear_key: bool = False
+    # True = 恢复全部默认（默认模型 + 复用聊天接口 / Key + 关闭思考），不能和其他项一起提交
+    reset: bool = False
+
+
+@router.post("/api/admin/memory-model")
+def save_memory_model_config(req: MemoryModelConfigRequest, request: Request):
+    _require(request)
+    if req.reset:
+        if (
+            req.model is not None
+            or req.base_url is not None
+            or req.key.strip()
+            or req.thinking is not None
+            or req.clear_key
+        ):
+            raise HTTPException(
+                status_code=400, detail="恢复默认不能和修改项一起提交"
+            )
+        try:
+            settings.update_memory_model(reset=True)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return _state()
+
+    key = req.key.strip()
+    if req.clear_key and key:
+        raise HTTPException(
+            status_code=400, detail="清除独立 Key 和填写新 Key 只能选一个"
+        )
+    if req.base_url is not None:
+        try:
+            settings.validate_memory_model_base(req.base_url)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if (
+        req.model is None
+        and req.base_url is None
+        and not key
+        and req.thinking is None
+        and not req.clear_key
+    ):
+        raise HTTPException(status_code=400, detail="一个都没填，那就先不动它")
+    try:
+        settings.update_memory_model(
+            model=req.model,
+            base_url=req.base_url,
+            key=key,
+            thinking=req.thinking,
+            clear_key=req.clear_key,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return _state()
+
+
 # ---------- 对话上下文 ----------
 # 模型的上下文窗口有多大。聊天页那个「上下文 xx%」和自动压缩（见 deck/context.py）
 # 都按这个数算，改完立刻生效，不用重启。
@@ -949,7 +1045,12 @@ def _user_row(row):
     item["banned"] = auth.is_banned(item)  # 临时封禁到期后这里就是 False
     item["sessions"] = store.count_for_user(item["id"])
     item["last_ip"] = item.get("last_ip") or ""
+    item["last_ua"] = item.get("last_ua") or ""
     item["ip_location"] = geoip.lookup(item["last_ip"])
+    emails = auth.emails_for_user(item["id"])
+    item["emails"] = emails
+    item["email"] = emails[0]["email"] if emails else ""
+    item["email_count"] = len(emails)
     return item
 
 
@@ -1051,7 +1152,9 @@ def list_users(request: Request, page: int = 1, size: int = 10):
             "SELECT id, name, invite_code, invited_by, created_at, is_admin, disabled, "
             "       ban_until, note, last_login, last_active, "
             "       (SELECT ip FROM auth_tokens t WHERE t.user_id = users.id "
-            "        ORDER BY t.created_at DESC LIMIT 1) AS last_ip "
+            "        ORDER BY t.created_at DESC LIMIT 1) AS last_ip, "
+            "       (SELECT ua FROM auth_tokens t WHERE t.user_id = users.id "
+            "        ORDER BY t.created_at DESC LIMIT 1) AS last_ua "
             "FROM users ORDER BY COALESCE(last_active, 0) DESC, id "
             "LIMIT ? OFFSET ?",
             (size, offset),
@@ -1227,6 +1330,86 @@ def delete_user(user_id: int, request: Request):
     with db.cursor() as conn:
         conn.execute("DELETE FROM users WHERE id = ?", (user_id,))
     return {"ok": True}
+
+
+# ---------------- 后台群发邮件 ----------------
+
+
+def _email_recipients():
+    """后台群发可选的用户 + 全部已验证邮箱。只返回有邮箱的用户。"""
+    with db.cursor() as conn:
+        users = conn.execute(
+            "SELECT id, name, is_admin, disabled FROM users ORDER BY id"
+        ).fetchall()
+    out = []
+    for row in users:
+        emails = auth.emails_for_user(row["id"])
+        if not emails:
+            continue
+        out.append({
+            "id": row["id"],
+            "name": row["name"],
+            "is_admin": bool(row["is_admin"]),
+            "disabled": bool(row["disabled"]),
+            "emails": [item["email"] for item in emails],
+        })
+    return out
+
+
+@router.get("/api/admin/email/recipients")
+def email_recipients(request: Request):
+    _require(request)
+    items = _email_recipients()
+    with db.cursor() as conn:
+        total_users = conn.execute("SELECT COUNT(*) AS n FROM users").fetchone()["n"]
+    return {
+        "users": items,
+        "total_users": int(total_users),
+        "users_with_email": len(items),
+        "latest_job": mail_queue.status(),
+        "email_count": sum(len(item["emails"]) for item in items),
+    }
+
+
+class EmailSendRequest(BaseModel):
+    all: bool = False
+    user_ids: list[int] = Field(default_factory=list)
+    subject: str = ""
+    body: str = ""
+
+
+@router.post("/api/admin/email/send", status_code=202)
+def send_admin_email(req: EmailSendRequest, request: Request):
+    """给全部有邮箱用户或指定用户发邮件；一个用户多邮箱时每个邮箱都发。"""
+    me = _require(request)
+    subject = (req.subject or "").strip()
+    body = (req.body or "").strip()
+    if not subject:
+        raise HTTPException(status_code=400, detail="邮件主题不能为空")
+    if len(subject) > 120:
+        raise HTTPException(status_code=400, detail="邮件主题最多 120 字")
+    if not body:
+        raise HTTPException(status_code=400, detail="邮件正文不能为空")
+    if len(body) > 5000:
+        raise HTTPException(status_code=400, detail="邮件正文最多 5000 字")
+    if not req.all and not req.user_ids:
+        raise HTTPException(status_code=400, detail="要选「全部用户」或至少指定一个用户")
+
+    try:
+        return mail_queue.enqueue(me["id"], subject, body, None if req.all else req.user_ids)
+    except mail_queue.Busy as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.get("/api/admin/email/jobs/{job_id}")
+def email_job(job_id: str, request: Request):
+    _require(request)
+    result = mail_queue.status(job_id)
+    if not result:
+        raise HTTPException(status_code=404, detail="任务不存在")
+    return result
 
 
 # ---------------- 人设管理 ----------------

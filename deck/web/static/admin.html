@@ -164,6 +164,9 @@ body.admin .card #ep-extended-hosts { min-height: 96px; max-height: 240px; font-
           <button type="button" class="nav-item" data-view="users" title="用户管理">
             <span class="nav-text">用户管理</span>
           </button>
+          <button type="button" class="nav-item" data-view="email" title="群发邮件">
+            <span class="nav-text">发邮件</span>
+          </button>
           <button type="button" class="nav-item" data-view="videos" title="视频任务">
             <span class="nav-text">视频任务</span>
             <span class="nav-badge" id="nav-video-active" hidden>0</span>
@@ -287,8 +290,7 @@ body.admin .card #ep-extended-hosts { min-height: 96px; max-height: 240px; font-
             <table class="user-table">
               <thead>
                 <tr>
-                  <th>用户名</th><th>邀请码</th><th>邀请人</th><th>会话</th>
-                  <th>注册</th><th>最后登录</th><th>最近使用</th><th>IP 归属地</th><th>权限</th><th>操作</th>
+                  <th>用户</th><th>邮箱</th><th>权限 / 状态</th><th>操作</th>
                 </tr>
               </thead>
               <tbody id="user-rows"></tbody>
@@ -310,6 +312,45 @@ body.admin .card #ep-extended-hosts { min-height: 96px; max-height: 240px; font-
             <span class="hint" id="user-analysis-time"></span>
           </div>
           <div class="analysis-md" id="user-analysis-box" hidden></div>
+        </div>
+      </section>
+
+      <!-- ---------- 群发邮件 ---------- -->
+      <section class="view" data-view="email" hidden>
+        <div class="card">
+          <h2>发邮件</h2>
+          <p class="hint">
+            发件人和邮件风格会自动跟随当前身份卡。
+            一个用户绑定了多个邮箱时，会发到他全部已验证邮箱；没有邮箱的用户自动跳过。
+            提交后可关闭页面，重新打开发邮件页可查看最近一次进度。遇到临时故障会自动重试，最多投递 3 次。
+          </p>
+          <div class="email-field">
+            <span>收件人</span>
+            <div class="email-target-row">
+              <label><input type="radio" name="email-target" value="all" checked> 所有有邮箱的用户</label>
+              <label><input type="radio" name="email-target" value="selected"> 指定用户</label>
+            </div>
+            <p class="hint" id="email-recipient-summary">正在读取收件人…</p>
+          </div>
+          <div id="email-recipient-picker" hidden>
+            <div class="email-recipient-list" id="email-recipient-list"></div>
+            <div class="user-create-row">
+              <button type="button" class="user-op" id="email-select-all">全选</button>
+              <button type="button" class="user-op" id="email-select-none">清空</button>
+            </div>
+          </div>
+          <label class="email-field"><span>主题（最多 120 字）</span>
+            <input type="text" id="email-subject" maxlength="120" placeholder="例如：国庆期间服务调整通知">
+          </label>
+          <label class="email-field"><span>正文（纯文本，自动套用 HTML 邮件模板）</span>
+            <textarea id="email-body" maxlength="5000" rows="8"
+                      placeholder="写在这里。空行会分成段落，HTML 会被安全转义。"></textarea>
+          </label>
+          <div class="user-create-row">
+            <button type="button" id="email-send">发送邮件</button>
+            <span class="hint" id="email-msg" hidden></span>
+          </div>
+          <div class="email-result" id="email-result" aria-live="polite" hidden></div>
         </div>
       </section>
 
@@ -999,6 +1040,48 @@ body.admin .card #ep-extended-hosts { min-height: 96px; max-height: 240px; font-
             维度填错不影响降级：接口实际返回的维度以下面的「服务状态」为准。
           </p>
         </div>
+
+        <!-- 独立记忆分析模型 -->
+        <div class="card" id="memory-llm-card">
+          <h2>自动记忆分析模型（独立模型）</h2>
+          <p class="hint" id="memory-llm-state"></p>
+          <label>模型
+            <input id="memory-llm-model" placeholder="留空 = 默认模型" autocomplete="off">
+          </label>
+          <label>接口地址
+            <input id="memory-llm-base" placeholder="留空 = 复用聊天接口" autocomplete="off">
+          </label>
+          <label>Key
+            <input type="password" id="memory-llm-key"
+                   placeholder="留空不改动；自定义地址不会回退聊天 Key"
+                   autocomplete="new-password">
+          </label>
+          <label class="switch">
+            <input type="checkbox" id="memory-llm-thinking">
+            <span>允许记忆模型思考（默认关闭；关闭时固定发送关闭思考参数 enable_thinking=false，
+                  接口报错也不会去掉该参数重试）</span>
+          </label>
+          <div class="btn-row">
+            <button type="button" id="save-memory-llm">保存独立模型配置</button>
+            <button type="button" id="clear-memory-llm-key" class="ghost">清除独立 Key</button>
+            <button type="button" id="reset-memory-llm" class="ghost">恢复默认（复用聊天）</button>
+          </div>
+          <p class="hint" id="memory-llm-save-state"></p>
+          <p class="hint">
+            <b>独立保存</b>：自动提取、日记和反思由这个独立模型完成，和聊天主模型、上面的
+            记忆向量模型互不影响，保存后下一次自动记忆任务就生效，不用重启。<br>
+            <b>复用</b>：模型留空 = 默认模型；接口地址留空 = 复用聊天接口，此时没有可用独立 Key
+            就用聊天 Key。状态行会说明当前接口是复用还是自定义、Key 来自哪里。<br>
+            <b>自定义接口地址</b>不会回退使用聊天 Key；独立 Key 只属于保存时的接口地址，
+            换地址（含自定义 / 复用之间切换）后旧 Key 自动作废，不会跟过去；
+            聊天地址变动时，复用模式下绑在旧聊天地址上的独立 Key 也不会跟去新地址。<br>
+            <b>清除独立 Key</b>：复用聊天接口时回到聊天 Key；自定义接口时变为不带 Key
+            （不回退聊天 Key）。<b>恢复默认</b>：清空模型 / 接口地址 / 思考覆盖和独立 Key，
+            回到默认模型 + 复用聊天接口与聊天 Key + 关闭思考。<br>
+            独立模型默认关闭思考（固定发送 <code>enable_thinking=false</code>），接口不认这个参数
+            时直接报错跳过，不会去掉参数重试导致自动回退到思考；Key 不回显，也不写进日志。
+          </p>
+        </div>
       </section>
 
       <!-- ---------- 表情包库 ---------- -->
@@ -1167,6 +1250,17 @@ body.admin .card #ep-extended-hosts { min-height: 96px; max-height: 240px; font-
 </div>
 
 <!-- 单个用户的执行与联网个人设置（点用户行里的「个人设置」打开） -->
+<div class="modal" id="user-detail-modal" hidden>
+  <div class="modal-box wide">
+    <h3 id="user-detail-title">用户详细</h3>
+    <p class="modal-hint">默认列表只显示精简信息；IP、归属地、UA、时间与全部邮箱都在这里。</p>
+    <div id="user-detail-body" class="user-detail-body"></div>
+    <div class="modal-btns">
+      <button type="button" class="modal-cancel" id="user-detail-close">关闭</button>
+    </div>
+  </div>
+</div>
+
 <div class="modal" id="user-policy-modal" hidden>
   <div class="modal-box wide">
     <h3 id="user-policy-title">执行与联网权限</h3>
@@ -1183,6 +1277,6 @@ body.admin .card #ep-extended-hosts { min-height: 96px; max-height: 240px; font-
 </div>
 
 <script src="/static/ui-text.js"></script>
-<script src="/static/admin.js?v=20261220-exec-policy"></script>
+<script src="/static/admin.js?v=20261226-memory-model"></script>
 </body>
 </html>

@@ -11,6 +11,7 @@ import hmac
 import os
 import re
 import secrets
+import sqlite3
 import sys
 import time
 
@@ -24,6 +25,8 @@ INVITE_ALPHABET = "ACDEFGHJKLMNPQRSTUVWXY2345679"
 
 NAME_MIN, NAME_MAX = 3, 20
 PASSWORD_MIN = 8
+EMAIL_MAX = 254
+MAX_EMAILS_PER_USER = 10
 
 # 默认管理员：第一次启动自动建。密码优先取 .env 里的 TAFFY_ADMIN_PASSWORD，
 # 没配就随机生成一份写进 .cache/admin_initial_password.txt（权限 600）。
@@ -82,6 +85,11 @@ def verify_password(password, stored):
 _NAME_CHARS = re.compile(
     r"^[A-Za-z0-9_\-\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]+$"
 )
+_EMAIL_RE = re.compile(
+    r"^[a-z0-9.!#$%&'*+/=?^_`{|}~-]+@"
+    r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
+    r"(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$"
+)
 
 
 def check_name(name):
@@ -100,6 +108,108 @@ def check_password(password):
     if len(password) > 200:
         return "密码太长啦"
     return ""
+
+
+# ---------------- 邮箱 ----------------
+
+
+def normalize_email(email):
+    """邮箱统一 trim + 小写；入库和查询都用这个口径。"""
+    return str(email or "").strip().lower()
+
+
+def check_email(email):
+    """校验邮箱格式。返回错误串，合法返回空串。"""
+    original = str(email or "")
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in original):
+        return "邮箱格式不对"
+    raw = original.strip()
+    if not raw:
+        return "要填邮箱"
+    if len(raw) > EMAIL_MAX:
+        return "邮箱太长了"
+    if any(ch.isspace() for ch in raw):
+        return "邮箱格式不对"
+    normalized = normalize_email(raw)
+    local, at, _domain = normalized.partition("@")
+    if not at or not local or len(local) > 64:
+        return "邮箱格式不对"
+    if local.startswith(".") or local.endswith(".") or ".." in local:
+        return "邮箱格式不对"
+    if not _EMAIL_RE.fullmatch(normalized):
+        return "邮箱格式不对"
+    return ""
+
+
+def emails_for_user(user_id):
+    """某用户全部已验证邮箱，按绑定先后返回。"""
+    if not user_id:
+        return []
+    with db.cursor() as conn:
+        rows = conn.execute(
+            "SELECT id, email, verified_at, created_at, source "
+            "FROM user_emails WHERE user_id = ? ORDER BY id",
+            (int(user_id),),
+        ).fetchall()
+    return [dict(row) for row in rows]
+
+
+def user_by_email(email):
+    """按已绑定邮箱找用户；大小写不敏感。"""
+    normalized = normalize_email(email)
+    if not normalized:
+        return None
+    with db.cursor() as conn:
+        row = conn.execute(
+            "SELECT u.* FROM users u JOIN user_emails e ON e.user_id = u.id "
+            "WHERE e.email = ?",
+            (normalized,),
+        ).fetchone()
+    return dict(row) if row else None
+
+
+def add_email(user_id, email, source="bind"):
+    """给用户绑定一个已验证邮箱。返回 (row, error)。"""
+    user_id = int(user_id or 0)
+    err = check_email(email)
+    if err:
+        return None, err
+    normalized = normalize_email(email)
+    with db.cursor() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        return _add_email_tx(conn, user_id, normalized, source)
+
+
+def _add_email_tx(conn, user_id, normalized, source):
+    now = time.time()
+    user = conn.execute("SELECT id FROM users WHERE id = ?", (user_id,)).fetchone()
+    if not user:
+        return None, "用户不存在"
+    existing = conn.execute(
+        "SELECT id, user_id FROM user_emails WHERE email = ?", (normalized,)
+    ).fetchone()
+    if existing:
+        if existing["user_id"] == user_id:
+            return None, "这个邮箱已经绑定在你的账号上了"
+        return None, "这个邮箱已经被其他账号绑定了"
+    count = conn.execute(
+        "SELECT COUNT(*) AS n FROM user_emails WHERE user_id = ?", (user_id,)
+    ).fetchone()["n"]
+    if count >= MAX_EMAILS_PER_USER:
+        return None, f"每个账号最多绑定 {MAX_EMAILS_PER_USER} 个邮箱"
+    try:
+        cur = conn.execute(
+            "INSERT INTO user_emails (user_id, email, verified_at, created_at, source) "
+            "VALUES (?, ?, ?, ?, ?)",
+            (user_id, normalized, now, now, (source or "bind")[:20]),
+        )
+    except sqlite3.IntegrityError:
+        return None, "这个邮箱已经被其他账号绑定了"
+    row = conn.execute(
+        "SELECT id, email, verified_at, created_at, source FROM user_emails WHERE id = ?",
+        (cur.lastrowid,),
+    ).fetchone()
+    return dict(row), ""
 
 
 # ---------------- 邀请码 ----------------
@@ -123,20 +233,45 @@ def find_by_invite(code):
 # ---------------- 用户 ----------------
 
 
-def create_user(name, password, invited_by="", is_admin=False, note=""):
-    """直接建用户（命令行 / 后台 / 初始化用，不校验邀请码）。返回 (user, error)。"""
+def create_user(name, password, invited_by="", is_admin=False, note="",
+                email="", email_source="register"):
+    """直接建用户（命令行 / 后台 / 初始化用，不校验邀请码）。
+
+    email 非空时在同一事务里绑定并写入 user_emails，保证建号与邮箱绑定要么都成、
+    要么都不成。返回 (user, error)。
+    """
     name = (name or "").strip()
     err = check_name(name) or check_password(password)
     if err:
         return None, err
-    now = time.time()
+    normalized_email = normalize_email(email)
+    if normalized_email:
+        err = check_email(email)
+        if err:
+            return None, err
+    digest = hash_password(password)
     with db.cursor() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        return _create_user_tx(conn, name, digest, invited_by, normalized_email,
+                               email_source, is_admin, note)
+
+
+def _create_user_tx(conn, name, digest, invited_by, normalized_email,
+                    email_source="register", is_admin=False, note=""):
+    now = time.time()
+    try:
         # 大小写不同也当重名：Admin / admin 同时存在容易被冒充
         exists = conn.execute(
             "SELECT 1 FROM users WHERE lower(name) = lower(?)", (name,)
         ).fetchone()
         if exists:
             return None, "这个名字被占了（大小写不同的也算同名）"
+        if normalized_email:
+            taken = conn.execute(
+                "SELECT user_id FROM user_emails WHERE email = ?", (normalized_email,)
+            ).fetchone()
+            if taken:
+                return None, "这个邮箱已经被绑定了，换一个或直接登录"
         code = new_invite_code()
         for _ in range(12):
             if not conn.execute("SELECT 1 FROM users WHERE invite_code = ?", (code,)).fetchone():
@@ -146,14 +281,28 @@ def create_user(name, password, invited_by="", is_admin=False, note=""):
             "INSERT INTO users (name, password_hash, invite_code, invited_by, created_at, "
             "                   is_admin, disabled, note, last_login) "
             "VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?)",
-            (name, hash_password(password), code, invited_by, now,
+            (name, digest, code, invited_by, now,
              1 if is_admin else 0, note or "", now),
         )
         user_id = cur.lastrowid
+        if normalized_email:
+            conn.execute(
+                "INSERT INTO user_emails "
+                "  (user_id, email, verified_at, created_at, source) "
+                "VALUES (?, ?, ?, ?, ?)",
+                (user_id, normalized_email, now, now, (email_source or "register")[:20]),
+            )
+    except sqlite3.IntegrityError:
+        conn.rollback()
+        return None, "这个邮箱或用户名已经被占用了"
     return {"id": user_id, "name": name, "invite_code": code,
             "invited_by": invited_by, "created_at": now,
             "is_admin": bool(is_admin), "disabled": False, "ban_until": 0.0,
-            "note": note or ""}, ""
+            "note": note or "", "email": normalized_email,
+            "emails": ([{"id": 0, "email": normalized_email,
+                         "verified_at": now, "created_at": now,
+                         "source": (email_source or "register")}]
+                       if normalized_email else [])}, ""
 
 
 def register(name, password, invite):
@@ -195,7 +344,8 @@ def lookup(name, password):
     单独拆出来是为了让接口能区分「密码错」和「被封了」——以前两种情况
     都返回 None，用户看到的是「用户名或密码不对」，不知道自己是被封了。
     """
-    user = find_by_name(name)
+    identifier = (name or "").strip()
+    user = user_by_email(identifier) if "@" in identifier else find_by_name(identifier)
     if not user:
         return None, "bad"
     if user.get("disabled") and not is_banned(user):
@@ -260,9 +410,13 @@ def public_user(user):
     """给前端看的用户信息（绝不带密码哈希）。"""
     if not user:
         return None
+    emails = emails_for_user(user["id"])
     return {"id": user["id"], "name": user["name"],
             "invite_code": user["invite_code"],
             "invited_by": user.get("invited_by", ""),
+            "email": emails[0]["email"] if emails else "",
+            "emails": emails,
+            "has_email": bool(emails),
             "is_admin": bool(user.get("is_admin")),
             "disabled": bool(user.get("disabled")),
             "ban_until": float(user.get("ban_until") or 0),
@@ -335,6 +489,8 @@ def set_password(user_id, password):
     with db.cursor() as conn:
         conn.execute("UPDATE users SET password_hash = ? WHERE id = ?",
                      (hash_password(password), user_id))
+        conn.execute("UPDATE password_reset_tokens SET used_at = ? "
+                     "WHERE user_id = ? AND used_at = 0", (time.time(), user_id))
     return ""
 
 

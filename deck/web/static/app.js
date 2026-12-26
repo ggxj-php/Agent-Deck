@@ -214,6 +214,7 @@ const sideInviteCodeEl = document.getElementById('side-invite-code');
 const sideNewEl = document.getElementById('side-new');
 const sideAdminEl = document.getElementById('side-admin');
 const sidePassEl = document.getElementById('side-pass');
+const sideBindEmailEl = document.getElementById('side-bind-email');
 const sideLogoutEl = document.getElementById('side-logout');
 const passModalEl = document.getElementById('user-modal');
 const passOldEl = document.getElementById('pass-old');
@@ -229,6 +230,22 @@ const userSubEl = document.getElementById('user-sub');
 const userInviteEl = document.getElementById('user-invite');
 const userCreatedEl = document.getElementById('user-created');
 const userSessionsEl = document.getElementById('user-sessions');
+const userEmailListEl = document.getElementById('user-email-list');
+const userEmailMsgEl = document.getElementById('user-email-msg');
+const userBindToggleEl = document.getElementById('user-bind-toggle');
+const bindFormEl = document.getElementById('bind-form');
+const bindEmailEl = document.getElementById('bind-email');
+const bindCodeEl = document.getElementById('bind-code');
+const bindSendCodeEl = document.getElementById('bind-send-code');
+const bindMsgEl = document.getElementById('bind-msg');
+const bindOkEl = document.getElementById('bind-ok');
+const bindCancelEl = document.getElementById('bind-cancel');
+const userResetFormEl = document.getElementById('user-reset-form');
+const userResetEmailFieldEl = document.getElementById('user-reset-email-field');
+const userResetEmailEl = document.getElementById('user-reset-email');
+const userResetMsgEl = document.getElementById('user-reset-msg');
+const userResetSendEl = document.getElementById('user-reset-send');
+const userResetHintEl = document.getElementById('user-reset-hint');
 
 const el = (tag, cls) => {
   const node = document.createElement(tag);
@@ -1936,6 +1953,9 @@ function paintUser() {
   sideInviteCodeEl.textContent = me.invite_code || '—';
   // 只有管理员才看得到「管理员后台」入口
   sideAdminEl.hidden = !me.is_admin;
+  // 没有绑定邮箱的用户，侧边栏「更多」里出现绑定入口；有邮箱后自动收起
+  const hasEmail = Array.isArray(me.emails) && me.emails.length > 0;
+  if (sideBindEmailEl) sideBindEmailEl.hidden = hasEmail;
 }
 
 async function loadMe() {
@@ -2282,12 +2302,96 @@ function passMsg(text, ok) {
   passMsgEl.classList.toggle('ok', Boolean(ok));
 }
 
+function bindMsg(text, ok) {
+  bindMsgEl.hidden = !text;
+  bindMsgEl.textContent = text || '';
+  bindMsgEl.classList.toggle('ok', Boolean(ok));
+}
+
+function userEmailMsg(text, ok) {
+  userEmailMsgEl.hidden = !text;
+  userEmailMsgEl.textContent = text || '';
+  userEmailMsgEl.classList.toggle('ok', Boolean(ok));
+}
+
+function startEmailCountdown(button, seconds, idleText) {
+  if (button._timer) clearInterval(button._timer);
+  let left = Math.max(1, Math.ceil(Number(seconds) || 60));
+  const paint = () => {
+    if (left > 0) {
+      button.disabled = true;
+      button.textContent = `${left} 秒后重发`;
+      left -= 1;
+    } else {
+      clearInterval(button._timer);
+      button._timer = null;
+      button.disabled = false;
+      button.textContent = idleText;
+    }
+  };
+  paint();
+  if (left >= 0) button._timer = setInterval(paint, 1000);
+}
+
+function openBindForm(show) {
+  bindFormEl.hidden = !show;
+  bindMsg('');
+  if (show) {
+    bindEmailEl.value = '';
+    bindCodeEl.value = '';
+    bindOkEl.disabled = false;
+    userEmailMsg('');
+    bindEmailEl.focus();
+  }
+}
+
+function renderUserEmails() {
+  const emails = (me && Array.isArray(me.emails)) ? me.emails : [];
+  userEmailListEl.innerHTML = '';
+  if (!emails.length) {
+    const empty = el('div', 'user-email-empty');
+    empty.textContent = '还没有绑定邮箱。绑定后可以用邮箱登录、收改密码链接。';
+    userEmailListEl.appendChild(empty);
+  } else {
+    emails.forEach((item) => {
+      const row = el('div', 'user-email-item');
+      const addr = el('span');
+      addr.textContent = item.email || '';
+      const meta = el('span', 'user-email-meta');
+      meta.textContent = item.source === 'register' ? '注册绑定' : '已验证';
+      row.append(addr, meta);
+      userEmailListEl.appendChild(row);
+    });
+  }
+  // 最多 10 个由后端兜底；到上限就收起入口，避免白填一遍
+  userBindToggleEl.hidden = emails.length >= 10;
+  userResetFormEl.hidden = !emails.length;
+  userResetHintEl.textContent = emails.length
+    ? '不需要原密码，发一个 15 分钟内有效的链接到你绑定的邮箱。'
+    : '还没有绑定邮箱，先绑定邮箱后可用邮箱改密码。';
+  userResetEmailEl.innerHTML = '';
+  emails.forEach((item) => {
+    const option = document.createElement('option');
+    option.value = item.email || '';
+    option.textContent = item.email || '';
+    userResetEmailEl.appendChild(option);
+  });
+  if (!emails.length) {
+    userResetMsgEl.hidden = true;
+    userResetMsgEl.textContent = '';
+  }
+}
+
 function closeUserModal() {
   passModalEl.hidden = true;
   passMsg('');
   passOldEl.value = '';
   passNewEl.value = '';
   passConfirmEl.value = '';
+  openBindForm(false);
+  userEmailMsg('');
+  userResetMsgEl.hidden = true;
+  userResetMsgEl.textContent = '';
 }
 
 async function openUserModal() {
@@ -2297,6 +2401,10 @@ async function openUserModal() {
   passOldEl.value = '';
   passNewEl.value = '';
   passConfirmEl.value = '';
+  openBindForm(false);
+  userEmailMsg('');
+  userResetMsgEl.hidden = true;
+  userResetMsgEl.textContent = '';
   // 先拿最新的用户信息，再画
   try {
     const resp = await fetch('/api/auth/me', { cache: 'no-store' });
@@ -2314,6 +2422,7 @@ async function openUserModal() {
     }
   } catch (err) { /* 拿不到就用缓存的那份 */ }
   if (me && !userTitleEl.textContent) userTitleEl.textContent = me.name;
+  renderUserEmails();
   passOldEl.focus();
 }
 
@@ -2372,6 +2481,134 @@ document.getElementById('pass-form').addEventListener('submit', async (event) =>
     passMsg('连不上服务器');
   }
   passOkEl.disabled = false;
+});
+
+/* 没有邮箱的用户：侧边栏入口直接打开用户中心并展开绑定表单 */
+if (sideBindEmailEl) {
+  sideBindEmailEl.addEventListener('click', async () => {
+    await openUserModal();
+    openBindForm(true);
+    try { bindFormEl.scrollIntoView({ block: 'nearest' }); } catch (err) { /* 老浏览器 */ }
+  });
+}
+
+userBindToggleEl.addEventListener('click', () => {
+  const show = bindFormEl.hidden;
+  openBindForm(show);
+  if (show) {
+    userEmailMsg('');
+    bindEmailEl.focus();
+  }
+});
+
+bindCancelEl.addEventListener('click', () => openBindForm(false));
+
+bindSendCodeEl.addEventListener('click', async () => {
+  const email = bindEmailEl.value.trim();
+  if (!email) {
+    bindMsg('先填要绑定的邮箱');
+    bindEmailEl.focus();
+    return;
+  }
+  bindSendCodeEl.disabled = true;
+  bindMsg('');
+  try {
+    const resp = await fetch('/api/auth/email/bind/send-code', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email }),
+    });
+    let data = null;
+    try { data = await resp.json(); } catch (err) { data = null; }
+    if (!resp.ok) {
+      bindMsg((data && data.detail) || '发送失败，请稍后再试');
+      if (resp.status === 429) {
+        startEmailCountdown(bindSendCodeEl, (data && data.retry_after) || 60, '重新发送');
+      } else {
+        bindSendCodeEl.disabled = false;
+      }
+      return;
+    }
+    bindMsg('验证码已发到邮箱，10 分钟内有效。', true);
+    startEmailCountdown(bindSendCodeEl, (data && data.retry_after) || 60, '重新发送');
+  } catch (err) {
+    bindMsg('连不上服务器，请稍后再试');
+    bindSendCodeEl.disabled = false;
+  }
+});
+
+bindFormEl.addEventListener('submit', async (event) => {
+  event.preventDefault();
+  const email = bindEmailEl.value.trim();
+  const code = bindCodeEl.value.trim();
+  if (!email || !code) {
+    bindMsg('邮箱和验证码都得填');
+    return;
+  }
+  bindOkEl.disabled = true;
+  bindMsg('');
+  try {
+    const resp = await fetch('/api/auth/email/bind', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email, code }),
+    });
+    let data = null;
+    try { data = await resp.json(); } catch (err) { data = null; }
+    if (!resp.ok) {
+      bindMsg((data && data.detail) || '绑定失败，请稍后再试');
+      bindOkEl.disabled = false;
+      return;
+    }
+    me = data.user || me;
+    paintUser();
+    renderUserEmails();
+    openBindForm(false);
+    userEmailMsg(`邮箱绑定成功：${email}`, true);
+    statusEl.textContent = '邮箱已绑定';
+  } catch (err) {
+    bindMsg('连不上服务器，请稍后再试');
+    bindOkEl.disabled = false;
+  }
+});
+
+userResetFormEl.addEventListener('submit', async (event) => {
+  event.preventDefault();
+  const email = userResetEmailEl.value;
+  if (!email) {
+    userResetMsgEl.hidden = false;
+    userResetMsgEl.textContent = '还没有可用的绑定邮箱，先绑定一个再试。';
+    return;
+  }
+  userResetSendEl.disabled = true;
+  userResetMsgEl.hidden = true;
+  userResetMsgEl.textContent = '';
+  userResetMsgEl.classList.remove('ok');
+  try {
+    const resp = await fetch('/api/auth/password/reset/request', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email }),
+    });
+    let data = null;
+    try { data = await resp.json(); } catch (err) { data = null; }
+    userResetMsgEl.hidden = false;
+    if (!resp.ok) {
+      userResetMsgEl.textContent = (data && data.detail) || '发送失败，请稍后再试';
+      if (resp.status === 429) {
+        startEmailCountdown(userResetSendEl, (data && data.retry_after) || 60, '发送改密码链接');
+      } else {
+        userResetSendEl.disabled = false;
+      }
+      return;
+    }
+    userResetMsgEl.textContent = '已发送 15 分钟内有效的改密码链接，请查收邮箱（包括垃圾箱）。';
+    startEmailCountdown(userResetSendEl, (data && data.retry_after) || 60, '发送改密码链接');
+  } catch (err) {
+    userResetMsgEl.hidden = false;
+    userResetMsgEl.textContent = '连不上服务器，请稍后再试';
+    userResetSendEl.disabled = false;
+  }
 });
 
 userLogoutEl.addEventListener('click', async () => {
@@ -2626,33 +2863,7 @@ issueFormEl.addEventListener('submit', async (event) => {
 
 /* ---------------- 改密码 ---------------- */
 
-function closePassModal() {
-  passModalEl.hidden = true;
-  passMsgEl.hidden = true;
-  passOldEl.value = '';
-  passNewEl.value = '';
-}
-
 sidePassEl.addEventListener('click', openUserModal);
-
-document.getElementById('pass-form').addEventListener('submit', async (event) => {
-  event.preventDefault();
-  passMsgEl.hidden = true;
-  const resp = await fetch('/api/auth/password', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ old_password: passOldEl.value, new_password: passNewEl.value }),
-  });
-  let data = null;
-  try { data = await resp.json(); } catch (err) { data = null; }
-  if (!resp.ok) {
-    passMsgEl.hidden = false;
-    passMsgEl.textContent = (data && data.detail) || '改不了';
-    return;
-  }
-  closePassModal();
-  statusEl.textContent = t('passwordSaved');
-});
 
 /* ---------------- 上下文占用 ----------------
    后端按「中文 1 字 1 token、英文 4 字符 1 token」粗估（见 taffy/context.py），

@@ -12,14 +12,15 @@ HMAC（只回摘要，不回原始 cookie）；写请求必须原样带回来，
 管理接口只回 snapshot（{enabled, revision, items:[{id, text}]}），不暴露向量和来源。
 别人的条目与「不存在」一律 404，不泄露 ID 归属。写操作全部返回最新 snapshot。
 """
+
 import hmac
 from typing import Annotated
 
 from fastapi import APIRouter, HTTPException, Path, Request
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, StrictInt
 
-from .. import auth, memory
+from .. import auth, memory, memory_growth
 
 router = APIRouter()
 
@@ -56,9 +57,7 @@ def _owner(request):
 def _require_action(request):
     """写请求必须带自定义头，挡掉跨站简单请求。"""
     if (request.headers.get(_ACTION_HEADER) or "").strip() != "1":
-        raise HTTPException(
-            status_code=400, detail="写请求缺少 X-Memory-Action: 1"
-        )
+        raise HTTPException(status_code=400, detail="写请求缺少 X-Memory-Action: 1")
 
 
 def _login_token(request):
@@ -84,12 +83,8 @@ def _require_scope(request):
     expected = _session_scope(request)
     provided = (request.headers.get(_SCOPE_HEADER) or "").strip()
     # 按字节做常数时间比较：头里混进非 ASCII 时 compare_digest(str) 会直接 TypeError
-    if not hmac.compare_digest(
-        expected.encode("ascii"), provided.encode("utf-8", "replace")
-    ):
-        raise HTTPException(
-            status_code=412, detail="登录会话已变化，请重新打开记忆管理"
-        )
+    if not hmac.compare_digest(expected.encode("ascii"), provided.encode("utf-8", "replace")):
+        raise HTTPException(status_code=412, detail="登录会话已变化，请重新打开记忆管理")
     return expected
 
 
@@ -140,6 +135,54 @@ def clear_memory(request: Request):
     _require_action(request)
     scope = _require_scope(request)
     return _snapshot_response(memory.clear(owner), scope)
+
+
+class GrowthReview(BaseModel):
+    days: StrictInt
+
+
+@router.get("/api/memory/growth")
+def get_growth(request: Request):
+    owner = _owner(request)
+    scope = _session_scope(request)
+    return _snapshot_response(memory_growth.snapshot(owner), scope)
+
+
+def _growth_action(request, action, *args):
+    owner = _owner(request)
+    _require_action(request)
+    scope = _require_scope(request)
+    try:
+        return _snapshot_response(action(owner, *args), scope)
+    except (ValueError, KeyError) as exc:
+        raise _error(exc) from exc
+
+
+@router.post("/api/memory/growth/review")
+def review_growth(req: GrowthReview, request: Request):
+    return _growth_action(request, memory_growth.review, req.days)
+
+
+class GrowthConfirm(BaseModel):
+    ids: list[StrictInt]
+
+
+@router.post("/api/memory/growth/confirm")
+def confirm_growth(req: GrowthConfirm, request: Request):
+    return _growth_action(request, memory_growth.confirm, req.ids)
+
+
+GrowthID = Annotated[int, Path(gt=0, le=9223372036854775807)]
+
+
+@router.patch("/api/memory/growth/{item_id}")
+def edit_growth(item_id: GrowthID, req: MemoryEdit, request: Request):
+    return _growth_action(request, memory_growth.change, item_id, req.text)
+
+
+@router.delete("/api/memory/growth/{item_id}")
+def delete_growth(item_id: GrowthID, request: Request):
+    return _growth_action(request, memory_growth.change, item_id)
 
 
 @router.patch("/api/memory/{item_id}")

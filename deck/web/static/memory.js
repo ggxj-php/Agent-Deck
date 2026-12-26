@@ -35,6 +35,19 @@
   const clearBtn = document.getElementById('memory-clear');
   const countEl = document.getElementById('memory-count');
   const statusEl = document.getElementById('memory-status');
+  const nav = dialog.querySelectorAll('[data-view]');
+  const review = document.getElementById('memory-review');
+  const refresh = document.getElementById('memory-refresh');
+  const days = document.getElementById('memory-days');
+  const progress = document.getElementById('memory-progress');
+  const notice = document.getElementById('memory-notice');
+  const confirmRow = document.getElementById('memory-confirm-row');
+  const confirmAll = document.getElementById('memory-confirm-all');
+  const inferredCount = document.getElementById('memory-inferred-count');
+  const settings = document.getElementById('memory-settings');
+  const growthPath = '/api/memory/growth';
+  let growth = null;
+  let view = 'long';
 
   let snapshot = null;        // 服务端最近一次快照 {enabled, revision, items}
   let editingId = null;       // 正在编辑的条目 id
@@ -92,18 +105,27 @@
     const row = document.createElement('div');
     row.className = 'memory-item';
     row.dataset.id = String(item.id);
+    const key = (item.kind || 'old') + item.id;
+    if (item.kind) {
+      const label = document.createElement('small');
+      const type = { task:'跟进事项', profile:'偏好与习惯', fact:'事实', diary:'日记' }[item.kind];
+      const basis = { explicit:'你的原话', inferred:'鱼鱼推断，待确认', confirmed:'本人已确认', edited:'你已修订', summary:'自动整理' }[item.basis];
+      label.textContent = item.day + ' · ' + type + ' · ' + basis;
+      row.dataset.kind = item.kind;
+      row.appendChild(label);
+    }
 
-    if (editingId === item.id && enabled) {
+    if (editingId === key && enabled) {
       const input = document.createElement('textarea');
       input.className = 'memory-edit';
-      input.maxLength = MAX_TEXT;
-      input.rows = 2;
+      input.maxLength = item.kind === 'diary' ? 600 : MAX_TEXT;
+      input.rows = item.kind === 'diary' ? 6 : 2;
       input.value = item.text || '';
       input.setAttribute('aria-label', '修改这条记忆');
       const actions = document.createElement('div');
       actions.className = 'memory-actions';
       actions.appendChild(button('保存', '', function () {
-        saveEdit(item.id, input.value);
+        saveEdit(item, input.value);
       }));
       actions.appendChild(button('取消', '', function () {
         editingId = null;
@@ -114,7 +136,7 @@
       row.appendChild(actions);
       // 只有这次打开还作数时才聚焦：旧响应 / 换账号后别去抢焦点
       setTimeout(function () {
-        if (dialog.open && editingId === item.id) input.focus();
+        if (dialog.open && editingId === key) input.focus();
       }, 0);
       return row;
     }
@@ -127,15 +149,20 @@
     const actions = document.createElement('div');
     actions.className = 'memory-actions';
     if (enabled) {
+      if (item.basis === 'inferred' && editingId === null) {
+        actions.appendChild(button('确认', 'memory-confirm', function () {
+          writeGrowth('confirm', 'POST', {ids:[item.id]}, '已确认这条记忆');
+        }));
+      }
       actions.appendChild(button('编辑', '', function () {
         if (busy) return;
-        editingId = item.id;
+        editingId = key;
         setStatus('');
         render();
       }));
     }
     actions.appendChild(button('删除', '', function () {
-      removeItem(item.id);
+      removeItem(item);
     }));
     row.appendChild(actions);
     return row;
@@ -147,13 +174,44 @@
 
     toggleBtn.setAttribute('aria-checked', enabled ? 'true' : 'false');
     toggleText.textContent = enabled ? '已开启' : '已关闭';
-    countEl.textContent = items.length + ' / ' + MAX_ITEMS;
-    clearBtn.hidden = items.length === 0;
-    clearBtn.disabled = items.length === 0;
-    emptyEl.hidden = items.length > 0;
+    toggleBtn.disabled = !snapshot || !scope;
+    const extra = growth ? growth.entries : [];
+    const shown = extra.filter(e => view === 'long' ? ['fact','task'].includes(e.kind) : e.kind === view);
+    const linked = new Set(growth && growth.profile_ids || []);
+    if (view === 'long') shown.push(...items.filter(e => !linked.has(e.id)));
+    if (view === 'profile') shown.push(...items.filter(e => linked.has(e.id)));
+    if (view === 'diary') shown.sort((a,b) => b.day.localeCompare(a.day));
+    const ids = shown.filter(e => e.basis === 'inferred').map(e => e.id);
+    confirmRow.hidden = !enabled || ids.length < 2 || editingId !== null;
+    inferredCount.textContent = ids.length + ' 条待确认';
+    confirmAll.onclick = function () {
+      if (busy || confirmRow.hidden) return;
+      const area = view === 'profile' ? '用户画像' : '长期记忆';
+      if (window.confirm(`确认「${area}」中这 ${ids.length} 条推断都准确吗？其他分类不会改变。`)) {
+        writeGrowth('confirm','POST',{ids},`已确认 ${ids.length} 条记忆`);
+      }
+    };
+    countEl.textContent = growth ? (items.length + extra.length) + ' 条记录' : items.length + ' / ' + MAX_ITEMS;
+    clearBtn.hidden = !(items.length || extra.length || (growth && (growth.pending || growth.failed || growth.drafts)));
+    clearBtn.disabled = clearBtn.hidden;
+    settings.hidden = view !== 'settings';
+    emptyEl.hidden = shown.length > 0 || !settings.hidden;
+    emptyEl.textContent = !enabled ? '开启后，鱼鱼会从新对话里整理记忆。' : ({
+      profile:'还没有画像。你可以告诉鱼鱼喜欢怎样的回答。',
+      diary:'有值得记录的对话后，第二天凌晨 3 点整理日记。',
+      long:'还没有长期记忆。想整理以前的对话？去设置里选择回顾范围。'
+    }[view] || '');
+    nav.forEach(btn => btn.setAttribute('aria-pressed', String(btn.dataset.view === view)));
+    review.disabled = !enabled || !growth || !growth.available || growth.review === 'running';
+    days.disabled = review.disabled;
+    notice.hidden = !!growth && !growth.drafts;
+    notice.textContent = growth ? (growth.drafts ? growth.drafts + ' 条素材待整理成日记' : '') : '新记忆暂时无法加载，可刷新状态重试。';
+    const state = {idle:'未发起回顾',running:'回顾中',done:'历史提取完成',failed:'回顾失败'};
+    progress.textContent = !growth ? '' : [!growth.available ? '分析模型暂不可用' : state[growth.review],
+      growth.pending ? growth.pending + ' 项待处理' : '', growth.failed ? growth.failed + ' 项失败' : ''].filter(Boolean).join(' · ');
 
     listEl.textContent = '';   // 整表重画：文本只走 textContent，不拼 HTML
-    items.forEach(function (item) {
+    shown.forEach(function (item) {
       listEl.appendChild(renderItem(item, enabled));
     });
   }
@@ -166,6 +224,15 @@
   }
 
   function clearLocalState() {
+    confirmRow.hidden = true;
+    confirmAll.onclick = null;
+    inferredCount.textContent = '';
+    growth = null;
+    view = 'long';
+    days.value = '7';
+    review.disabled = toggleBtn.disabled = true;
+    progress.textContent = notice.textContent = emptyEl.textContent = '';
+    settings.hidden = true;
     snapshot = null;
     editingId = null;
     busy = false;
@@ -214,8 +281,16 @@
 
   function load(gen) {
     dialog.dataset.state = 'loading';
-    api('/api/memory').then(function (result) {
+    Promise.all([api('/api/memory'), api(growthPath).catch(function (err) {
+      if (isSessionError(err)) throw err;
+      return null;
+    })]).then(function ([result, more]) {
       if (gen !== generation) return;        // 旧一次打开 / 旧账号的响应，丢掉
+      if ((scope && scope !== result.scope) || (more && more.scope && more.scope !== result.scope)) {
+        sessionExpired({ status:412 });
+        return;
+      }
+      growth = more && more.scope && more.data && Array.isArray(more.data.entries) ? more.data : null;
       if (result.scope) scope = result.scope;   // 本次打开的 scope，后面所有写都用它
       apply(result.data);
       setStatus('');
@@ -252,6 +327,7 @@
       body: JSON.stringify({ enabled: next }),
     }).then(function (result) {
       if (gen !== generation) return;
+      if (growth && !next) Object.assign(growth, {review:'idle', pending:0, failed:0, drafts:0});
       apply(result.data);
       setStatus(next ? '已开启：之后新发的偏好和事实才会被记下来' : '已关闭：记忆保留，但不再用于对话', 'ok');
       dialog.dataset.state = 'ready';
@@ -270,18 +346,21 @@
     });
   }
 
-  function saveEdit(itemId, rawText) {
+  function saveEdit(item, rawText) {
     if (busy) return;
     const text = String(rawText || '').trim();
     if (!text) {
       setStatus('记忆内容不能为空', 'error');
       return;
     }
-    if (text.length > MAX_TEXT) {
-      setStatus('一条记忆最多 ' + MAX_TEXT + ' 字', 'error');
+    const limit = item.kind === 'diary' ? 600 : MAX_TEXT;
+    if (text.length > limit) {
+      setStatus('一条记忆最多 ' + limit + ' 字', 'error');
       return;
     }
-    if (!window.confirm('保存这条修改？')) return;
+    if (!window.confirm('保存这条修改？为避免旧内容写回，将取消正在排队的记忆提取和历史回顾。')) return;
+    if (item.kind) return writeGrowth(item.id, 'PATCH', { text }, '已保存');
+    const itemId = item.id;
     const gen = generation;
     busy = true;
     dialog.dataset.state = 'saving';
@@ -309,9 +388,11 @@
     });
   }
 
-  function removeItem(itemId) {
+  function removeItem(item) {
     if (busy) return;
-    if (!window.confirm('删除这条记忆？删掉之后不能恢复。')) return;
+    if (!window.confirm('删除这条记忆？此操作不可撤销，将取消正在排队的记忆提取和历史回顾。')) return;
+    if (item.kind) return writeGrowth(item.id, 'DELETE', undefined, '已删除');
+    const itemId = item.id;
     const gen = generation;
     busy = true;
     dialog.dataset.state = 'saving';
@@ -339,7 +420,7 @@
 
   function clearAll() {
     if (busy) return;
-    if (!window.confirm('清空全部记忆？会删掉所有条目，删了不能恢复；开关状态会保留。')) return;
+    if (!window.confirm('清空全部记忆、画像和日记，并取消待处理任务？删除后不能恢复，开关状态会保留。')) return;
     const gen = generation;
     busy = true;
     dialog.dataset.state = 'saving';
@@ -348,6 +429,7 @@
       method: 'DELETE',
     }).then(function (result) {
       if (gen !== generation) return;
+      if (growth) Object.assign(growth, {entries:[], profile_ids:[], review:'idle', pending:0, failed:0, drafts:0});
       apply(result.data);
       setStatus('已清空全部记忆', 'ok');
       dialog.dataset.state = 'ready';
@@ -365,6 +447,55 @@
     });
   }
 
+  async function writeGrowth(id, method, body, ok) {
+    if (busy || !scope || !growth) return;
+    const gen = generation;
+    busy = true;
+    dialog.dataset.state = 'saving';
+    setStatus('提交中…');
+    try {
+      const result = await api(growthPath + '/' + encodeURIComponent(id), {method,body:JSON.stringify(body)});
+      if (gen !== generation) return;
+      if (result.scope !== scope) return sessionExpired({status:412});
+      growth = result.data;
+      snapshot.enabled = growth.enabled;
+      editingId = null;
+      render();
+      setStatus(ok, 'ok');
+    } catch (err) {
+      if (gen !== generation) return;
+      if (isSessionError(err)) return sessionExpired(err);
+      setStatus(err.message + '，刷新状态后重试', 'error');
+    } finally {
+      if (gen === generation) { busy = false; dialog.dataset.state = 'ready'; }
+    }
+  }
+  nav.forEach(btn => btn.addEventListener('click', function () {
+    if (!snapshot || busy) return;
+    view = btn.dataset.view;
+    editingId = null;
+    setStatus('');
+    render();
+  }));
+  review.addEventListener('click', function () {
+    if (busy || review.disabled) return;
+    const range = days.selectedOptions[0].textContent;
+    if (window.confirm('回顾' + range + '？将把筛选后的历史用户文字发给独立模型整理，不含附件和工具内容。可能耗时并产生费用，也可能重新记住之前删除的内容。')) {
+      writeGrowth('review','POST',{ days:Number(days.value) },'已提交回顾，可稍后刷新状态。');
+    }
+  });
+  refresh.addEventListener('click', function () {
+    if (busy || dialog.dataset.state === 'loading') return;
+    snapshot = null;
+    growth = null;
+    listEl.textContent = '';
+    toggleBtn.disabled = review.disabled = true;
+    clearBtn.hidden = true;
+    setStatus('刷新中…');
+    confirmRow.hidden = true;
+    load(++generation);
+  });
+  dialog.addEventListener('close', function () { if (!dialog.open) dropSession(); });
   opener.addEventListener('click', open);
   closeBtn.addEventListener('click', function () { dialog.close(); });
   toggleBtn.addEventListener('click', toggle);

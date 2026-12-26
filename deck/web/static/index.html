@@ -8,10 +8,10 @@
 <title>Agent Deck</title>
 <link rel="icon" href="/static/avatar.jpg">
 <link rel="stylesheet" href="/static/vendor/highlight.css">
-<link rel="stylesheet" href="/static/style.css?v=20261209-inline-deliverable">
-<link rel="stylesheet" href="/static/memory.css?v=20261219-memory">
-<link rel="stylesheet" href="/static/sidebar.css?v=20261220-git-approval">
-<link rel="preload" href="/static/app.js?v=20261224-delwork" as="script">
+<link rel="stylesheet" href="/static/style.css?v=20261226-email">
+<link rel="stylesheet" href="/static/memory.css?v=20261226-confirm">
+<link rel="stylesheet" href="/static/sidebar.css?v=20261226-email">
+<link rel="preload" href="/static/app.js?v=20261226-email" as="script">
 <link rel="preload" href="/static/ui-text.js" as="script">
 <style>
 /* Git 一次性审批：只在有待确认操作时出现在输入区上方，复用主题变量，手机可点按 */
@@ -123,6 +123,7 @@
         <button type="button" class="side-link" id="side-issue">意见反馈</button>
         <a class="side-link side-download" href="/download" target="_blank" rel="noopener">下载 App</a>
         <button type="button" class="side-link" id="side-pass">改密码</button>
+        <button type="button" class="side-link" id="side-bind-email" hidden>绑定邮箱</button>
         <button type="button" class="side-link" id="side-logout">退出登录</button>
       </div>
     </details>
@@ -216,6 +217,32 @@
       <div class="user-row"><span>我的会话</span><b id="user-sessions">—</b></div>
     </div>
 
+    <div class="user-email-section">
+      <div class="user-section-head">
+        <h4 class="user-h4">我的邮箱</h4>
+        <button type="button" class="user-mini" id="user-bind-toggle">绑定新邮箱</button>
+      </div>
+      <div class="user-email-list" id="user-email-list"></div>
+      <p class="modal-hint" id="user-email-msg" hidden></p>
+      <form id="bind-form" class="bind-form" autocomplete="off" hidden>
+        <label class="pass-field"><span>新邮箱</span>
+          <input type="email" id="bind-email" maxlength="254" required
+                 placeholder="name@example.com"></label>
+        <label class="pass-field"><span>邮箱验证码</span>
+          <div class="auth-code-row">
+            <input type="text" id="bind-code" inputmode="numeric" maxlength="6"
+                   autocomplete="one-time-code" required placeholder="6 位数字">
+            <button type="button" class="auth-send" id="bind-send-code">发送验证码</button>
+          </div>
+        </label>
+        <p class="modal-hint" id="bind-msg" hidden></p>
+        <div class="modal-actions">
+          <button type="button" class="user-close-inline" id="bind-cancel">取消</button>
+          <button type="submit" id="bind-ok">确认绑定</button>
+        </div>
+      </form>
+    </div>
+
     <button type="button" class="user-issue" id="user-issue">✍ 意见反馈 / 提需求</button>
 
     <h4 class="user-h4">改密码</h4>
@@ -231,6 +258,17 @@
       <p class="modal-hint" id="pass-msg" hidden></p>
       <div class="modal-actions">
         <button type="submit" id="pass-ok">保存新密码</button>
+      </div>
+    </form>
+
+    <h4 class="user-h4">用邮箱改密码</h4>
+    <p class="modal-hint" id="user-reset-hint">不需要原密码，发一个 15 分钟内有效的链接到你绑定的邮箱。</p>
+    <form id="user-reset-form" autocomplete="off">
+      <label class="pass-field" id="user-reset-email-field"><span>发送到</span>
+        <select id="user-reset-email"></select></label>
+      <p class="modal-hint" id="user-reset-msg" hidden></p>
+      <div class="modal-actions">
+        <button type="submit" id="user-reset-send">发送改密码链接</button>
       </div>
     </form>
 
@@ -287,23 +325,49 @@
       <h2 class="memory-title" id="memory-title">我的记忆</h2>
       <button type="button" class="memory-close" id="memory-close" aria-label="关闭">×</button>
     </div>
-    <p class="memory-hint" id="memory-hint">
-      开启后仅自动记录你之后新发出的偏好和事实，单条最多 160 字、最多保留 200 条；
-      过滤后的查询片段和记忆会发送至本站配置的向量服务（自建或云端）用于检索。关闭后记忆保留，但不再用于对话。
-      删除单条和「清空全部」都会真正删除、无法恢复。
-    </p>
-    <div class="memory-switch-row">
-      <button type="button" class="memory-switch" id="memory-toggle" role="switch"
-              aria-checked="false" aria-label="自动记忆开关">
-        <span class="memory-switch-track" aria-hidden="true"><span class="memory-switch-knob"></span></span>
-        <span class="memory-switch-text" id="memory-toggle-text">已关闭</span>
-      </button>
-      <span class="memory-count" id="memory-count">0 / 200</span>
-    </div>
     <p class="memory-status" id="memory-status" role="status" aria-live="polite" hidden></p>
-    <div class="memory-list" id="memory-list"></div>
-    <p class="memory-empty" id="memory-empty" hidden>还没有记忆。开启后，你在聊天里说的偏好和事实会被自动记下来。</p>
+    <div class="memory-scroll" id="memory-scroll">
+      <div class="memory-switch-row">
+        <button type="button" class="memory-switch" id="memory-toggle" role="switch"
+                aria-checked="false" aria-label="自动记忆开关" aria-describedby="memory-hint" disabled>
+          <span class="memory-switch-track" aria-hidden="true"><span class="memory-switch-knob"></span></span>
+          自动记忆<span id="memory-toggle-text">已关闭</span>
+        </button>
+        <span class="memory-count" id="memory-count"></span>
+      </div>
+      <p id="memory-hint" class="memory-hint">独立模型自动整理过滤后的新发言，默认不回顾历史。检索时，向量服务会收到过滤后的查询片段和记忆。原有记忆限 200 条，每条 160 字。关闭后保留记录，不再用于对话；清空不可撤销。</p>
+      <div class="memory-nav" role="group" aria-label="记忆分类">
+        <button type="button" data-view="long" aria-pressed="true">长期记忆</button>
+        <button type="button" data-view="profile" aria-pressed="false">用户画像</button>
+        <button type="button" data-view="diary" aria-pressed="false">鱼鱼日记</button>
+        <button type="button" data-view="settings" aria-pressed="false">设置</button>
+      </div>
+      <p id="memory-notice" class="memory-status" hidden></p>
+      <div id="memory-confirm-row" hidden>
+        <span id="memory-inferred-count"></span>
+        <button type="button" id="memory-confirm-all" class="memory-confirm">全部确认</button>
+      </div>
+      <div class="memory-list" id="memory-list"></div>
+      <p class="memory-empty" id="memory-empty" hidden></p>
+      <section id="memory-settings" hidden>
+        <h3>自动整理</h3>
+        <p>开启后，鱼鱼会从新对话中整理偏好、事实和事项。按北京时间，每天 03:00 整理前一天的日记，周一 04:00 回顾上周。</p>
+        <p>关闭后会取消待处理任务，保留已有记忆，不再用于对话。</p>
+        <h3>回顾历史对话</h3>
+        <p>只在你确认后，才会把筛选后的历史用户文字发送给独立模型。不含附件和工具内容，可能耗时并产生费用。</p>
+        <div class="memory-review-row">
+          <select id="memory-days" aria-label="回顾范围">
+            <option value="7">近 7 天</option>
+            <option value="30">近 30 天</option>
+            <option value="0">全部历史</option>
+          </select>
+          <button type="button" id="memory-review" disabled>开始回顾</button>
+        </div>
+        <p id="memory-progress" role="status"></p>
+      </section>
+    </div>
     <div class="memory-foot">
+      <button type="button" id="memory-refresh">刷新状态</button>
       <button type="button" class="memory-clear" id="memory-clear" hidden>清空全部</button>
     </div>
   </div>
@@ -330,8 +394,8 @@ window.MathJax = {
 };
 </script>
 <script src="/static/ui-text.js"></script>
-<script src="/static/app.js?v=20261224-delwork"></script>
-<script src="/static/memory.js?v=20261219-memory"></script>
+<script src="/static/app.js?v=20261226-email"></script>
+<script src="/static/memory.js?v=20261226-confirm"></script>
 <script defer src="/static/vendor/mathjax/tex-svg.js"></script>
 </body>
 </html>
