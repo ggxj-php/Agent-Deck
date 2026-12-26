@@ -148,6 +148,39 @@ data class ResetHint(
     val masked: List<String> = emptyList(),
 )
 
+/**
+ * 小鱼协作的一条事件（`GET /api/shoal` 的 `events[]`）。
+ * `role`：`task` 委派 / `tool` 工具名与有限长度回执 / `assistant` 公开回复。
+ * 服务端每次给的是完整快照：按顺序整组替换，不要在客户端追加。
+ */
+data class ShoalEvent(
+    val role: String = "",
+    val name: String = "",
+    val text: String = "",
+)
+
+/**
+ * 一条小鱼任务（`GET /api/shoal` 的 `items[]`）。
+ *
+ * [state]：running 执行中 / waiting 限流等待 / stopping 停止中 / stopped 已停止 /
+ * done 已完成 / failed 未完成 / interrupted 服务重启中断。
+ * [created] 是 Unix 秒；[cursor] 是翻历史分页用的游标（下一页传 `before`）。
+ */
+data class ShoalItem(
+    val cursor: Long = 0L,
+    val id: String = "",
+    val sessionId: String = "",
+    val batch: String = "",
+    val slot: Int = 0,
+    val title: String = "",
+    val state: String = "running",
+    val created: Long = 0L,
+    val events: List<ShoalEvent> = emptyList(),
+) {
+    /** 仍在跑：卡片/详情要 1–2 秒轮询一次，到终态就停。 */
+    val active: Boolean get() = state == "running" || state == "waiting" || state == "stopping"
+}
+
 /** 侧边栏的一条会话。 */
 data class SessionSummary(
     val id: String,
@@ -357,6 +390,16 @@ sealed interface ChatEvent {
      * 客户端在原地更新同一张卡，不能一张张往上加。
      */
     data class Todo(val items: List<TodoItem>) : ChatEvent
+
+    /**
+     * 小鱼协作批次事件：`{"type":"shoal","session_id":"s1","batch":"b1"}`，
+     * 同一批结束时再发一条带 `"finished":true`。客户端按 session_id + batch 去重。
+     */
+    data class Shoal(
+        val sessionId: String,
+        val batch: String,
+        val finished: Boolean = false,
+    ) : ChatEvent
 
     data class Cut(val reason: String) : ChatEvent
     data class Compressed(val dropped: Int, val beforeTokens: Int, val afterTokens: Int) : ChatEvent

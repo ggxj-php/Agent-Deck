@@ -127,6 +127,10 @@ fun ChatScreen(state: ChatUiState, viewModel: ChatViewModel) {
     var showDownloads by remember { mutableStateOf(false) }
     var showVideos by remember { mutableStateOf(false) }
     var showMemory by remember { mutableStateOf(false) }
+    var showCosmos by remember { mutableStateOf(false) }
+    var showShoal by remember { mutableStateOf(false) }
+    // 从「我的记忆」进入星海时，返回要回到记忆中心；从侧边栏进入则回聊天
+    var cosmosFromMemory by remember { mutableStateOf(false) }
     var showBindEmail by remember { mutableStateOf(false) }
     var showEmailReset by remember { mutableStateOf(false) }
     var showIssues by remember { mutableStateOf(false) }
@@ -137,7 +141,8 @@ fun ChatScreen(state: ChatUiState, viewModel: ChatViewModel) {
 
     // 返回键：抽屉开着先收抽屉；否则问一句再退出（和网页端 close 确认一个意思）
     androidx.activity.compose.BackHandler(
-        enabled = !showDownloads && !showVideos && !showMemory && !showIssues && !showSkills && !showTakeover,
+        enabled = !showDownloads && !showVideos && !showMemory && !showCosmos && !showShoal &&
+            !showIssues && !showSkills && !showTakeover,
     ) {
         if (drawerState.isOpen) {
             scope.launch { drawerState.close() }
@@ -184,8 +189,46 @@ fun ChatScreen(state: ChatUiState, viewModel: ChatViewModel) {
         return
     }
 
+    if (showCosmos) {
+        CosmosScreen(
+            account = state.account,
+            onBack = {
+                showCosmos = false
+                if (cosmosFromMemory) {
+                    cosmosFromMemory = false
+                    showMemory = true
+                }
+            },
+            onOpenMemory = {
+                cosmosFromMemory = false
+                showCosmos = false
+                showMemory = true
+            },
+        )
+        return
+    }
+
     if (showMemory) {
-        MemoryScreen(palette) { showMemory = false }
+        MemoryScreen(
+            palette = palette,
+            onBack = { showMemory = false },
+            onOpenCosmos = {
+                showMemory = false
+                cosmosFromMemory = true
+                showCosmos = true
+            },
+        )
+        return
+    }
+
+    if (showShoal) {
+        val currentSession = state.sessions.firstOrNull { it.id == state.currentSessionId }
+        ShoalRecordScreen(
+            palette = palette,
+            sessionId = state.currentSessionId,
+            sessionTitle = currentSession?.title.orEmpty(),
+            onBack = { showShoal = false },
+        )
         return
     }
 
@@ -255,6 +298,15 @@ fun ChatScreen(state: ChatUiState, viewModel: ChatViewModel) {
                     onOpenMemory = {
                         scope.launch { drawerState.close() }
                         showMemory = true
+                    },
+                    onOpenCosmos = {
+                        scope.launch { drawerState.close() }
+                        cosmosFromMemory = false
+                        showCosmos = true
+                    },
+                    onOpenShoal = {
+                        scope.launch { drawerState.close() }
+                        showShoal = true
                     },
                     onOpenTakeover = {
                         scope.launch { drawerState.close() }
@@ -1390,6 +1442,8 @@ private fun DrawerContent(
     onOpenDownloads: () -> Unit,
     onOpenVideos: () -> Unit,
     onOpenMemory: () -> Unit,
+    onOpenCosmos: () -> Unit,
+    onOpenShoal: () -> Unit,
     onOpenIssues: () -> Unit,
     onOpenSkills: () -> Unit,
     onOpenTakeover: () -> Unit,
@@ -1614,6 +1668,15 @@ private fun DrawerContent(
                     ) {
                         DrawerFootButton("意见反馈", palette, onOpenIssues, Modifier.weight(1f))
                         DrawerFootButton("改密码", palette, onChangePassword, Modifier.weight(1f))
+                    }
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(top = 6.dp),
+                    ) {
+                        DrawerFootButton("小鱼协作记录", palette, onOpenShoal, Modifier.weight(1f))
+                        DrawerFootButton("鱼鱼眼中的你", palette, onOpenCosmos, Modifier.weight(1f))
                     }
                     Spacer(Modifier.height(6.dp))
                     DrawerWideButton(

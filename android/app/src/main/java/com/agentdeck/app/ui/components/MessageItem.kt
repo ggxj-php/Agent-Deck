@@ -82,6 +82,7 @@ import com.agentdeck.app.ui.resolveTodoExpanded
 import com.agentdeck.app.ui.todoTitle
 import com.agentdeck.app.ui.UiMessage
 import com.agentdeck.app.ui.HistoryParser
+import com.agentdeck.app.ui.ShoalCard
 import com.agentdeck.app.ui.StickerPart
 import com.agentdeck.app.ui.splitStickerMarksKeepingInline
 import com.agentdeck.app.ui.theme.DeckPalette
@@ -390,8 +391,8 @@ internal fun buildTurnLayout(blocks: List<Block>): TurnLayout {
     val process = ArrayList<TurnBlock>(blocks.size)
     val outside = ArrayList<TurnBlock>(blocks.size)
     blocks.forEachIndexed { index, block ->
-        // 系统提示 / 错误 / 选择卡永远在组外，折叠起来用户就看不到失败原因了
-        val forcedOutside = block is Block.Notice || block is Block.Ask
+        // 系统提示 / 错误 / 选择卡 / 小鱼协作卡永远在组外，折叠起来用户就看不到失败原因或协作了
+        val forcedOutside = block is Block.Notice || block is Block.Ask || block is Block.Shoal
         // 最终交付物（工具调了 deliverable=true）也必须在组外：成品图被折进
         // 「执行过程」里，用户看到的就是「答完了但图没了」。
         val isDeliverable = block is Block.Artifact && block.deliverable
@@ -715,8 +716,8 @@ private fun ProcessGroup(
                                 StickerImage(block.url, onPreview)
                             }
 
-                            // Notice / Ask 永远被拆到组外，走不到这里
-                            is Block.Notice, is Block.Ask -> Unit
+                            // Notice / Ask / Shoal 永远被拆到组外，走不到这里
+                            is Block.Notice, is Block.Ask, is Block.Shoal -> Unit
                         }
                     }
                 }
@@ -837,6 +838,11 @@ private fun AssistantMessage(
                         palette = palette,
                         // 回传用的是原始 blocks 下标，分组之后也不能变
                         onPick = { option -> onAskPick(message.id, item.index, option) },
+                    )
+
+                    is Block.Shoal -> ShoalCard(
+                        block = block,
+                        palette = palette,
                     )
 
                     is Block.Thinking, is Block.Tool -> Unit

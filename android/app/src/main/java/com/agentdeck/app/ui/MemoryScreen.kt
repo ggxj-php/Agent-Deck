@@ -150,7 +150,11 @@ internal fun reviewStateLabel(review: String): String = when (review) {
  * - 切后台 / 销毁页面清空本页数据，回前台重拉。
  */
 @Composable
-fun MemoryScreen(palette: DeckPalette, onBack: () -> Unit) {
+fun MemoryScreen(
+    palette: DeckPalette,
+    onBack: () -> Unit,
+    onOpenCosmos: (() -> Unit)? = null,
+) {
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
     val api = DeckApp.instance.api
@@ -478,6 +482,40 @@ fun MemoryScreen(palette: DeckPalette, onBack: () -> Unit) {
 
         if (currentOld != null) {
             MemoryTabRow(tabs = tabs, selected = activeTab, palette = palette) { tab = it }
+        }
+
+        // 「我的记忆 → 鱼鱼眼中的你」入口：与侧边栏「更多 → 鱼鱼眼中的你」共用同一个页面
+        if (currentOld != null && onOpenCosmos != null) {
+            Surface(
+                onClick = onOpenCosmos,
+                shape = RoundedCornerShape(12.dp),
+                color = Color(0xFF0A1630),
+                border = BorderStroke(1.dp, Color(0xFF22375C)),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(start = 14.dp, end = 14.dp, top = 10.dp),
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "鱼鱼眼中的你",
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = Color(0xFFF2F6FF),
+                        )
+                        Text(
+                            text = "记忆星海 · 偏好与习惯、跟进事项、事实与日记",
+                            fontSize = 11.sp,
+                            lineHeight = 15.sp,
+                            color = Color(0xFFABBBD7),
+                        )
+                    }
+                    Text("进入星海 ›", fontSize = 12.sp, color = Color(0xFF89E3F3))
+                }
+            }
         }
 
         when {

@@ -1537,6 +1537,8 @@ class ChatViewModel(private val api: DeckApi) : ViewModel() {
             }
 
             // 显式任务清单：整表替换本轮那张卡（不新增），并撤掉历史快照
+            is ChatEvent.Shoal -> applyShoal(event)
+
             is ChatEvent.Todo -> applyTodo(event.items)
 
             is ChatEvent.AwaitUser -> updateLastAssistant { msg ->
@@ -1943,6 +1945,33 @@ class ChatViewModel(private val api: DeckApi) : ViewModel() {
      * 「替换」，绝不新增块或新消息，否则一轮下来会竖着长出一串卡。
      * 顺手把历史快照卡撤掉：实时数据比它新，两张并存就是重复。
      */
+    /**
+     * 小鱼协作批次：按 session + batch 去重，同一批只挂一张卡。
+     *
+     * 开始事件可早于第一条任务入库（卡片自己会稍后重查）；结束事件只把 `finished` 置真，
+     * 由卡片再刷新一次。重连重放同批事件不会多出第二张卡。切换会话 / 换账号时消息列表
+     * 本身会被清掉，卡片跟着销毁。
+     */
+    private fun applyShoal(event: ChatEvent.Shoal) {
+        if (event.batch.isEmpty()) return
+        val sessionId = event.sessionId.ifEmpty { _state.value.currentSessionId.orEmpty() }
+        if (sessionId.isEmpty()) return
+        updateLastAssistant { msg ->
+            val index = msg.blocks.indexOfFirst { it is Block.Shoal && it.batch == event.batch }
+            val blocks = msg.blocks.toMutableList()
+            if (index >= 0) {
+                val old = blocks[index] as Block.Shoal
+                blocks[index] = old.copy(
+                    sessionId = sessionId,
+                    finished = old.finished || event.finished,
+                )
+            } else {
+                blocks.add(Block.Shoal(sessionId = sessionId, batch = event.batch, finished = event.finished))
+            }
+            msg.copy(blocks = blocks)
+        }
+    }
+
     private fun applyTodo(items: List<TodoItem>) {
         val targetId = _state.value.messages.lastOrNull { it.role == Role.ASSISTANT }?.id ?: return
         _state.update { current ->

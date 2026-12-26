@@ -27,6 +27,7 @@ class TurnLayoutSinkTest {
             is Block.Sticker -> "sticker"
             is Block.Notice -> "notice"
             is Block.Ask -> "ask"
+            is Block.Shoal -> "shoal:" + block.batch
         }
     }
 

@@ -148,6 +148,49 @@ internal fun parseMemoryGrowthSnapshot(text: String, scope: String = ""): Memory
     )
 }
 
+/**
+ * 解析 `GET /api/shoal` 的 `items[]`（纯函数，单测直接用文档示例 JSON）。
+ * 事件保持服务端给出的顺序；空文本事件丢弃，不在这里截断。
+ */
+internal fun parseShoalItems(text: String): List<ShoalItem> {
+    val obj = runCatching { JSONObject(text) }.getOrNull() ?: return emptyList()
+    val array = obj.optJSONArray("items") ?: return emptyList()
+    return (0 until array.length()).mapNotNull { index ->
+        val item = array.optJSONObject(index) ?: return@mapNotNull null
+        val id = item.optString("id").trim()
+        if (id.isEmpty()) return@mapNotNull null
+        val eventsArray = item.optJSONArray("events")
+        val events = if (eventsArray == null) emptyList() else {
+            (0 until eventsArray.length()).mapNotNull { eventIndex ->
+                val event = eventsArray.optJSONObject(eventIndex) ?: return@mapNotNull null
+                val role = event.optString("role").trim()
+                val name = event.optString("name").trim()
+                val body = event.optString("text")
+                if (role.isEmpty() && name.isEmpty() && body.isBlank()) null
+                else ShoalEvent(role = role, name = name, text = body)
+            }
+        }
+        ShoalItem(
+            cursor = item.optLong("cursor", 0L),
+            id = id,
+            sessionId = item.optString("session_id").trim(),
+            batch = item.optString("batch").trim(),
+            slot = item.optInt("slot", 0),
+            title = item.optString("title").trim(),
+            state = item.optString("state").trim().lowercase().ifEmpty { "running" },
+            created = item.optLong("created", 0L),
+            events = events,
+        )
+    }
+}
+
+/** 解析 SSE 的小鱼协作事件（`{"type":"shoal","session_id":"s1","batch":"b1"[,"finished":true]}`）。 */
+internal fun parseShoalChatEvent(obj: JSONObject): ChatEvent.Shoal = ChatEvent.Shoal(
+    sessionId = obj.optString("session_id").trim(),
+    batch = obj.optString("batch").trim(),
+    finished = obj.optBoolean("finished", false),
+)
+
 /** 解析账号对象（`login` / `register` / `email/bind` / `me` 里的 `user`）。 */
 internal fun parseAccount(user: JSONObject?): Account {
     if (user == null) return Account()
@@ -955,6 +998,37 @@ class DeckApi(context: android.content.Context) {
         )
     }
 
+    // ---- 小鱼协作（双鱼与星海 20261226 文档 02） ----
+
+    /**
+     * 读小鱼任务。
+     *
+     * - 传 [batch] 读该批；不传读当前主会话历史（新到旧，每次最多 20 条）。
+     * - 历史翻页传 [before] = 上一页最后一项的 cursor（不能用时间或 slot 代替）。
+     * - 只带当前登录 Cookie，不传用户 ID。
+     */
+    suspend fun shoal(sessionId: String, batch: String? = null, before: Long? = null): List<ShoalItem> {
+        val path = buildString {
+            append("/api/shoal?session_id=").append(queryEncode(sessionId))
+            if (!batch.isNullOrBlank()) append("&batch=").append(queryEncode(batch))
+            if (before != null && before > 0L) append("&before=").append(before)
+        }
+        return parseShoalItems(call("GET", path, null))
+    }
+
+    /**
+     * 单独停止一条小鱼：`{"ok":true}` 只代表收到停止请求，已发出的请求/工具可能还要等返回；
+     * `false` 可能已经结束，刷新即可。失败抛 [DeckException]（400/401/404…）。
+     */
+    suspend fun stopShoal(sessionId: String, id: String): Boolean {
+        val body = JSONObject().put("session_id", sessionId).put("id", id).toString()
+        val reply = callRaw("POST", "/api/shoal/stop", body, mapOf("X-Fish-Action" to "1"))
+        return runCatching { JSONObject(reply.body).optBoolean("ok") }.getOrDefault(false)
+    }
+
+    private fun queryEncode(value: String): String =
+        runCatching { java.net.URLEncoder.encode(value, "UTF-8") }.getOrDefault(value)
+
     // ---------------- 内部 ----------------
 
     /**
@@ -1179,6 +1253,7 @@ class DeckApi(context: android.content.Context) {
             "todo" -> ChatEvent.Todo(parseTodoItems(obj.optJSONArray("todos")))
             // 最终回答锚点：服务端在最终正文之后发，收尾时按它切组
             "answer" -> ChatEvent.Answer
+            "shoal" -> parseShoalChatEvent(obj)
             "cut" -> ChatEvent.Cut(obj.optString("reason"))
             "compressed" -> ChatEvent.Compressed(
                 dropped = obj.optInt("dropped"),

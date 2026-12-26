@@ -58,6 +58,16 @@ sealed interface Block {
     ) : Block
 
     /**
+     * 小鱼协作卡（SSE `shoal` 事件）。同一批（session + batch）只保留一张：
+     * 开始事件建卡，结束事件把 [finished] 置真。卡片自己拉 `/api/shoal` 并轮询，小鱼不列为普通聊天。
+     */
+    data class Shoal(
+        val sessionId: String,
+        val batch: String,
+        val finished: Boolean = false,
+    ) : Block
+
+    /**
      * ask_user 选择卡：模型要用户拍板时弹出来。
      * 点选项后照常发一条「我选择：X」，服务端接着跑下一轮。
      */
