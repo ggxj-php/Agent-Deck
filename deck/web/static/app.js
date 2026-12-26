@@ -2076,7 +2076,7 @@ function renderSessionList() {
     title.type = 'button';
     title.textContent = item.title || '新会话';
     title.title = item.title || '';
-    title.addEventListener('click', () => switchSession(item.id));
+    title.addEventListener('click', () => switchSession(item.id, 0, { resetAttachments: true }));
     const del = el('button', 'side-item-del');
     del.type = 'button';
     del.textContent = '×';
@@ -2409,7 +2409,7 @@ function applyHistorySession(id, data, anchor = 0, sync = null) {
   return !anchor || locateMessage(anchor);
 }
 
-async function switchSession(id, anchor = 0) {
+async function switchSession(id, anchor = 0, { resetAttachments = false } = {}) {
   if (anchor && id === sessionId && locateMessage(anchor)) {
     sessionRequest += 1;
     closeSidebar();
@@ -2466,7 +2466,8 @@ async function switchSession(id, anchor = 0) {
       statusEl.textContent = '原消息已失效';
       return false;
     }
-    if (id !== sessionId) clearImage();
+    // 侧栏重选也要作废旧上传。同会话内定位原文、发送前回到末尾则保留草稿附件。
+    if (resetAttachments || id !== sessionId) clearImage();
     const located = applyHistorySession(id, data, anchor);
     if (!anchor) inputEl.focus();
     return located;

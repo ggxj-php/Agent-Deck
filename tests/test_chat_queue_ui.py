@@ -442,6 +442,21 @@ def test_history_reference_excludes_nested_image_and_attachment_summaries(chat):
     assert chat.evaluate('replyDraft().preview.text') == '这是正文'
 
 
+def test_sending_from_history_keeps_the_attachment_until_the_request(chat):
+    chat.evaluate("""async () => {
+        await switchSession('s',5);
+        pendingFiles.push({id:'abc123',name:'原文.txt'});
+        renderAttachBar();
+    }""")
+    chat.fill('#input', '阅读原文')
+    chat.click('#send')
+    expect(chat.locator('[data-message-id="10"]')).to_be_visible()
+    chat.wait_for_function('() => calls.length === 1')
+    assert chat.evaluate('calls[0].body.files') == [{'id': 'abc123'}]
+    expect(chat.locator('#attach-bar')).to_be_hidden()
+    chat.evaluate('endTurn()')
+
+
 @pytest.mark.parametrize('change', ['upload', 'remove', 'quote'])
 def test_sending_from_history_requires_an_unchanged_draft(chat, change):
     chat.evaluate("""async () => {
