@@ -104,10 +104,30 @@ internal fun growthKindLabel(kind: String): String = when (kind) {
 internal fun growthBasisLabel(basis: String): String = when (basis) {
     "explicit" -> "本人原话"
     "inferred" -> "鱼鱼推断，待确认"
+    "confirmed" -> "已确认"
     "summary" -> "自动日记"
     "edited" -> "用户手改"
     else -> "待确认"
 }
+
+/**
+ * 可确认的成长条目：非日记 + `basis=inferred`（用户已确认 / 手改 / 明确原话不再出现确认按钮）。
+ * 服务端只允许确认 inferred 的非日记条目，且关闭记忆时会返回 409。
+ */
+internal fun isConfirmableGrowth(entry: MemoryGrowthEntry): Boolean =
+    entry.kind != "diary" && entry.basis == "inferred" && entry.id > 0L
+
+/**
+ * 当前分类「已显示且可确认」的 id：按展示顺序去重、最多 200 个。
+ * 只发给确认接口当前分类里已经展示的条目，不跨分类，也不包含未显示的新增内容。
+ */
+internal fun confirmableDisplayedIds(entries: List<MemoryGrowthEntry>): List<Long> =
+    entries.asSequence()
+        .filter(::isConfirmableGrowth)
+        .map { it.id }
+        .distinct()
+        .take(MEMORY_MAX_ITEMS)
+        .toList()
 
 /** 回顾任务状态文案。 */
 internal fun reviewStateLabel(review: String): String = when (review) {
@@ -154,6 +174,9 @@ fun MemoryScreen(palette: DeckPalette, onBack: () -> Unit) {
     var confirmClear by remember { mutableStateOf(false) }
     var reviewDays by remember { mutableStateOf<Int?>(null) }
     var confirmReview by remember { mutableStateOf(false) }
+    // 确认推断：单条确认 / 按当前分类「全部确认」；均为用户二次确认后才发请求
+    var confirmOne by remember { mutableStateOf<MemoryGrowthEntry?>(null) }
+    var confirmBatchIds by remember { mutableStateOf<List<Long>?>(null) }
 
     // 每次清空本地状态（切后台 / 401 / 412 / 过期）都 +1；旧回包靠它失效
     var epoch by remember { mutableStateOf(0) }
@@ -179,6 +202,8 @@ fun MemoryScreen(palette: DeckPalette, onBack: () -> Unit) {
         confirmClear = false
         confirmReview = false
         reviewDays = null
+        confirmOne = null
+        confirmBatchIds = null
         loading = false
     }
 
@@ -251,6 +276,9 @@ fun MemoryScreen(palette: DeckPalette, onBack: () -> Unit) {
 
     suspend fun handleWriteError(e: DeckException, myEpoch: Int) {
         if (!alive || myEpoch != epoch) return
+        // 确认弹窗里报错时先收起弹窗，让页面顶部的错误提示可见
+        confirmOne = null
+        confirmBatchIds = null
         when (e.code) {
             401 -> {
                 clearLocal()
@@ -262,12 +290,12 @@ fun MemoryScreen(palette: DeckPalette, onBack: () -> Unit) {
             }
             404 -> {
                 // 条目不见了（或不属于当前账号）：刷新列表
-                notice = "这条内容已经不在了，已刷新列表"
+                notice = "内容已变化或不存在，已刷新列表"
                 reload(first = false)
                 if (alive && myEpoch == epoch) writing = false
                 return
             }
-            409 -> error = e.message.orEmpty().ifBlank { "记忆当前已关闭，不能编辑" }
+            409 -> error = e.message.orEmpty().ifBlank { "记忆当前已关闭，不能操作" }
             422 -> error = e.message.orEmpty().ifBlank { "内容格式不对，请刷新后重试" }
             400 -> error = e.message.orEmpty().ifBlank { "请求被拒绝，请检查内容" }
             429 -> error = e.message.orEmpty().ifBlank { "操作太频繁，稍后再试" }
@@ -346,6 +374,20 @@ fun MemoryScreen(palette: DeckPalette, onBack: () -> Unit) {
         if (writing) return
         notice = null
         scope.launch { reload(first = false) }
+    }
+
+    /**
+     * 确认一批推断（单条或当前分类全部可见）。
+     * 只传 1–200 个去重后的正整数 id；成功后用服务端返回的新快照并重拉两份快照。
+     */
+    fun confirmEntries(ids: List<Long>, onDone: () -> Unit, message: String) {
+        if (writing) return
+        val valid = ids.filter { it > 0L }.distinct().take(MEMORY_MAX_ITEMS)
+        if (valid.isEmpty()) return
+        writeGrowth({ sc -> api.confirmGrowthEntries(valid, sc) }) {
+            onDone()
+            notice = message
+        }
     }
 
     LaunchedEffect(Unit) { reload(first = true) }
@@ -486,6 +528,8 @@ fun MemoryScreen(palette: DeckPalette, onBack: () -> Unit) {
                     onDeleteOld = { pendingDeleteOld = it },
                     onEditGrowth = { editingGrowth = it },
                     onDeleteGrowth = { pendingDeleteGrowth = it },
+                    onConfirmGrowth = { confirmOne = it },
+                    onConfirmAll = { confirmBatchIds = it },
                 )
 
                 "用户画像" -> ProfileTab(
@@ -499,6 +543,8 @@ fun MemoryScreen(palette: DeckPalette, onBack: () -> Unit) {
                     onDeleteOld = { pendingDeleteOld = it },
                     onEditGrowth = { editingGrowth = it },
                     onDeleteGrowth = { pendingDeleteGrowth = it },
+                    onConfirmGrowth = { confirmOne = it },
+                    onConfirmAll = { confirmBatchIds = it },
                 )
 
                 "鱼鱼日记" -> DiaryTab(
@@ -798,6 +844,75 @@ fun MemoryScreen(palette: DeckPalette, onBack: () -> Unit) {
             },
         )
     }
+
+    // ---------------- 确认单条推断 ----------------
+    confirmOne?.let { entry ->
+        AlertDialog(
+            onDismissRequest = { if (!writing) confirmOne = null },
+            containerColor = Color.White,
+            title = { Text("确认这条推断？", fontSize = 17.sp, color = palette.ink) },
+            text = {
+                val preview = if (entry.text.length > 60) entry.text.take(60) + "…" else entry.text
+                Text(
+                    "「$preview」\n\n确认后标记为「已确认」，不会改动文字和日期。",
+                    fontSize = 13.sp,
+                    color = palette.inkSoft,
+                    lineHeight = 19.sp,
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    enabled = !writing,
+                    onClick = {
+                        confirmEntries(
+                            ids = listOf(entry.id),
+                            onDone = { confirmOne = null },
+                            message = "已确认这 1 条推断",
+                        )
+                    },
+                ) { Text(if (writing) "确认中…" else "确认", color = palette.accent) }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmOne = null }, enabled = !writing) {
+                    Text("取消", color = palette.inkSoft)
+                }
+            },
+        )
+    }
+
+    // ---------------- 确认当前分类全部可见推断 ----------------
+    confirmBatchIds?.let { ids ->
+        AlertDialog(
+            onDismissRequest = { if (!writing) confirmBatchIds = null },
+            containerColor = Color.White,
+            title = { Text("确认全部 ${ids.size} 条推断？", fontSize = 17.sp, color = palette.ink) },
+            text = {
+                Text(
+                    "只确认当前分类里已经显示的这 ${ids.size} 条「鱼鱼推断，待确认」，不会跨分类，也不包含尚未加载出来的新增内容。确认后标记为「已确认」，不会改动文字和日期。",
+                    fontSize = 13.sp,
+                    color = palette.inkSoft,
+                    lineHeight = 19.sp,
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    enabled = !writing,
+                    onClick = {
+                        confirmEntries(
+                            ids = ids,
+                            onDone = { confirmBatchIds = null },
+                            message = "已确认 ${ids.size} 条推断",
+                        )
+                    },
+                ) { Text(if (writing) "确认中…" else "确认", color = palette.accent) }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmBatchIds = null }, enabled = !writing) {
+                    Text("取消", color = palette.inkSoft)
+                }
+            },
+        )
+    }
 }
 
 private val MemoryErrorColor = Color(0xFFD9534F)
@@ -906,6 +1021,9 @@ private fun SectionHeader(
     title: String,
     count: Int?,
     palette: DeckPalette,
+    pendingCount: Int = 0,
+    writing: Boolean = false,
+    onConfirmAll: (() -> Unit)? = null,
 ) {
     Row(
         verticalAlignment = Alignment.CenterVertically,
@@ -918,6 +1036,22 @@ private fun SectionHeader(
             color = palette.ink,
             modifier = Modifier.weight(1f),
         )
+        // 同一分类当前可见的待确认条目有 2 条及以上时，才出现「全部确认」及数量
+        if (pendingCount >= 2 && onConfirmAll != null) {
+            TextButton(
+                onClick = onConfirmAll,
+                enabled = !writing,
+                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                modifier = Modifier.height(30.dp),
+            ) {
+                Text(
+                    text = "全部确认（$pendingCount）",
+                    fontSize = 11.5.sp,
+                    color = if (writing) palette.inkSoft.copy(alpha = 0.5f) else palette.accent,
+                    maxLines = 1,
+                )
+            }
+        }
         if (count != null) {
             Text(text = count.toString(), fontSize = 11.sp, color = palette.inkSoft)
         }
@@ -1076,6 +1210,7 @@ private fun GrowthEntryCard(
     showKind: Boolean = true,
     onEdit: () -> Unit,
     onDelete: () -> Unit,
+    onConfirm: (() -> Unit)? = null,
 ) {
     Surface(
         shape = RoundedCornerShape(12.dp),
@@ -1117,8 +1252,19 @@ private fun GrowthEntryCard(
             )
             Row(
                 horizontalArrangement = Arrangement.End,
+                verticalAlignment = Alignment.CenterVertically,
                 modifier = Modifier.fillMaxWidth(),
             ) {
+                // 关闭状态下不能确认 / 编辑（服务端也会 409），删除仍然可用
+                if (editable && onConfirm != null && isConfirmableGrowth(entry)) {
+                    TextButton(
+                        onClick = onConfirm,
+                        enabled = !writing,
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                    ) {
+                        Text("确认", fontSize = 12.sp, color = palette.accent)
+                    }
+                }
                 if (editable) {
                     TextButton(
                         onClick = onEdit,
@@ -1156,6 +1302,8 @@ private fun LongTermTab(
     onDeleteOld: (MemoryItem) -> Unit,
     onEditGrowth: (MemoryGrowthEntry) -> Unit,
     onDeleteGrowth: (MemoryGrowthEntry) -> Unit,
+    onConfirmGrowth: (MemoryGrowthEntry) -> Unit,
+    onConfirmAll: (List<Long>) -> Unit,
 ) {
     val memoryOn = old.enabled
     val profileIds = growth?.profileIds?.toSet().orEmpty()
@@ -1164,6 +1312,8 @@ private fun LongTermTab(
     val orderedGrowth = growth?.let { growthSorted(it.entries) }.orEmpty()
     val facts = orderedGrowth.filter { it.kind == "fact" }
     val tasks = orderedGrowth.filter { it.kind == "task" }
+    val factsPending = confirmableDisplayedIds(facts)
+    val tasksPending = confirmableDisplayedIds(tasks)
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
@@ -1174,7 +1324,7 @@ private fun LongTermTab(
 
         item(key = "intro") {
             IntroText(
-                text = "开启后仅分析你之后新发出的文字（去空白后最多 1000 字，忽略图片、工具、附件注入和助手回复），筛选后的文字会发给本站配置的独立模型整理；原有明确偏好仍会按原话摘录。关闭后记忆保留但不再用于对话。",
+                text = "开启后仅分析你之后新发出的文字（去空白后最多 1000 字，忽略图片、工具、附件注入和助手回复），筛选后的文字会发给本站配置的独立模型整理；原有明确偏好仍会按原话摘录。标为「鱼鱼推断，待确认」的只是推断，确认后才会标为「已确认」。关闭后记忆保留但不再用于对话。",
                 palette = palette,
             )
         }
@@ -1232,7 +1382,20 @@ private fun LongTermTab(
         }
 
         if (facts.isNotEmpty()) {
-            item(key = "factHead") { SectionHeader("事实 / 项目", facts.size, palette) }
+            item(key = "factHead") {
+                SectionHeader(
+                    title = "事实 / 项目",
+                    count = facts.size,
+                    palette = palette,
+                    pendingCount = factsPending.size,
+                    writing = writing,
+                    onConfirmAll = if (memoryOn) {
+                        { onConfirmAll(factsPending) }
+                    } else {
+                        null
+                    },
+                )
+            }
             items(items = facts, key = { "growth-fact-${it.id}" }) { entry ->
                 GrowthEntryCard(
                     entry = entry,
@@ -1241,12 +1404,26 @@ private fun LongTermTab(
                     palette = palette,
                     onEdit = { onEditGrowth(entry) },
                     onDelete = { onDeleteGrowth(entry) },
+                    onConfirm = { onConfirmGrowth(entry) },
                 )
             }
         }
 
         if (tasks.isNotEmpty()) {
-            item(key = "taskHead") { SectionHeader("待跟进事项", tasks.size, palette) }
+            item(key = "taskHead") {
+                SectionHeader(
+                    title = "待跟进事项",
+                    count = tasks.size,
+                    palette = palette,
+                    pendingCount = tasksPending.size,
+                    writing = writing,
+                    onConfirmAll = if (memoryOn) {
+                        { onConfirmAll(tasksPending) }
+                    } else {
+                        null
+                    },
+                )
+            }
             items(items = tasks, key = { "growth-task-${it.id}" }) { entry ->
                 GrowthEntryCard(
                     entry = entry,
@@ -1255,6 +1432,7 @@ private fun LongTermTab(
                     palette = palette,
                     onEdit = { onEditGrowth(entry) },
                     onDelete = { onDeleteGrowth(entry) },
+                    onConfirm = { onConfirmGrowth(entry) },
                 )
             }
         }
@@ -1273,9 +1451,12 @@ private fun ProfileTab(
     onDeleteOld: (MemoryItem) -> Unit,
     onEditGrowth: (MemoryGrowthEntry) -> Unit,
     onDeleteGrowth: (MemoryGrowthEntry) -> Unit,
+    onConfirmGrowth: (MemoryGrowthEntry) -> Unit,
+    onConfirmAll: (List<Long>) -> Unit,
 ) {
     val memoryOn = old.enabled
     val profiles = growthSorted(growth.entries.filter { it.kind == "profile" })
+    val profilesPending = confirmableDisplayedIds(profiles)
     val profileIds = growth.profileIds.toSet()
     val linkedOld = old.items.filter { it.id in profileIds }
 
@@ -1287,7 +1468,7 @@ private fun ProfileTab(
         item(key = "msg") { TabMessages(error, notice, palette) }
         item(key = "intro") {
             IntroText(
-                text = "用户画像由独立模型根据记忆与日记归纳。标为「鱼鱼推断，待确认」的只是推断，不是已核实事实；推断不是授权，你本次的要求优先。",
+                text = "用户画像由独立模型根据记忆与日记归纳。标为「鱼鱼推断，待确认」的只是推断，不是已核实事实；确认后标为「已确认」。推断不是授权，你本次的要求优先。",
                 palette = palette,
             )
         }
@@ -1302,7 +1483,20 @@ private fun ProfileTab(
         }
 
         if (profiles.isNotEmpty()) {
-            item(key = "profileHead") { SectionHeader("画像结论", profiles.size, palette) }
+            item(key = "profileHead") {
+                SectionHeader(
+                    title = "画像结论",
+                    count = profiles.size,
+                    palette = palette,
+                    pendingCount = profilesPending.size,
+                    writing = writing,
+                    onConfirmAll = if (memoryOn) {
+                        { onConfirmAll(profilesPending) }
+                    } else {
+                        null
+                    },
+                )
+            }
             items(items = profiles, key = { "growth-profile-${it.id}" }) { entry ->
                 GrowthEntryCard(
                     entry = entry,
@@ -1311,6 +1505,7 @@ private fun ProfileTab(
                     palette = palette,
                     onEdit = { onEditGrowth(entry) },
                     onDelete = { onDeleteGrowth(entry) },
+                    onConfirm = { onConfirmGrowth(entry) },
                 )
             }
         }

@@ -2,9 +2,11 @@ package com.agentdeck.app.data
 
 import com.agentdeck.app.ui.DIARY_MAX_CHARS
 import com.agentdeck.app.ui.MEMORY_MAX_CHARS
+import com.agentdeck.app.ui.confirmableDisplayedIds
 import com.agentdeck.app.ui.growthBasisLabel
 import com.agentdeck.app.ui.growthKindLabel
 import com.agentdeck.app.ui.growthMaxChars
+import com.agentdeck.app.ui.isConfirmableGrowth
 import com.agentdeck.app.ui.memoryEditError
 import com.agentdeck.app.ui.reviewStateLabel
 import org.json.JSONObject
@@ -137,11 +139,37 @@ class EmailMemoryCenterParseTest {
         // 推断必须显式标注
         assertEquals("鱼鱼推断，待确认", growthBasisLabel("inferred"))
         assertEquals("本人原话", growthBasisLabel("explicit"))
+        assertEquals("已确认", growthBasisLabel("confirmed"))
         assertEquals("自动日记", growthBasisLabel("summary"))
         assertEquals("用户手改", growthBasisLabel("edited"))
         assertEquals("鱼鱼日记", growthKindLabel("diary"))
         assertEquals("待跟进事项", growthKindLabel("task"))
         assertEquals("回顾中…", reviewStateLabel("running"))
         assertEquals("未回顾或已取消", reviewStateLabel("idle"))
+    }
+
+    @Test
+    fun confirmableIdsOnlyIncludeDisplayedInferredNonDiaryEntries() {
+        val entries = listOf(
+            MemoryGrowthEntry(id = 1, kind = "profile", text = "画像推断", basis = "inferred", day = "2026-12-26"),
+            MemoryGrowthEntry(id = 2, kind = "diary", text = "日记", basis = "inferred", day = "2026-12-25"),
+            MemoryGrowthEntry(id = 3, kind = "fact", text = "本人原话", basis = "explicit", day = "2026-12-26"),
+            MemoryGrowthEntry(id = 4, kind = "fact", text = "已确认过", basis = "confirmed", day = "2026-12-26"),
+            MemoryGrowthEntry(id = 5, kind = "fact", text = "手改过", basis = "edited", day = "2026-12-26"),
+            MemoryGrowthEntry(id = 6, kind = "fact", text = "推断一", basis = "inferred", day = "2026-12-23"),
+            MemoryGrowthEntry(id = 6, kind = "fact", text = "重复 id", basis = "inferred", day = "2026-12-23"),
+            MemoryGrowthEntry(id = 0, kind = "task", text = "无 id", basis = "inferred", day = "2026-12-24"),
+            MemoryGrowthEntry(id = 7, kind = "task", text = "推断二", basis = "inferred", day = "2026-12-24"),
+        )
+        // 日记不参与确认，即使 basis 异常为 inferred
+        assertFalse(isConfirmableGrowth(entries[1]))
+        assertTrue(isConfirmableGrowth(entries[0]))
+        // 只发非日记的 inferred：去重、忽略非法 id、保持展示顺序
+        assertEquals(listOf(1L, 6L, 7L), confirmableDisplayedIds(entries))
+        // 服务端限制一批最多 200 个 id
+        val many = (1..205).map {
+            MemoryGrowthEntry(id = it.toLong(), kind = "fact", text = "x", basis = "inferred", day = "2026-12-26")
+        }
+        assertEquals(200, confirmableDisplayedIds(many).size)
     }
 }

@@ -1056,6 +1056,20 @@ class DeckApi(context: android.content.Context) {
     suspend fun deleteGrowthEntry(id: Long, scope: String): MemoryGrowthSnapshot =
         growthWrite("DELETE", "/api/memory/growth/$id", null, scope)
 
+    /**
+     * 确认推断条目（`POST /api/memory/growth/confirm`）。
+     *
+     * 只允许确认 `basis=inferred` 的非日记条目（服务端整批校验：任一条已变化 / 已删除 /
+     * 分类不符 / 已关闭都会整批失败，不会部分写入）。调用方只传当前分类已显示的 id。
+     */
+    suspend fun confirmGrowthEntries(ids: List<Long>, scope: String): MemoryGrowthSnapshot =
+        growthWrite(
+            "POST",
+            "/api/memory/growth/confirm",
+            JSONObject().put("ids", JSONArray(ids)).toString(),
+            scope,
+        )
+
     private suspend fun growthWrite(
         method: String,
         path: String,

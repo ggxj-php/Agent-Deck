@@ -103,7 +103,8 @@ data class MemorySnapshot(
  * 成长记忆里的一条（`/api/memory/growth` 的 `entries[]`）。
  *
  * [kind]：`profile` 画像 / `fact` 事实或项目 / `task` 待跟进事项 / `diary` 日记。
- * [basis]：`explicit` 本人原话 / `inferred` 归纳推断 / `summary` 自动日记 / `edited` 用户手改。
+ * [basis]：`explicit` 本人原话 / `inferred` 归纳推断 / `confirmed` 用户主动确认过的推断 /
+ * `summary` 自动日记 / `edited` 用户手改。
  * [day] 是北京时间日期字符串（`yyyy-MM-dd`）。
  */
 data class MemoryGrowthEntry(
