@@ -12,7 +12,9 @@
 <link rel="stylesheet" href="/static/memory.css?v=20261226-confirm">
 <link rel="stylesheet" href="/static/tides.css?v=20261226-1">
 <link rel="stylesheet" href="/static/sidebar.css?v=20261226-shoal">
-<link rel="preload" href="/static/app.js?v=20261226-interrupt" as="script">
+<link rel="stylesheet" href="/static/conversation.css?v=20261227-conversation">
+<link rel="stylesheet" href="/static/chat-queue.css?v=20261227-conversation">
+<link rel="preload" href="/static/app.js?v=20261227-conversation" as="script">
 <link rel="preload" href="/static/ui-text.js" as="script">
 <style>
 /* Git 一次性审批：只在有待确认操作时出现在输入区上方，复用主题变量，手机可点按 */
@@ -169,6 +171,16 @@
      aria-label="待确认的 Git 操作" aria-live="polite" hidden></div>
 
 <form id="composer" class="composer">
+  <section id="chat-queue" aria-label="稍后发送的消息" hidden>
+    <div class="queue-header" hidden>
+      <button type="button" id="queue-toggle" aria-controls="queue-items" aria-expanded="true"></button>
+      <button type="button" id="queue-resume" hidden>恢复发送</button>
+    </div>
+    <div id="queue-items" role="list"></div>
+    <div id="queue-status" role="status"></div>
+    <div id="queue-drafts" aria-live="polite"></div>
+    <div id="queue-warning">离开页面后仍会自动发送并消耗额度</div>
+  </section>
   <div class="attach-bar" id="attach-bar" hidden></div>
   <div class="composer-row">
     <div class="attach-wrap">
@@ -179,6 +191,7 @@
       </div>
     </div>
     <textarea id="input" rows="1" placeholder="和助手说点什么…" autocomplete="off"></textarea>
+    <button id="queue-add" type="button" aria-describedby="queue-warning" hidden>稍后发送</button>
     <button id="send" type="submit" aria-label="发送">发送</button>
   </div>
   <input type="file" id="image-input" accept="image/*" multiple hidden>
@@ -401,7 +414,9 @@ window.MathJax = {
 </script>
 <script src="/static/ui-text.js"></script>
 <script src="/static/tides.js?v=20261226-1"></script>
-<script src="/static/app.js?v=20261226-interrupt"></script>
+<script src="/static/conversation.js?v=20261227-conversation"></script>
+<script src="/static/chat-queue.js?v=20261227-conversation"></script>
+<script src="/static/app.js?v=20261227-conversation"></script>
 <script src="/static/memory.js?v=20261226-shoal"></script>
 <script defer src="/static/vendor/mathjax/tex-svg.js"></script>
 </body>

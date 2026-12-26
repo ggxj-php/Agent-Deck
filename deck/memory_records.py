@@ -5,7 +5,7 @@ import re
 import secrets
 import time
 
-from . import memory
+from . import memory, memory_trace
 
 BJ = dt.timezone(dt.timedelta(hours=8))
 SCHEMA = """
@@ -107,8 +107,9 @@ def recall(c, owner, query, exclude):
         if word in query:
             dates.add((today - dt.timedelta(days=days)).isoformat())
     rows = c.execute(
-        "SELECT kind,day,text,basis FROM growth_entries WHERE owner=? "
-        "AND retired=0 UNION ALL SELECT 'profile',p.day,i.text,'explicit' FROM growth_profiles p "
+        "SELECT kind,day,text,basis,id,trace_tag,'growth' AS source FROM growth_entries "
+        "WHERE owner=? AND retired=0 UNION ALL "
+        "SELECT 'profile',p.day,i.text,i.basis,i.id,i.trace_tag,'memory' FROM growth_profiles p "
         "JOIN memory_items i ON i.id=p.item AND i.owner=p.owner WHERE p.owner=? ORDER BY day DESC",
         (owner, owner),
     )
@@ -145,5 +146,6 @@ def recall(c, owner, query, exclude):
         if slots[group] and r["text"] not in exclude:
             slots[group] -= 1
             exclude.add(r["text"])
-            result.append(f"[{r['day']} {kinds[r['kind']]}·{labels[r['basis']]}] {r['text'][:300]}")
+            text = f"[{r['day']} {kinds[r['kind']]}·{labels[r['basis']]}] {r['text'][:300]}"
+            result.append(memory_trace.Recalled(text, r["source"], r))
     return result

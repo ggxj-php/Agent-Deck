@@ -94,47 +94,64 @@ def load_messages(session_id, for_model=False, with_ids=False):
             continue
         if not isinstance(item, dict):
             continue
-        if with_ids:
-            item = dict(item)
+        if with_ids or for_model:
             item["_msg_id"] = row["id"]
         if for_model:
-            item = dict(item)
             # 图片按日期卸载需要消息时间；只给模型投影，不进 API 字段。
             item["_ts"] = row["ts"]
-        if for_model and isinstance(item.get("content"), str):
+        if for_model and isinstance(item.get("content"), str) and '[[artifact:' in item['content']:
             from .tools.render import strip_marks
 
+            item['_marked_content'] = item['content']
             item["content"] = strip_marks(item["content"])
         out.append(item)
     return out
 
 
-def save_messages(session_id, messages, cut_off=False, first_user_text=""):
-    """整条会话的消息覆盖写。
-
-    消息量不大（几十到几百条），整条重写比做增量 diff 简单可靠；
-    顺便把 updated_at / cut_off / 标题一起更新。
-    """
+def save_messages(session_id, messages, cut_off=False, first_user_text="", *, answer_turns=None):
+    """按本会话的持久 id 更新，返回对应行号，避免裁剪和重复文本导致引用错位。"""
     now = time.time()
     payloads = []
     for index, item in enumerate(messages or []):
-        payload = item
-        ts = now
-        if isinstance(item, dict) and "_ts" in item:
-            # 原消息时间只用于跨天图片卸载；写回数据库行，不进入 API 可见 payload。
-            try:
-                ts = float(item["_ts"])
-            except (TypeError, ValueError):
-                ts = now
-            payload = {k: v for k, v in item.items() if k != "_ts"}
-        payloads.append((session_id, index, json.dumps(payload, ensure_ascii=False), ts))
+        payload = dict(item)
+        if answer_turns and index in answer_turns:
+            payload['_turn_id'], payload['_turn_segment'] = answer_turns[index]
+        # 生成中也会保存。多模态请求中的图片数据只在内存里使用。
+        if payload.get('role') == 'user' and isinstance(payload.get('content'), list):
+            # 保留来源，防止历史回顾把图片说明当作用户的纯文字原话。
+            payload['_multimodal'] = True
+            payload['content'] = '\n'.join(part['text'] for part in payload['content']
+                                           if isinstance(part, dict) and part.get('type') == 'text'
+                                           and isinstance(part.get('text'), str))
+        mid = payload.pop('_msg_id', None)
+        try:
+            ts = float(payload.pop('_ts', now))
+        except (TypeError, ValueError):
+            ts = now
+        marked = payload.pop('_marked_content', None)
+        if marked:
+            from .tools.render import strip_marks
+
+            if payload.get('content') == strip_marks(marked):
+                payload['content'] = marked
+        payloads.append((mid, json.dumps(payload, ensure_ascii=False), ts))
+    ids = []
     with db.cursor() as conn:
-        conn.execute("DELETE FROM messages WHERE session_id = ?", (session_id,))
-        if payloads:
-            conn.executemany(
-                "INSERT INTO messages (session_id, seq, payload, ts) VALUES (?, ?, ?, ?)",
-                payloads,
-            )
+        conn.execute('BEGIN IMMEDIATE')
+        existing = {row['id'] for row in conn.execute(
+            'SELECT id FROM messages WHERE session_id=?', (session_id,))}
+        for seq, (mid, body, ts) in enumerate(payloads):
+            if mid in existing:
+                existing.remove(mid)
+                conn.execute('UPDATE messages SET seq=?, payload=? WHERE id=? AND session_id=?',
+                             (seq, body, mid, session_id))
+            else:
+                mid = conn.execute(
+                    'INSERT INTO messages (session_id,seq,payload,ts) VALUES (?,?,?,?)',
+                    (session_id, seq, body, ts)).lastrowid
+            ids.append(mid)
+        conn.executemany('DELETE FROM messages WHERE session_id=? AND id=?',
+                         ((session_id, mid) for mid in existing))
         conn.execute(
             "UPDATE sessions SET updated_at = ?, cut_off = ? WHERE id = ?",
             (now, 1 if cut_off else 0, session_id),
@@ -145,6 +162,7 @@ def save_messages(session_id, messages, cut_off=False, first_user_text=""):
                 "UPDATE sessions SET title = ? WHERE id = ? AND (title = '' OR title = '新会话')",
                 (_title_from(first_user_text), session_id),
             )
+    return ids
 
 
 def touch(session_id):
@@ -184,7 +202,7 @@ def display(messages, with_ids=False):
         if not text:
             continue
         if role == "user":
-            if text.startswith("[系统自动附加图片]"):
+            if text.startswith(("[系统自动附加图片]", "【之前聊过的内容已经压成摘要了，接着聊就好】")):
                 continue
             marker = text.find("【上一轮中断检查点】")
             if marker >= 0:
@@ -193,5 +211,11 @@ def display(messages, with_ids=False):
             item = {"role": role, "text": text}
             if with_ids and message.get("_msg_id") is not None:
                 item["id"] = int(message["_msg_id"])
+                if role == 'user' and message.get('_reply'):
+                    item['reply'] = message['_reply']
+                if role == 'assistant' and message.get('_memory_refs'):
+                    item['memory_count'] = len(message['_memory_refs'])
+                if role == 'assistant' and message.get('_await_user'):
+                    item['await_user'] = message['_await_user']
             items.append(item)
     return items

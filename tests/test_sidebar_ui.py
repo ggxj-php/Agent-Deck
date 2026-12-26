@@ -866,7 +866,10 @@ def test_sidebar_css_scoped_and_assets_versioned():
 
     html = INDEX_HTML.read_text(encoding="utf-8")
     assert f"/static/sidebar.css?v={ASSET_VERSION}" in html
-    assert html.count('/static/app.js?v=20261226-interrupt') == 2
+    preload = re.findall(r'<link rel="preload" href="/static/app\.js\?v=([^"\s]+)"', html)
+    script = re.findall(r'<script src="/static/app\.js\?v=([^"\s]+)"', html)
+    assert len(preload) == 1 and script == preload
+    assert script[0] != '20261226-interrupt'
     order = [
         html.find("/static/style.css?v="),
         html.find("/static/memory.css?v="),

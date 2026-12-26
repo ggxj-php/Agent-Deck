@@ -37,7 +37,8 @@ def _original(payload: str) -> str | None:
         return None
     if not isinstance(item, dict) or item.get("role") != "user":
         return None
-    if item.keys() - {"role", "content", "internal"} or item.get("internal", False) is not False:
+    # 引用文字单独存放，只提取本人的新正文，不提取分支复制的历史。
+    if item.keys() - {"role", "content", "internal", "_reply"} or item.get("internal", False) is not False:
         return None
     text = item.get("content")
     if not isinstance(text, str) or len(text) > memory.MAX_SOURCE or not text.strip():
@@ -56,7 +57,7 @@ def page(
     if type(until) not in (int, float) or not math.isfinite(until) or until <= 0:
         raise ValueError("历史授权时间无效")
     start = until - days * 86400 if days else 0
-    # store.save_messages 整段重写会更换 id，续页只能用时间、会话和序号。
+    # 沿用原有的时间、会话和序号游标，兼容升级前已经开始的扫描。
     # 即使传入更早的游标，账号和授权时间仍由独立条件限制。
     after = cursor if cursor is not None else [start, "", -1]
     if not isinstance(after, list) or len(after) != 3:

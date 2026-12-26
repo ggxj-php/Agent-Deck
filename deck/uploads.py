@@ -781,6 +781,7 @@ def marker_text(refs, summaries=None, notes=None):
     lines = []
     for ref in refs or []:
         summary = summaries.get(ref["id"]) or "（没生成摘要）"
+        summary = ' '.join(summary.splitlines()).replace('[', '［').replace(']', '］')
         lines.append(f"[图片 #{ref['id']} {ref['path']}：{summary}]")
     if notes:
         lines.append("（有图片没能收下：" + "；".join(notes) + "）")

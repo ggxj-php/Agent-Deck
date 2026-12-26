@@ -167,6 +167,11 @@ let gitApprovalAgain = false;   // 拉取途中又有触发：结束后补拉一
 /* 历史分页：只影响聊天区展示，不影响服务端模型上下文。 */
 const HISTORY_PAGE_SIZE = 30;
 let historyCursor = 0;
+let historyNewest = 0;
+let historyHasNewer = false;
+let historyNewerEl = null;
+let historyEpoch = 0;
+let sessionRequest = 0;
 let historyTodoEl = null;
 let historyHasMore = false;
 let historyLoading = false;
@@ -253,6 +258,70 @@ const el = (tag, cls) => {
   if (cls) node.className = cls;
   return node;
 };
+
+const conversation = window.createConversation?.({
+  sessionId: () => sessionId,
+  refreshSessions: loadSessions,
+  jump: (sid, mid) => switchSession(sid, mid),
+  branch: async ({ id }) => {
+    const source = sessionId;
+    const request = sessionRequest;
+    await loadSessions();
+    if (sessionId !== source || sessionRequest !== request) return false;
+    return switchSession(id);
+  },
+  isBusy: () => busy,
+  closeSidebar,
+});
+
+const chatQueue = window.createChatQueue?.({
+  isBusy: () => busy,
+  draft: () => ({
+    message: inputEl.value.trim(),
+    thinking: thinkingOn(),
+    turn_id: activeReply?.turnId,
+    ...replyDraft().fields,
+  }),
+  accepted: (draft) => {
+    if (inputEl.value.trim() === draft.message) {
+      inputEl.value = '';
+      autosize();
+    }
+    clearSentReply(draft);
+  },
+  refreshControls: refreshSendAction,
+  observe: observeQueue,
+});
+
+function describeMessage(row, item) {
+  if (item.id) row.dataset.messageId = item.id;
+  conversation?.message(row, item);
+}
+
+// 仅提交引用坐标和选段。预览只用于自己的气泡，不作为原文交给服务端。
+function replyDraft() {
+  const { reply_to, reply_turn_id, reply_segment, quote } = conversation?.payload() || {};
+  const fields = {};
+  if (reply_to) fields.reply_to = reply_to;
+  else if (reply_turn_id) {
+    fields.reply_turn_id = reply_turn_id;
+    if (Number.isSafeInteger(reply_segment)) fields.reply_segment = reply_segment;
+  }
+  if (quote) fields.quote = quote;
+  return { fields, preview: conversation?.preview() };
+}
+
+function clearSentReply(fields) {
+  const current = conversation?.payload();
+  if (!current) return;
+  const ids = savedStreamIds.get(fields.reply_turn_id);
+  if ((fields.reply_to && fields.reply_to === current.reply_to && fields.quote === current.quote)
+      || (fields.reply_turn_id && fields.quote === current.quote &&
+          ((fields.reply_turn_id === current.reply_turn_id && fields.reply_segment === current.reply_segment) ||
+            (current.reply_to && current.reply_to === ids?.[fields.reply_segment ?? 0])))) {
+    conversation.clear();
+  }
+}
 
 /* ---------------- 数学式子美化 ---------------- */
 
@@ -982,7 +1051,7 @@ toBottomEl.addEventListener('click', () => {
 
 /* 后端会在用户消息里塞 [附件 #id uploads/xxx（名字，大小KB）：…] 标记，
    聊天记录里把它变成一排文件卡片，并把标记文本从显示内容里去掉。 */
-const ATTACH_MARK_RE = /\[附件 #([0-9a-f]+) uploads\/([^\s（]+)（([^，]*)，(\d+)KB）：[^\]]*\]/g;
+const ATTACH_MARK_RE = /\[附件 #([0-9a-f]+) uploads\/([^\s（]+)（([^\r\n]*)，(\d+)KB）：(?:[^\r\n]*\](?=[ \t]*$)|[^\]\r\n]*\])/gim;
 
 function splitAttachments(text) {
   const files = [];
@@ -1078,7 +1147,7 @@ function userActions(payload) {
 
 /* 重新发送：原样再发一遍（文字 / 图片 / 附件），不动输入框里正在写的东西。 */
 function resendUser(payload) {
-  if (busy) {
+  if (busy || chatQueue?.adding) {
     statusEl.textContent = t('resendBusy');
     return;
   }
@@ -1091,7 +1160,7 @@ function resendUser(payload) {
 
 /* 历史里的用户消息长这样：「我发了两张图\n\n[图片 #abc123 uploads/abc123.jpg：摘要]」
    把标记抠出来换成缩略图，剩下的当正文；助手的正文里夹着 [sticker:mood]，按位置拆开。 */
-const HISTORY_IMG_MARK = /\[图片 #([0-9a-f]{6,32})[^\]]*\]/g;
+const HISTORY_IMG_MARK = /\[图片 #([0-9a-f]{6,32})(?:[ \t]+uploads\/[^\r\n]*\](?=[ \t]*$)|[^\]\r\n]*\])/gim;
 
 /* 产物标记：后端在 assistant 正文里留的 [[artifact:16位id|标题]] */
 const ARTIFACT_MARK = /\[\[artifact:([0-9a-f]{16})\|([^\]\n]*?)(?:\|([^\]\n]*))?\]\]/g;
@@ -1124,18 +1193,17 @@ function _isInternalHistoryItem(item) {
 }
 
 function renderHistory(items, parent = messagesEl, opts = {}) {
-  // 先合并：工具循环在库里会留好几条连续的 assistant，
-  // 不合并的话刷新后一条回复会被切成好几个气泡
+  // 只合并旧接口中没有编号的连续助手消息。可定位消息必须各自保留原文和编号。
   const blocks = [];
   (items || []).forEach((item) => {
     if (_isInternalHistoryItem(item)) return;
     const role = item.role === 'user' ? 'user' : 'assistant';
     const text = role === 'user' ? _cleanHistoryUserText(item.text) : String(item.text || '');
     const last = blocks[blocks.length - 1];
-    if (role === 'assistant' && last && last.role === 'assistant') {
+    if (!item.id && !last?.id && role === 'assistant' && last?.role === 'assistant') {
       last.text += (last.text ? '\n' : '') + text;
     } else {
-      blocks.push({ role, text });
+      blocks.push({ ...item, role, text });
     }
   });
 
@@ -1143,19 +1211,21 @@ function renderHistory(items, parent = messagesEl, opts = {}) {
   blocks.forEach((block) => {
     if (block.role === 'user') {
       const ids = [];
-      const re = new RegExp(HISTORY_IMG_MARK.source, 'g');
+      const re = new RegExp(HISTORY_IMG_MARK);
       let hit;
       while ((hit = re.exec(block.text)) !== null) ids.push(hit[1]);
       let body = block.text.replace(HISTORY_IMG_MARK, '').trim();
       const parsed = splitAttachments(body);
       body = parsed.clean;
-      addUser(body || (ids.length || parsed.files.length ? '' : '（空消息）'),
+      const row = addUser(body || (ids.length || parsed.files.length ? '' : '（空消息）'),
               ids.map((id) => `/api/uploads/${id}`),
               parsed.files,
               body, parent, scroll);   // 第 4 个参数是「复制 / 重发」用的正文，别把「（空消息）」这种占位符带上
+      if (block.id) describeMessage(row, { ...block, text: body });
       return;
     }
-    renderAssistantBlock(block.text, parent, scroll);
+    const row = renderAssistantBlock(block.text, parent, scroll);
+    if (block.id) describeMessage(row, block);
   });
   if (parent === messagesEl) updateEmptyHero(blocks.length > 0);
 }
@@ -1179,6 +1249,7 @@ function renderAssistantBlock(text, parent = messagesEl, scroll = true) {
   // 历史消息里也可能残留“画完图又接着写正文”的中间位置标记：渲染完统一把交付图沉到底部
   const deliverables = Array.from(turn.bubble.querySelectorAll('.artifact.deliverable'));
   deliverables.forEach((node) => turn.bubble.appendChild(node));
+  return turn.row;
 }
 
 /* 段内：正文 + 表情包标记 */
@@ -1684,7 +1755,7 @@ function finishTodo(turn) {
 function removeArtifactCard(turn, event) {
   const id = String(event.id || '').replace(/[^0-9a-f]/gi, '');
   if (!id) return;
-  [turn.bubble, turn.process && turn.process.body].forEach((root) => {
+  [turn.bubble, ...(turn.segments || []).map(({ row }) => row)].forEach((root) => {
     if (!root || !root.querySelectorAll) return;
     root.querySelectorAll('.artifact').forEach((card) => {
       if (card.dataset && card.dataset.artifactId === id) card.remove();
@@ -1870,10 +1941,10 @@ function addContinueAction(turn) {
   btn.type = 'button';
   btn.textContent = t('continueBtn');
   btn.addEventListener('click', () => {
-    if (busy) return;
+    if (busy || chatQueue?.adding) return;
     btn.disabled = true;
     row.remove();
-    send('继续');
+    send('继续', [], { files: [], keepDraft: true });
   });
   row.appendChild(btn);
   turn.bubble.appendChild(row);
@@ -1910,22 +1981,28 @@ function prettyArgs(raw) {
 
 async function ensureSession(force) {
   if (!force && sessionId) return sessionId;
+  const request = ++sessionRequest;
   // 服务正在重启的那几秒 nginx 会回 502/503/504，等 1.5 秒重试一次，
   // 不然用户点「新会话」正好撞上重启就会莫名其妙失败一次。
   for (let attempt = 0; attempt < 2; attempt += 1) {
+    if (request !== sessionRequest) return null;
     const resp = await fetch('/api/sessions', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'X-Client-Capabilities': 'interactive' },
       body: '{}',
     });
+    if (request !== sessionRequest) return null;
     if (resp.ok) {
       const data = await resp.json();
+      if (request !== sessionRequest) return null;
       if (!data || !data.session || !data.session.id) {
         throw new Error('服务返回的会话 id 不对');
       }
       sessionId = data.session.id;
+      sessionStorage.setItem(STORAGE_KEY, sessionId);
+      chatQueue?.open(sessionId);
       await loadSessions();
-      return sessionId;
+      return request === sessionRequest ? sessionId : null;
     }
     if ([502, 503, 504].includes(resp.status) && attempt === 0) {
       statusEl.textContent = t('restarting');
@@ -2025,7 +2102,7 @@ function renderSessionList() {
       sessions = sessions.filter((row) => row.id !== item.id);
       renderSessionList();
       await loadSessions();          // 跟服务端对齐；失败也不影响上面的本地摘除
-      if (!wasCurrent) {
+      if (!wasCurrent || sessionId !== item.id) {
         // 删的不是当前会话：列表刷新一下就行
         closeSidebar();
         return;
@@ -2040,10 +2117,10 @@ function renderSessionList() {
         }
       }
       // 一条都不剩了：这时才需要新建一个
-      sessionId = null;
+      leaveSession();
       messagesEl.innerHTML = '';
       try {
-        await ensureSession();
+        if (!await ensureSession()) return;
         welcome();
       } catch (err) {
         statusEl.textContent = t('createSessionFailed', { reason: (err && err.message) || t('unknownReason') });
@@ -2055,98 +2132,208 @@ function renderSessionList() {
   });
 }
 
-/* 刷新页面 / 切回某个会话时：如果这一轮还在后台跑，把直播流接回来。
-   历史里至少存着用户那句（开始处理时就落库了），不会一片空白。 */
-let attachingLive = null;
-async function maybeAttachLive(id) {
-  if (!id || busy || attachingLive === id) return;
-  attachingLive = id;
-  try {
-    const resp = await fetch(`/api/chat/live?session_id=${encodeURIComponent(id)}`, { cache: 'no-store' });
-    if (!resp.ok) return;
-    const info = await resp.json();
-    if (!info || !info.running || busy || sessionId !== id) return;
-    const turn = addAgent();
-    showLoading(turn, '后台还在生成，正在接回…');
-    const progress = beginReply(turn);
-    progress.cancelled = info.cancelled;
-    try {
-      const stream = await fetch(`/api/chat/live/stream?session_id=${encodeURIComponent(id)}&since=0`, { cache: 'no-store' });
-      if (stream.ok && stream.body) {
-        bindStream(progress, id, stream, info.turn_id);
-        await readSSE(stream.body, (ev) => handleEvent(turn, ev), progress);
-      }
-    } catch (err) {
-      noticeBubble(turn, '这条回复没接回来，请刷新查看进度。');
-    }
-    await finishTurnCleanup(turn);
-  } catch (err) {
-    /* 探测失败不影响正常聊天 */
-  } finally {
-    if (attachingLive === id) attachingLive = null;
+// 队列由服务端推进。换轮后先以历史补齐漏掉的消息，再为下一轮单独创建气泡。
+const savedStreamIds = new Map();
+let lastTurnId = '';
+let liveProbe = null;
+let syncingHistory = null;
+let retryHistory = false;
+
+function observeQueue(id, state, previous) {
+  if (busy || sessionId !== id || historyHasNewer || liveProbe || syncingHistory) return;
+  if (retryHistory || (state.turn_id && state.turn_id !== lastTurnId && (previous || state.running || lastTurnId))) {
+    reconcileHistory(id, state.turn_id);
+  } else if (!state.turn_id && previous?.items.length && !state.items.length && !state.paused) {
+    reconcileHistory(id);
   }
+}
+
+async function reconcileHistory(id, expected = '', retries = 2) {
+  if (!id || busy || sessionId !== id || historyHasNewer || syncingHistory) return;
+  const request = sessionRequest;
+  const token = {};
+  syncingHistory = token;
+  try {
+    const data = await fetchHistoryPage(id);
+    if (request !== sessionRequest || sessionId !== id || busy || syncingHistory !== token) return;
+    if (!Array.isArray(data?.history)) {
+      retryHistory = true;
+      statusEl.textContent = '未能同步最新消息，请刷新查看';
+      return;
+    }
+    applyHistorySession(id, data, 0, { expected, retries });
+  } finally {
+    if (syncingHistory === token) syncingHistory = null;
+  }
+}
+
+function streamUrl(id, since, turnId) {
+  const params = new URLSearchParams({ session_id: id, since, turn_id: turnId });
+  return `/api/chat/live/stream?${params}`;
+}
+
+function messageById(id) {
+  return Number.isSafeInteger(id) && id > 0
+    ? messagesEl.querySelector(`.msg[data-message-id="${id}"]`) : null;
+}
+
+async function maybeAttachLive(id, tail, { expected, retries = 2 } = {}) {
+  if (!id || busy || historyHasNewer || liveProbe?.id === id) return;
+  const probe = { id };
+  liveProbe = probe;
+  let info;
+  try {
+    const resp = await fetch(`/api/chat/live?session_id=${encodeURIComponent(id)}`, {
+      cache: 'no-store', signal: AbortSignal.timeout(15000),
+    });
+    if (!resp.ok) throw new Error();
+    info = await resp.json();
+    if (probe !== liveProbe || busy || sessionId !== id) return;
+  } catch (err) {
+    if (probe === liveProbe) retryHistory = true;
+    return;
+  } finally {
+    if (liveProbe === probe) liveProbe = null;
+  }
+  // 首次进入也可能在历史请求和探活之间换轮。若连新提问都没读到，先补齐上一轮。
+  const userRow = messageById(info?.user_id);
+  const missingUser = !userRow && (info?.user_id || (info?.running && info.user_id === null));
+  if ((expected && info?.turn_id && expected !== info.turn_id) ||
+      (!expected && retries > 0 && missingUser) ||
+      (!info?.running && info?.assistant_id && !messageById(info.assistant_id))) {
+    retryHistory = true;
+    if (retries > 0) await reconcileHistory(id, info.turn_id, retries - 1);
+    return;
+  }
+  lastTurnId = info?.turn_id || '';
+  retryHistory = false;
+  if (!info?.running || !info.turn_id) {
+    if (tail?.await_user && !info?.running) {
+      const bubble = messageById(tail.id)?.querySelector('.bubble');
+      if (bubble && !bubble.querySelector('.ask-card')) {
+        showAskCard({ el: bubble }, tail.await_user, true);
+      }
+    }
+    return;
+  }
+  if (messageById(info.assistant_id)) return;
+  const user = { id: info.user_id, role: 'user', text: info.message || '', reply: info.reply };
+  const row = userRow || (user.text || user.id ? addUser(user.text, [], []) : null);
+  if (!userRow && row && user.id) describeMessage(row, user);
+  const turn = addAgent();
+  turn.userRow = row;
+  turn.user = user;
+  showLoading(turn, '后台还在生成，正在接回…');
+  const progress = beginReply(turn);
+  progress.attaching = true;
+  progress.cancelled = info.cancelled;
+  try {
+    await readReplyStream(id, progress, (ev) => handleEvent(turn, ev), null, info.turn_id);
+  } catch (err) {
+    if (progress.started) await recoverReply(progress, err);
+    else {
+      retryHistory = true;
+      noticeBubble(turn, err.message || '这条回复没接回来，请刷新查看进度。');
+    }
+  } finally {
+    if (pendingTurn?.turn !== turn) await finishTurnCleanup(turn);
+  }
+}
+
+function leaveSession() {
+  sessionRequest += 1;
+  sessionId = null;
+  sessionStorage.removeItem(STORAGE_KEY);
+  resetHistoryPager();
+  savedStreamIds.clear();
+  lastTurnId = '';
+  conversation?.reset();
+  chatQueue?.open(null);
+  _clearGitApprovals();
 }
 
 function resetHistoryPager() {
+  historyEpoch += 1;
+  liveProbe = null;
+  syncingHistory = null;
+  retryHistory = false;
   historyCursor = 0;
+  historyNewest = 0;
   historyHasMore = false;
+  historyHasNewer = false;
   historyLoading = false;
-  if (historyMoreEl) {
-    historyMoreEl.remove();
-    historyMoreEl = null;
-  }
+  historyMoreEl?.remove();
+  historyNewerEl?.remove();
+  historyMoreEl = historyNewerEl = null;
 }
 
 function renderHistoryMore() {
-  if (historyMoreEl) {
-    historyMoreEl.remove();
-    historyMoreEl = null;
+  historyMoreEl?.remove();
+  historyNewerEl?.remove();
+  historyMoreEl = historyNewerEl = null;
+  if (!sessionId) return;
+  function pageButton(newer) {
+    const btn = el('button', 'history-more');
+    btn.type = 'button';
+    btn.textContent = newer ? '加载更新' : '加载更早';
+    btn.addEventListener('click', () => loadHistoryDirection(newer));
+    return btn;
   }
-  if (!historyHasMore || !sessionId) return;
-  const btn = el('button', 'history-more');
-  btn.type = 'button';
-  btn.textContent = '加载更早';
-  btn.addEventListener('click', loadOlderHistory);
-  messagesEl.insertBefore(btn, messagesEl.firstChild);
-  historyMoreEl = btn;
+  if (historyHasMore && historyCursor) {
+    historyMoreEl = pageButton(false);
+    messagesEl.prepend(historyMoreEl);
+  }
+  if (historyHasNewer && historyNewest) {
+    historyNewerEl = pageButton(true);
+    messagesEl.append(historyNewerEl);
+  }
 }
 
-async function loadOlderHistory() {
-  if (!sessionId || !historyCursor || historyLoading || !historyHasMore) return;
+async function loadHistoryDirection(newer) {
+  const cursor = newer ? historyNewest : historyCursor;
+  if (!sessionId || !cursor || historyLoading) return;
+  const epoch = historyEpoch;
+  const id = sessionId;
   historyLoading = true;
-  if (historyMoreEl) {
-    historyMoreEl.disabled = true;
-    historyMoreEl.textContent = '加载中…';
-  }
+  if (historyMoreEl) historyMoreEl.disabled = true;
+  if (historyNewerEl) historyNewerEl.disabled = true;
+  (newer ? historyNewerEl : historyMoreEl).textContent = '加载中…';
   try {
-    const resp = await fetch(
-      `/api/sessions/${sessionId}/messages?limit=${HISTORY_PAGE_SIZE}&before=${historyCursor}`,
-      { cache: 'no-store' });
-    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-    const data = await resp.json();
-    const items = (data && data.history) || [];
-    const holder = document.createElement('div');
-    renderHistory(items, holder, { scroll: false });
-    const beforeHeight = messagesEl.scrollHeight;
-    const anchor = historyMoreEl ? historyMoreEl.nextSibling : messagesEl.firstChild;
-    while (holder.firstChild) messagesEl.insertBefore(holder.firstChild, anchor);
-    messagesEl.scrollTop += messagesEl.scrollHeight - beforeHeight;
-    historyCursor = data.oldest_id || historyCursor;
-    historyHasMore = !!data.has_more;
-  } catch (err) {
-    statusEl.textContent = `加载更早失败：${(err && err.message) || '未知错误'}`;
+    const data = await fetchHistoryPage(id, cursor, newer);
+    if (epoch !== historyEpoch || id !== sessionId) return;
+    if (!data) {
+      statusEl.textContent = '加载历史消息失败，请重试';
+      return;
+    }
+    const holder = document.createDocumentFragment();
+    renderHistory(data.history, holder, { scroll: false });
+    if (newer) {
+      historyNewerEl.before(holder);
+      historyNewest = data.newest_id || historyNewest;
+      historyHasNewer = !!data.has_newer;
+      if (!historyHasNewer) maybeAttachLive(id, data.history?.at(-1));
+    } else {
+      const beforeHeight = messagesEl.scrollHeight;
+      historyMoreEl.after(holder);
+      messagesEl.scrollTop += messagesEl.scrollHeight - beforeHeight;
+      historyCursor = data.oldest_id || historyCursor;
+      historyHasMore = !!data.has_more;
+    }
   } finally {
-    historyLoading = false;
-    renderHistoryMore();
+    if (epoch === historyEpoch) {
+      historyLoading = false;
+      renderHistoryMore();
+      updateToBottom();
+    }
   }
 }
 
-async function fetchHistoryPage(id, before = 0) {
+async function fetchHistoryPage(id, cursor = 0, newer = false) {
   try {
-    const q = before
-      ? `?limit=${HISTORY_PAGE_SIZE}&before=${before}&with_context=0`
+    const q = cursor
+      ? `?limit=${HISTORY_PAGE_SIZE}&${newer ? 'after' : 'before'}=${cursor}&with_context=0`
       : `?limit=${HISTORY_PAGE_SIZE}`;
-    const resp = await fetch(`/api/sessions/${id}/messages${q}`, { cache: 'no-store' });
+    const resp = await fetch(`/api/sessions/${id}/messages${q}`, { cache: 'no-store', signal: AbortSignal.timeout(15000) });
     if (!resp.ok) return null;
     return await resp.json();
   } catch (err) {
@@ -2155,12 +2342,13 @@ async function fetchHistoryPage(id, before = 0) {
 }
 
 async function loadTodoSnapshot(id) {
+  const epoch = historyEpoch;
   try {
     const resp = await fetch(`/api/sessions/${id}/todo`, { cache: 'no-store' });
     if (!resp.ok) return;
     const data = await resp.json();
     const todos = (data && data.todos) || [];
-    if (!todos.length || sessionId !== id) return;
+    if (!todos.length || sessionId !== id || epoch !== historyEpoch) return;
     // 实时流已经画出 Todo 卡时，不要再插历史快照，避免上下各一张
     if (messagesEl.querySelector('.todo-card')) return;
     const card = el('div', 'todo-card');
@@ -2174,16 +2362,36 @@ async function loadTodoSnapshot(id) {
   }
 }
 
-function applyHistorySession(id, data) {
+function locateMessage(mid) {
+  const row = messageById(mid);
+  if (!row) return false;
+  clearInterval(pinTimer);
+  messagesEl.querySelector('.history-target')?.classList.remove('history-target');
+  row.classList.add('history-target');
+  row.scrollIntoView({ block: 'center' });
+  requestAnimationFrame(() => {
+    if (row.isConnected && row.classList.contains('history-target')) row.scrollIntoView({ block: 'center' });
+  });
+  return true;
+}
+
+function applyHistorySession(id, data, anchor = 0, sync = null) {
+  if (id !== sessionId) {
+    conversation?.reset();
+    savedStreamIds.clear();
+    lastTurnId = '';
+  }
   sessionId = id;
   sessionStorage.setItem(STORAGE_KEY, sessionId);
   _clearGitApprovals();       // 切会话先把上一个会话的待确认清掉
   messagesEl.innerHTML = '';
   historyTodoEl = null;
-  loadTodoSnapshot(id);
   resetHistoryPager();
+  loadTodoSnapshot(id);
   historyCursor = data.oldest_id || 0;
   historyHasMore = !!data.has_more;
+  historyNewest = data.newest_id || 0;
+  historyHasNewer = !!data.has_newer;
   const items = (data && data.history) || [];
   if (items.length) {
     renderHistory(items, messagesEl, { scroll: false });
@@ -2193,33 +2401,46 @@ function applyHistorySession(id, data) {
   }
   paintContext(data.context);
   renderSessionList();
-  pinToBottom();            // 切会话后稳稳吸底
+  if (!anchor) pinToBottom();
   statusEl.textContent = onlineText();
-  maybeAttachLive(id);      // 这一轮要是还在后台跑，把直播流接回来
+  if (!sync) chatQueue?.open(id);
+  if (!historyHasNewer) maybeAttachLive(id, items.at(-1), sync || {});
   refreshGitApprovals();    // 重开 / 切回会话都重新拉一次待确认操作
+  return !anchor || locateMessage(anchor);
 }
 
-async function switchSession(id) {
+async function switchSession(id, anchor = 0) {
+  if (anchor && id === sessionId && locateMessage(anchor)) {
+    sessionRequest += 1;
+    closeSidebar();
+    return true;
+  }
   // 助手正在回话的时候切会话会让两段流搅在一起，先拦一下并说明原因
   if (busy) {
     statusEl.textContent = t('busySwitch');
     closeSidebar();
-    return;
+    return false;
   }
   // 就算点的是当前会话也要重画一次：万一页面被某次失败清空了，点一下能救回来
   closeSidebar();
+  const request = ++sessionRequest;
   try {
-    const resp = await fetch(`/api/sessions/${id}/messages?limit=${HISTORY_PAGE_SIZE}`, { cache: 'no-store' });
+    const q = anchor ? `&anchor=${encodeURIComponent(anchor)}` : '';
+    const resp = await fetch(`/api/sessions/${id}/messages?limit=${HISTORY_PAGE_SIZE}${q}`, { cache: 'no-store' });
+    if (busy || request !== sessionRequest) return false;
     if (!resp.ok) {
+      if (anchor && resp.status === 404) {
+        statusEl.textContent = '原消息已失效';
+        return false;
+      }
       if (resp.status === 404) {
         // 这条会话已经没了（别的设备删过 / 本地列表过期）：
         // 从列表里摘掉，别留着它一直 404；当前指向它也一并清掉
         sessions = sessions.filter((row) => row.id !== id);
         renderSessionList();
         if (sessionId === id) {
-          sessionId = null;
-          sessionStorage.removeItem(STORAGE_KEY);
-          _clearGitApprovals();
+          leaveSession();
+          messagesEl.replaceChildren();
         }
         statusEl.textContent = t('sessionGone');
         if (!sessionId) {
@@ -2227,26 +2448,32 @@ async function switchSession(id) {
             await switchSession(sessions[0].id);
           } else {
             try {
-              await ensureSession(true);
+              if (!await ensureSession(true)) return false;
               welcome();
             } catch (err) {
               statusEl.textContent = t('createSessionFailed', { reason: (err && err.message) || t('unknownReason') });
             }
           }
         }
-        return;
+        return false;
       }
       statusEl.textContent = t('switchFailed', { code: resp.status });
-      return;
+      return false;
     }
     const data = await resp.json();
-    if (busy) return;
-    clearImage();
-    applyHistorySession(id, data);
+    if (busy || request !== sessionRequest) return false;
+    if (anchor && !data.history?.some((item) => item.id === anchor)) {
+      statusEl.textContent = '原消息已失效';
+      return false;
+    }
+    if (id !== sessionId) clearImage();
+    const located = applyHistorySession(id, data, anchor);
+    if (!anchor) inputEl.focus();
+    return located;
   } catch (err) {
-    statusEl.textContent = t('switchFailedReason', { reason: (err && err.message) || t('unknownReason') });
+    if (request === sessionRequest) statusEl.textContent = t('switchFailedReason', { reason: (err && err.message) || t('unknownReason') });
+    return false;
   }
-  inputEl.focus();
 }
 
 sideToggleEl.addEventListener('click', openSidebar);
@@ -2255,12 +2482,10 @@ sideNewEl.addEventListener('click', async () => {
   if (busy) return;
   clearImage();
   messagesEl.innerHTML = '';
-  resetHistoryPager();
-  sessionId = null;
-  _clearGitApprovals();
+  leaveSession();
   paintContext(null);
   try {
-    await ensureSession(true);
+    if (!await ensureSession(true)) return;
     welcome();
     loadSessions();
     statusEl.textContent = onlineText();
@@ -3222,14 +3447,19 @@ async function readSSE(body, onEvent, progress, touch) {
       onEvent(event);                  // 渲染异常让它冒出去
     }
   }
+  if (progress.started && !progress.stopped) throw new Error('这条回复断在半路了');
 }
 
 async function streamChat(id, message, onEvent, images, files, progress) {
-  const body = { session_id: id, message, thinking: thinkingOn() };
+  const body = { session_id: id, message, thinking: thinkingOn(), ...progress.draft?.fields };
   if (progress.afterTurnId) body.after_turn_id = progress.afterTurnId;
   if (images && images.length) body.images = images;
   if (files && files.length) body.files = files;
+  await readReplyStream(id, progress, onEvent, body);
+}
 
+// 首次发送、挂接后台任务和断线续订都按最近一块 SSE 数据判断连接是否仍有响应。
+async function readReplyStream(id, progress, onEvent, body, expectedId) {
   const controller = new AbortController();
   let stalled = false;
   let last = Date.now();
@@ -3242,19 +3472,24 @@ async function streamChat(id, message, onEvent, images, files, progress) {
   }, 3000);
 
   try {
-    const resp = await fetch('/api/chat', {
+    const url = expectedId ? streamUrl(id, progress.since, expectedId) : '/api/chat';
+    const resp = await fetch(url, expectedId ? { cache: 'no-store', signal: controller.signal } : {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(body),
       signal: controller.signal,
     });
     if (!resp.ok || !resp.body) {
+      if (expectedId) {
+        progress.reconcile = resp.status === 404 || resp.status === 409;
+        throw new Error('这条回复没接回来，请刷新查看进度。');
+      }
       // 409「上一条还在回」这种带上服务端的说明，别只显示状态码
       let detail = '';
       try { detail = (await resp.json()).detail || ''; } catch (err) { /* 不是 JSON 就算了 */ }
       throw new Error(detail || `服务返回 ${resp.status}`);
     }
-    bindStream(progress, id, resp);
+    bindStream(progress, id, resp, expectedId);
     await readSSE(resp.body, onEvent, progress, () => { last = Date.now(); });
   } catch (err) {
     if (stalled) throw new Error('这条回复断在半路了（网络波动）');
@@ -3266,6 +3501,19 @@ async function streamChat(id, message, onEvent, images, files, progress) {
 
 /* 挂起的这一轮：{sessionId, progress, onEvent, turn} */
 let pendingTurn = null;
+
+async function recoverReply(progress, error) {
+  const { id, turn } = progress;
+  abandonInterrupt(progress);
+  pendingTurn = { sessionId: id, progress, onEvent: (event) => handleEvent(turn, event), turn };
+  statusEl.textContent = '网络断了，后台仍在继续生成，回到页面会自动接上…';
+  const result = await resumePendingTurn();
+  if (result.state === 'failed') {
+    pendingTurn = null;
+    retryHistory = true;
+    errorBubble(turn, error.message || String(error), true);
+  }
+}
 
 /* 把挂起的那一轮接回来。返回 {state, turn}：
    done    = 已经接完（调用方负责收尾清理）
@@ -3283,19 +3531,12 @@ async function resumePendingTurn() {
 }
 
 async function reconnectStream(job) {
-  let resp;
-  try {
-    resp = await fetch(`/api/chat/live/stream?session_id=${encodeURIComponent(job.sessionId)}&since=${job.progress.since}`, { cache: 'no-store' });
-  } catch (err) {
-    if (document.visibilityState === 'visible' && navigator.onLine !== false) {
-      return { state: 'failed' };
-    }
-    return { state: 'deferred' };
+  if (!job.progress.turnId || sessionId !== job.sessionId) {
+    job.progress.reconcile = true;
+    return { state: 'failed' };
   }
-  if (!resp.ok || !resp.body || sessionId !== job.sessionId) return { state: 'failed' };
   try {
-    bindStream(job.progress, job.sessionId, resp, job.progress.turnId);
-    await readSSE(resp.body, job.onEvent, job.progress);
+    await readReplyStream(job.sessionId, job.progress, job.onEvent, null, job.progress.turnId);
   } catch (err) {
     abandonInterrupt(job.progress);
     if (document.visibilityState === 'visible' && navigator.onLine !== false) {
@@ -3307,24 +3548,89 @@ async function reconnectStream(job) {
   return { state: 'done', turn: job.turn };
 }
 
+function bindMessageIds(turn, event) {
+  if (!turn.item || (event.turn_id && event.turn_id !== turn.item.turn_id)) return;
+  if (turn.user && event.user_id && turn.user.id !== event.user_id) {
+    const existing = messageById(event.user_id);
+    turn.user.id = event.user_id;
+    if (existing && existing !== turn.userRow) {
+      turn.userRow?.remove();
+      turn.userRow = existing;
+    } else if (turn.userRow) {
+      describeMessage(turn.userRow, turn.user);
+    } else {
+      // 探活可能早于用户消息首次入库，此时连正文也拿不到。等保存后再从历史补齐。
+      turn.needsHistory = true;
+    }
+  }
+  if (event.assistant_id) {
+    const ids = event.assistant_ids?.length ? event.assistant_ids : [event.assistant_id];
+    const segments = [...(turn.segments || []), { row: turn.row, item: turn.item }];
+    if (ids.length !== segments.length || ids.at(-1) !== event.assistant_id) {
+      // 若旧服务的流缺少分段信息，由历史恢复准确的引用目标，不能猜测段号。
+      turn.needsHistory = true;
+      return;
+    }
+    savedStreamIds.set(turn.item.turn_id, ids);
+    segments.forEach(({ row, item }, index) => {
+      item.id = ids[index];
+      // 长回复可能只在历史第一页留下末几段，看不见最初的提问。用保存编号兜底去重。
+      const existing = messageById(item.id);
+      if (existing && existing !== row && existing.matches('.agent')) existing.remove();
+      item.memory_count = item.id === event.assistant_id ? event.memory_count : 0;
+      describeMessage(row, item);
+    });
+  }
+}
+
+// 工具可能连续执行，也可能被停止。直到出现新的可见回答才开始下一条消息。
+function startAnswerSegment(turn) {
+  if (!turn.item || !turn.splitAnswer) return;
+  turn.splitAnswer = false;
+  if (!turn.item.text.trim()) return;
+  settleThinking(turn);
+  flushQueuedStickers(turn, true);
+  collapseProcess(turn);
+  turn.segments ||= [];
+  turn.segments.push({ row: turn.row, item: turn.item });
+  const { row, bubble } = addAgent();
+  turn.row = row;
+  turn.bubble = bubble;
+  turn.process = turn.content = null;
+  turn.item = { role: 'assistant', text: '', turn_id: turn.item.turn_id, segment: turn.segments.length };
+}
+
 function handleEvent(turn, event) {
   // 有正文 / 思考 / 工具 / 产物任何一样就撤掉占位；
   // 但单纯的「表情包」事件不算：模型常先甩一张图再去跑十几秒的工具，
   // 这时候占位留着（还带秒数）比空气泡更像在干活。
-  if (turn.loading && event.type !== 'sticker') clearLoading(turn);
+  if (turn.loading && event.type !== 'sticker' && event.type !== 'message_ids') clearLoading(turn);
   switch (event.type) {
+    case 'message_ids':
+      bindMessageIds(turn, event);
+      break;
     case 'thinking':
       thinkingChunk(turn, event.text);
       break;
     case 'content':
+      if (event.text) startAnswerSegment(turn);
       contentChunk(turn, event.text);
+      if (turn.item && event.text) {
+        const first = !turn.item.text;
+        turn.item.text += event.text;
+        if (first) describeMessage(turn.row, turn.item);
+      }
       break;
     case 'tool_pending':
       if (event.name === 'delegate_fish') { showLoading(turn, '正在分配小鱼任务…'); break; }
       // 模型正在生成工具参数（画图那一大段 HTML 可能要十几秒）：先显示进度
       showLoading(turn, `正在准备 ${event.name}…`);
       break;
+    case 'answer_break':
+      turn.splitAnswer = true;
+      break;
     case 'tool_start':
+      turn.splitAnswer = true;
       if (event.name === 'delegate_fish') break;
       // send_sticker 不用画工具卡片，紧接着的 sticker 事件就是它的样子
       if (event.name !== 'send_sticker') toolStart(turn, event.name, event.arguments);
@@ -3356,6 +3662,12 @@ function handleEvent(turn, event) {
       upsertTodo(turn, event);
       break;
     case 'await_user':
+      if (turn.item && event.question) {
+        turn.splitAnswer = true;
+        startAnswerSegment(turn);
+        turn.item.text = event.question;
+        describeMessage(turn.row, turn.item);
+      }
       showAskCard(turn, event);
       break;
     case 'notice':
@@ -3397,11 +3709,13 @@ function handleEvent(turn, event) {
 }
 
 /* ---------- ask_user：服务端让用户拍板时弹的选择卡 ---------- */
-function showAskCard(turn, event) {
+function showAskCard(turn, event, restored = false) {
   const box = el('div', 'ask-card');
-  const q = el('div', 'ask-question');
-  q.textContent = event.question || '要我怎么做？';
-  box.appendChild(q);
+  if (!restored) {
+    const q = el('div', 'ask-question');
+    q.textContent = event.question || '要我怎么做？';
+    box.appendChild(q);
+  }
 
   const opts = el('div', 'ask-options');
   const buttons = [];
@@ -3441,7 +3755,7 @@ function showAskCard(turn, event) {
 
   let sent = false;
   function submit(text) {
-    if (sent) return;
+    if (sent || busy || chatQueue?.adding) return;
     sent = true;
     buttons.forEach((b) => { b.disabled = true; });
     if (input) input.disabled = true;
@@ -3449,12 +3763,11 @@ function showAskCard(turn, event) {
     const picked = el('div', 'ask-picked');
     picked.textContent = `已选择：${text}`;
     box.appendChild(picked);
-    send(`我选择：${text}`);
+    send(`我选择：${text}`, [], { files: [], keepDraft: true });
   }
 
-  if (turn.el) turn.el.appendChild(box);
-  else messagesEl.appendChild(box);
-  box.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+  (turn.bubble || turn.el || messagesEl).appendChild(box);
+  if (!restored) box.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
 }
 
 /* ---------------- 回到前台重连 ----------------
@@ -3472,6 +3785,7 @@ async function reachable() {
 
 async function resume() {
   if (document.visibilityState !== 'visible') return;
+  chatQueue?.refresh();
   if (pendingTurn) {
     const result = await resumePendingTurn();
     if (result.state === 'done') {
@@ -3480,6 +3794,7 @@ async function resume() {
       const job = pendingTurn;
       pendingTurn = null;
       if (job) {
+        retryHistory = true;
         errorBubble(job.turn, '网络中断，这条回复没接回来，刷新一下页面看结果', true);
         await finishTurnCleanup(job.turn);
       }
@@ -3515,11 +3830,16 @@ function refreshSendAction() {
   const label = busy ? (pending ? '停止中' : action) : '发送';
   sendEl.textContent = label;
   sendEl.setAttribute('aria-label', label);
-  sendEl.disabled = busy && (!reply?.turnId || reply.id !== sessionId || !!pending || reply.disconnected);
+  const ready = !!reply?.turnId && reply.id === sessionId && !pending && !reply.disconnected && !reply.ended;
+  sendEl.disabled = !!chatQueue?.adding || (busy && !ready);
   inputEl.readOnly = !!reply?.intent || !!(reply?.afterTurnId && !reply.started);
+  chatQueue?.controls(busy && ready && !!inputEl.value.trim() && !pendingImages.length && !pendingFiles.length);
 }
 
 function beginReply(turn, afterTurnId) {
+  sessionRequest += 1;
+  liveProbe = null;
+  retryHistory = false;
   busy = true;
   pickPlusEl.disabled = true;
   activeReply = { turn, since: 0, afterTurnId };
@@ -3531,12 +3851,29 @@ function bindStream(progress, id, resp, expectedId) {
   const turnId = resp.headers.get('X-Turn-Id');
   if ((expectedId && turnId !== expectedId)
       || (progress.afterTurnId && (!turnId || turnId === progress.afterTurnId))) {
+    if (expectedId) progress.reconcile = true;
     resp.body.cancel().catch(() => {});
     throw new Error('无法确认回复编号，请刷新查看');
+  }
+  if (progress.attaching && !progress.started) {
+    // 后台会在工具运行中保存已完成的答复。确认同一轮从头重放后，移除这次提问后面的历史副本。
+    const { userRow, row } = progress.turn;
+    if (userRow?.dataset.messageId) {
+      let node = userRow.nextElementSibling;
+      while (node && node !== row && node.matches('.msg.agent[data-message-id]')) {
+        node.remove();
+        node = userRow.nextElementSibling;
+      }
+    }
   }
   if (progress.afterTurnId && !progress.started) {
     inputEl.value = '';  // 补充拿到成功响应头才清草稿
     autosize();
+  }
+  if (!progress.started && progress.draft) clearSentReply(progress.draft.fields);
+  if (turnId) {
+    lastTurnId = turnId;
+    progress.turn.item ||= { role: 'assistant', text: '', turn_id: turnId, segment: 0 };
   }
   Object.assign(progress, { id, turnId, started: true, disconnected: false });
   refreshSendAction();
@@ -3572,7 +3909,8 @@ function abandonInterrupt(reply) {
 async function interruptReply(text) {
   const reply = activeReply;
   if (!reply?.turnId || reply.id !== sessionId || reply.intent || sendEl.disabled) return;
-  const intent = { text };
+  // 停止确认前就固定引用，保存通知可能把草稿中的轮次编号切换为消息编号。
+  const intent = { text, draft: replyDraft() };
   reply.intent = intent;
   refreshSendAction();
   statusEl.textContent = text ? '正在停止，保存后发送补充…' : '正在停止…';
@@ -3629,15 +3967,31 @@ async function finishTurnCleanup(turn) {
   refreshGitApprovals(); // 回合结束：等确认的 Git 操作可能刚出现
   loadSessions();       // 首句聊完，标题会从「新会话」变成那句话
   if (followup) {
-    return send(followup, [], { files: [], keepDraft: true, sessionId: reply.id, afterTurnId: reply.turnId });
+    return send(followup, [], { files: [], keepDraft: true, sessionId: reply.id, afterTurnId: reply.turnId, draft: intent.draft });
   }
-  inputEl.focus();
+  if (turn.needsHistory || (reply?.reconcile && !reply.attaching)) await reconcileHistory(reply?.id || sessionId);
+  // 挂接失败后等下一次轮询再试，避免服务器持续返回错误时立即循环重连。
+  if (!retryHistory) chatQueue?.refresh();
+  if (!busy && !document.querySelector('dialog[open]') && !document.activeElement?.closest('#chat-queue')) inputEl.focus();
 }
 
 async function send(text, images, options) {
-  if (busy) return;
-  // 「重新发送」不带 options：它自己带附件 id，也不该清掉输入框里正在写的东西
+  if (busy || chatQueue?.adding) return;
   const opts = options || {};
+  const draft = opts.draft || (opts.keepDraft ? null : replyDraft());
+  const chipFiles = opts.files || pendingFiles.slice();
+  // 搜索结果在历史中间时，先回到会话末尾，避免跳过未读消息直接接上新回复。
+  if (historyHasNewer) {
+    const draftText = inputEl.value;
+    const original = sessionId;
+    if (!await switchSession(original) || busy || sessionId !== original) return;
+    const unchanged = (a, b) => a.length === b.length && a.every((entry, i) => entry === b[i]);
+    if (!opts.keepDraft && (inputEl.value !== draftText || !unchanged(images || [], pendingImages) ||
+        !unchanged(chipFiles, pendingFiles) || JSON.stringify(draft) !== JSON.stringify(replyDraft()))) {
+      statusEl.textContent = '草稿已更改，请核对后再发送';
+      return;
+    }
+  }
   if (historyTodoEl) { historyTodoEl.remove(); historyTodoEl = null; }
   if (!opts.keepDraft) {
     inputEl.value = '';
@@ -3647,39 +4001,39 @@ async function send(text, images, options) {
   // 先把待发附件记下来：clearImage() 会把 pendingFiles 清空，
   // 之前就是它抢在组装请求前清掉，导致 agent 永远收不到附件
   // 请求里只带 id；气泡上的文件卡片还得靠 name/size，所以分开传
-  const chipFiles = opts.files ? opts.files : pendingFiles.slice();
   const filesToSend = chipFiles.map((f) => ({ id: f.id }));
   const userRow = addUser(text, images, chipFiles);
   if (!opts.files) clearImage();
 
   const turn = addAgent();
+  turn.userRow = userRow;
+  turn.user = { role: 'user', text, reply: draft?.preview };
+  if (turn.user.reply && draft.fields.reply_turn_id) {
+    // 插嘴请求沿用点击时的轮次号，预览则可跳到刚刚落库的回答。
+    const ids = savedStreamIds.get(draft.fields.reply_turn_id);
+    const id = ids?.[draft.preview.segment ?? 0];
+    turn.user.reply = { ...draft.preview, id };
+  }
   showLoading(turn);            // 首字回来之前先显示「正在想…」
   const progress = beginReply(turn, opts.afterTurnId);
+  progress.draft = draft;
   let id = null;
   try {
     id = opts.sessionId || await ensureSession();
+    if (!id || id !== sessionId) return;
     await streamChat(id, text, (event) => handleEvent(turn, event), images, filesToSend, progress);
   } catch (err) {
     // 只在「请求已经发出去过」时才尝试接回；没发出去（比如 409）就照常报错
     if (id && progress.started) {
-      abandonInterrupt(progress);
-      pendingTurn = {
-        sessionId: id,
-        progress,
-        onEvent: (event) => handleEvent(turn, event),
-        turn,
-      };
-      statusEl.textContent = '网络断了，后台仍在继续生成，回到页面会自动接上…';
-      const result = await resumePendingTurn();
-      if (result.state === 'failed') {
-        pendingTurn = null;
-        errorBubble(turn, err && err.message ? err.message : String(err), true);
-      }
-      // done：交给 finally 收尾；deferred：保持 busy，等回前台再接
+      await recoverReply(progress, err);
     } else if (opts.afterTurnId) {
       userRow.remove();
       errorBubble(turn, `${err.message || err}。补充已保留，请核对会话后再发送。`, false);
     } else {
+      if (draft?.preview && !inputEl.value) {
+        inputEl.value = text;
+        autosize();
+      }
       errorBubble(turn, err && err.message ? err.message : String(err), true);
     }
   } finally {
@@ -3712,6 +4066,7 @@ inputEl.addEventListener('input', refreshSendAction);
 const IMAGE_MAX_BYTES = 10 * 1024 * 1024; // 单张上限 10MB，超了前端直接提示用户
 
 function renderAttachBar() {
+  refreshSendAction();
   attachBarEl.innerHTML = '';
   if (!pendingImages.length && !pendingFiles.length) {
     attachBarEl.hidden = true;
@@ -3916,13 +4271,11 @@ newChatEl.addEventListener('click', async () => {
   if (busy) return;
   clearImage();
   messagesEl.innerHTML = '';
-  resetHistoryPager();
-  sessionId = null;
-  _clearGitApprovals();
+  leaveSession();
   paintContext(null);      // 新会话，占用归零
   updateToBottom();
   try {
-    await ensureSession(true);
+    if (!await ensureSession(true)) return;
     welcome();
     pinToBottom();
     refreshContext();
@@ -4054,7 +4407,7 @@ armLeaveGuard();
       }
     }
     if (!sessionId) {
-      await ensureSession();
+      if (!await ensureSession()) return;
       welcome();
     }
     renderSessionList();

@@ -114,6 +114,22 @@ CREATE TABLE IF NOT EXISTS sessions (
 );
 CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id, updated_at DESC);
 
+CREATE TABLE IF NOT EXISTS chat_queue (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id  TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    user_id     INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    request_id  TEXT NOT NULL,
+    fingerprint BLOB NOT NULL,
+    version     INTEGER NOT NULL DEFAULT 1,
+    interactive INTEGER NOT NULL,
+    active      INTEGER NOT NULL DEFAULT 0,  -- 正在发送，暂不能编辑；重启需用户核对
+    payload     TEXT,  -- 发出或撤回后清空正文，留下请求凭据，断线重试不再创建第二条
+    reason      TEXT NOT NULL DEFAULT '',
+    UNIQUE(session_id, request_id)
+);
+CREATE INDEX IF NOT EXISTS idx_chat_queue_waiting
+    ON chat_queue(session_id, id) WHERE payload IS NOT NULL;
+
 CREATE TABLE IF NOT EXISTS fish_runs (
     id TEXT PRIMARY KEY,
     session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,

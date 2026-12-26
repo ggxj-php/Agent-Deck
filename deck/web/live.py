@@ -13,6 +13,7 @@ import asyncio
 import threading
 import time
 import uuid
+from contextlib import nullcontext
 from typing import AsyncIterator, Callable
 
 HEARTBEAT = 10.0      # 没有新事件时多久发一次注释行（App 的读超时是 90 秒，留足余量）
@@ -33,6 +34,9 @@ class Turn:
         self.error = ""
         self.cancelled = False
         self.stopped_saved = False
+        self.advance_queue = False  # 仅在正常结束且历史最终保存成功后允许推进
+        self.has_queue = False
+        self.queue_item_id = None
         self._sealed = False
         self._chunks: list[str] = []
         self._done = False
@@ -94,6 +98,7 @@ class Hub:
     def __init__(self):
         self._lock = threading.Lock()
         self._turns: dict[str, Turn] = {}
+        self.finishing = nullcontext
 
     def live(self, session_id: str) -> Turn | None:
         """这个会话最近的一轮；跑完超过 KEEP_DONE 就顺手清掉。"""
@@ -120,17 +125,24 @@ class Hub:
                 return None
             turn = Turn(session_id, owner_id)
             self._turns[session_id] = turn
-        threading.Thread(target=self._run, args=(turn, work),
-                         name=f"turn-{turn.id}", daemon=True).start()
+        try:
+            threading.Thread(target=self._run, args=(turn, work),
+                             name=f"turn-{turn.id}", daemon=True).start()
+        except RuntimeError:
+            turn.finish(False, '无法启动回复线程')
+            raise
         return turn
 
     def _run(self, turn: Turn, work: Callable[[Turn], None]) -> None:
         try:
             work(turn)
         except BaseException as exc:          # noqa: BLE001
-            turn.finish(False, f"{type(exc).__name__}: {exc}")
-            return
-        turn.finish(turn.ok, turn.error)
+            ok, error = False, f"{type(exc).__name__}: {exc}"
+        else:
+            ok, error = turn.ok, turn.error
+        # 完成标记及后续排队消息的启动共用会话锁，避免删除或普通发送抢占交接间隙。
+        with self.finishing(turn):
+            turn.finish(ok, error)
 
 
 hub = Hub()

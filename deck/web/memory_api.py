@@ -20,7 +20,7 @@ from fastapi import APIRouter, HTTPException, Path, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, StrictInt
 
-from .. import auth, memory, memory_growth
+from .. import auth, conversation, memory, memory_growth, memory_trace, store
 
 router = APIRouter()
 
@@ -173,6 +173,18 @@ def confirm_growth(req: GrowthConfirm, request: Request):
 
 
 GrowthID = Annotated[int, Path(gt=0, le=9223372036854775807)]
+
+
+@router.get("/api/sessions/{sid}/messages/{mid}/memories")
+def answer_memories(sid: str, mid: GrowthID, request: Request):
+    """只解析本人可见回答的来源，不向客户端暴露内部标识。"""
+    owner = _owner(request)
+    scope = _session_scope(request)
+    msg = conversation.message(owner, sid, mid)
+    if not msg or msg.get("role") != "assistant" or not store.display([msg]):
+        raise HTTPException(status_code=404, detail="找不到这条回答", headers=_NO_STORE)
+    items = memory_trace.current_items(owner, msg.get("_memory_refs"))
+    return _snapshot_response({"items": items}, scope)
 
 
 @router.patch("/api/memory/growth/{item_id}")

@@ -865,6 +865,42 @@ def test_召回只临时注入请求且不污染历史(env, memory_db, monkeypat
     # 临时注入只存在于本次请求：历史里的系统提示原样，没有召回正文
     assert agent.messages[0]["content"] == "系统提示"
     assert "长期记忆" not in json.dumps(agent.messages, ensure_ascii=False)
+    assert len(agent.memory_refs) == 1 and agent.memory_refs[0]['source'] == 'memory'
+    assert agent.memory_refs[0]['tag'] not in json.dumps(llm.calls)
+    assert quote not in json.dumps(agent.memory_refs, ensure_ascii=False)
+
+
+def test_模型额度等待期间关闭记忆不会注入旧数据(env, memory_db, monkeypatch):
+    _enable()
+    quote = '我喜欢喝手冲咖啡'
+    _save(1, quote, quote)
+    agent, llm, _ = _agent(monkeypatch, [{'role': 'assistant', 'content': '好'}] * 2,
+                           memory_source='手冲咖啡')
+    list(agent.ask_stream('手冲咖啡'))
+    assert agent.memory_refs and quote in _system(llm)
+
+    def revoked(*args, **kwargs):
+        memory.set_enabled(1, False)
+        return 0.0
+
+    monkeypatch.setattr(core.ratelimit, 'acquire', revoked)
+    list(agent.ask_stream('再说说手冲咖啡'))
+    assert len(llm.calls) == 2
+    assert quote not in json.dumps(llm.calls[-1], ensure_ascii=False)
+    assert agent.memory_refs == []
+
+
+def test_上游没有响应时不记录来源(env, memory_db, monkeypatch):
+    _enable()
+    _save(1, '我喜欢喝手冲咖啡', '我喜欢喝手冲咖啡')
+    agent, _, _ = _agent(monkeypatch, [], memory_source='手冲咖啡')
+
+    def reject(*args, **kwargs):
+        raise ValueError('请求被拒绝')
+
+    monkeypatch.setattr(core, 'stream_chat', reject)
+    assert any(e['type'] == 'error' for e in agent.ask_stream('手冲咖啡'))
+    assert not agent.memory_refs
 
 
 def test_召回内容按不可信JSON封装(env, memory_db, monkeypatch):

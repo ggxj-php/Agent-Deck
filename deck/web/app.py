@@ -30,13 +30,14 @@ from fastapi.responses import (
     StreamingResponse,
 )
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from .. import (
     auth,
     captcha,
     cleanup,
     context,
+    conversation,
     db,
     email_auth,
     git_approval,
@@ -59,6 +60,7 @@ from ..tools import remote_gateway as gateway_tool
 from ..tools import render as render_tool
 from . import stickers
 from .admin import router as admin_router
+from .chat_queue import bind_queue
 from .content import router as content_router
 from .issues import router as issues_router
 from .live import hub, stream_turn
@@ -326,6 +328,7 @@ def _start_upload_sweeper(interval=300):
 
 async def lifespan(_app):
     db.init()                        # 建表（幂等）
+    chat_queue.recover()
     try:
         # 第一次启动建默认人设（老的 prompt 会迁到 personas/deck/）
         if persona_mod.ensure_default():
@@ -981,6 +984,11 @@ def create_session(req: NewSessionRequest, request: Request):
 @app.delete("/api/sessions/{session_id}")
 def delete_session(session_id: str, request: Request):
     user = _user_of(request)
+    with chat_queue.guard(session_id):
+        return _delete_session(session_id, user)
+
+
+def _delete_session(session_id, user):
     if not store.get(user["id"], session_id):
         raise HTTPException(status_code=404, detail="会话不存在")
     turn = hub.live(session_id)
@@ -1021,9 +1029,39 @@ def rename_session(session_id: str, req: RenameRequest, request: Request):
     return {"ok": True}
 
 
+class SearchRequest(BaseModel):
+    q: str
+    limit: int = 20
+    offset: int = 0
+
+
+@app.post('/api/search')
+def search_history(request: Request, req: SearchRequest):
+    # 关键词可能是私人对话的一部分，不把它写进反向代理和访问日志中的 URL。
+    owner = _user_of(request)['id']
+    q, limit, offset = req.q.strip(), req.limit, req.offset
+    if not 1 <= len(q) <= 100 or not 1 <= limit <= 50 or not 0 <= offset <= 2**53:
+        raise HTTPException(422, '搜索文字限 1 至 100 字，每页最多 50 条')
+    return JSONResponse(conversation.search(owner, q, limit, offset),
+                        headers={'Cache-Control': 'private, no-store'})
+
+
+class BranchRequest(BaseModel):
+    message_id: int
+
+
+@app.post('/api/sessions/{session_id}/branch')
+def branch_session(session_id: str, req: BranchRequest, request: Request):
+    owner = _user_of(request)['id']
+    try:
+        return conversation.branch(owner, session_id, req.message_id)
+    except KeyError as exc:
+        raise HTTPException(404, '会话或消息不存在') from exc
+
+
 @app.get("/api/sessions/{session_id}/messages")
 def session_messages(session_id: str, request: Request, limit: int = 0,
-                     before: int = 0, with_context: bool = True):
+                     before: int = 0, with_context: bool = True, anchor: int = 0, after: int = 0):
     """侧边栏切换会话时，把历史取回来渲染。
 
     limit=0 保留旧行为（一次返回全部），兼容 App / 第三方客户端。
@@ -1039,21 +1077,34 @@ def session_messages(session_id: str, request: Request, limit: int = 0,
         full = [{"role": "system", "content": settings.system_prompt()}] + messages
         usage = context.usage(full, settings.context_limit())
     items = store.display(messages, with_ids=True)
-    has_more = False
-    oldest_id = 0
-    if limit > 0:
-        limit = max(1, min(int(limit), 100))
-        if before > 0:
-            items = [item for item in items if int(item.get("id") or 0) < before]
-        has_more = len(items) > limit
-        items = items[-limit:]
-    if items:
-        oldest_id = int(items[0].get("id") or 0)
+    if sum(bool(i) for i in (anchor, before, after)) > 1 or min(anchor, before, after) < 0:
+        raise HTTPException(422, '一次只能指定一个消息位置')
+    total = len(items)
+    start, end = 0, total
+    if limit > 0 or anchor or after:
+        size = min(limit, 100) if limit > 0 else 30
+        target = anchor or after or before
+        if target:
+            pos = next((i for i, item in enumerate(items) if item['id'] == target), None)
+            if pos is None:
+                raise HTTPException(404, '该消息已不可用，请刷新会话')
+            if anchor:
+                start = max(0, min(pos - size // 2, total - size))
+            elif after:
+                start = pos + 1
+            else:
+                end = pos
+        if not anchor and not after:
+            start = max(0, end - size)
+        end = min(end, start + size)
+        items = items[start:end]
     return {
         "session": {"id": sess["id"], "title": sess["title"]},
         "history": items,                     # 只留用户和助手的正文
-        "has_more": has_more,
-        "oldest_id": oldest_id,
+        "has_more": start > 0,
+        "has_newer": end < total,
+        "oldest_id": items[0]['id'] if items else 0,
+        "newest_id": items[-1]['id'] if items else 0,
         "context": usage,
     }
 
@@ -1326,38 +1377,57 @@ class ChatRequest(BaseModel):
     session_id: str
     message: str = ""
     after_turn_id: str | None = None  # 插嘴仅接在这次中断并保存的回复之后
+    reply_to: int | None = None
+    reply_turn_id: str | None = None
+    reply_segment: int | None = Field(None, strict=True, ge=0, lt=2**63)
+    quote: str | None = None
     image: str | None = None           # 老字段，兼容旧前端（等价于 images 一张）
     images: list[str] | None = None    # 一次可以传多张
     files: list[dict] | None = None    # 上传的附件：[{id: "xxx"}]
     thinking: bool | None = None
 
 
-@app.post("/api/chat")
-def chat(req: ChatRequest, request: Request):
-    """收一条消息，把 agent 的事件流原样转成 SSE 返回。
-
-    这里**不再有常驻的 agent**：每个请求现从库里读历史、建一个 DeckAgent、跑完写回去。
-    """
-    user = _user_of(request)
-    # 自动记忆只收用户本人**这句话的原始文字**：附件标记、断点提示都是服务端拼的，
-    # 必须在它们拼进来之前截下来，否则会被模型当成本人原话存进记忆。
-    memory_source = (req.message or "").strip()
-    try:
-        memory_ticket = memory_growth.ticket(user['id']) if memory_source else None
-    except Exception:
-        memory_ticket = None  # 私有库不可用不阻断聊天
+def _interactive(request: Request):
     # 客户端能力协商：只有声明支持交互的客户端才启用「弹选择框」（ask_user），
     # 老版 App / 第三方客户端继续走纯文本，行为不变。
     ua = (request.headers.get("user-agent") or "")
     cap = (request.headers.get("x-client-capabilities") or "").lower()
     # 现代浏览器都支持选择卡：除了显式声明，浏览器 UA 也直接放行，
     # 免得老缓存页面（没带新请求头）用不了 ask_user。
-    interactive = ("interactive" in cap
-                   or ("mozilla" in ua.lower() and "agentdeck-android" not in ua.lower()))
+    return ("interactive" in cap
+            or ("mozilla" in ua.lower() and "agentdeck-android" not in ua.lower()))
+
+
+@app.post("/api/chat")
+def chat(req: ChatRequest, request: Request):
+    """同一会话统一调度，HTTP 连接只负责订阅这轮回复。"""
+    turn = chat_queue.start(req, _user_of(request), _interactive(request))
+    return StreamingResponse(
+        stream_turn(turn, 0, request),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no", "X-Turn-Id": turn.id},
+    )
+
+
+def _start_chat(req: ChatRequest, user: dict, interactive: bool):
     sess = store.get(user["id"], req.session_id)
     if not sess:
         raise HTTPException(status_code=404, detail="会话不存在喵（可能被删了，刷新一下）")
-
+    if req.after_turn_id is not None and req.reply_turn_id is not None and req.reply_turn_id != req.after_turn_id:
+        raise HTTPException(422, '插嘴引用的生成轮次不一致，请重新选择')
+    try:
+        reply = conversation.resolve_reply(req.session_id, req.reply_to, req.quote,
+                                           req.reply_turn_id, req.reply_segment)
+    except KeyError as exc:
+        raise HTTPException(404, '引用的消息已不可用') from exc
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    # 记忆只使用用户本轮原话，排除引用、附件标记和服务端断点提示。
+    memory_source = (req.message or '').strip()
+    try:
+        memory_ticket = memory_growth.ticket(user['id']) if memory_source else None
+    except Exception:
+        memory_ticket = None
     auth.touch_active(user["id"])      # 后台「最近使用」按最后一次对话时间算
 
     # 附件：只带 id，服务端查索引拼成标记，让模型按类型用 read_pdf / read_doc / read_file 去读。
@@ -1392,6 +1462,9 @@ def chat(req: ChatRequest, request: Request):
     owner_id = user["id"]
 
     def work(turn):
+        turn.message = memory_source
+        turn.reply = reply
+        user_meta = {'_reply': reply} if reply else {}
         # 同一个会话串行处理，避免两条消息交叉写乱历史
         with lock:
             history = store.load_messages(req.session_id, for_model=True)
@@ -1399,7 +1472,7 @@ def chat(req: ChatRequest, request: Request):
             checkpoint = _load_checkpoint(req.session_id)
             # 用户可见的正文固定为原始输入；检查点只注入给模型，不写进历史气泡。
             visible_message = req.message
-            if checkpoint and _is_resume_text(req.message):
+            if checkpoint and not reply and _is_resume_text(req.message):
                 req.message = (req.message + "\n\n" + _checkpoint_note(checkpoint)).strip()
             elif checkpoint:
                 # 用户开了新话题，不再把旧任务检查点硬塞进这一轮
@@ -1408,18 +1481,21 @@ def chat(req: ChatRequest, request: Request):
             # 先把用户这句写进库：额度排队/限流时这一轮可能跑很久，
             # 以前要等整轮跑完才落库，刷新页面就「什么都没了」。
             try:
-                store.save_messages(
+                ids = store.save_messages(
                     req.session_id,
-                    history + [{"role": "user", "content": visible_message}],
+                    history + [{"role": "user", "content": visible_message, **user_meta}],
                     bool(sess["cut_off"]),
-                    first_user_text=(visible_message if is_first else ""),
+                    first_user_text=(memory_source if is_first else ""),
                 )
+                if ids:
+                    turn.user_id = user_meta['_msg_id'] = ids[-1]
             except Exception:            # noqa: BLE001
                 pass                     # 落库失败别挡住这一轮
             agent = DeckAgent(messages=history, cut_off=bool(sess["cut_off"]),
                               owner=owner_id, interactive=interactive,
                               session_id=req.session_id,
-                               memory_source=memory_source)
+                              memory_source=memory_source)
+            agent.user_meta = user_meta
             if shoal.eligible(memory_source):
                 agent.school = shoal.School(owner_id, req.session_id, lambda: turn.cancelled)
             # 系统提示词可能在后台/配置里被改过：每个新回合都按当前版本重建。
@@ -1432,6 +1508,8 @@ def chat(req: ChatRequest, request: Request):
                 agent.messages[0] = {"role": "system", "content": current_prompt}
             state_store.set_for(owner_id, req.session_id, "prompt_hash", prompt_hash)
             seq = 0
+            if getattr(turn, 'user_id', None):
+                seq = _push_ids(turn, seq)
             if prompt_changed:
                 turn.push(f"id: {seq}\ndata: {_sse_payload({'type': 'notice', 'text': '系统提示词已更新，本轮已自动加载新版本'})}\n\n")
                 seq += 1
@@ -1447,6 +1525,8 @@ def chat(req: ChatRequest, request: Request):
                 cp["artifacts"] = checkpoint.get("artifacts") or []
                 cp["last_content"] = checkpoint.get("last_content") or ""
             got_done = False
+            awaiting = False
+            question = None
             needs_resume = False
             last_cp_save = 0.0
             last_partial_save = 0.0
@@ -1456,11 +1536,17 @@ def chat(req: ChatRequest, request: Request):
                 nonlocal last_partial_save
                 try:
                     current_messages = list(agent.messages[1:])
-                    store.save_messages(
+                    if _turn_user_index(current_messages) is None:
+                        return
+                    ids = store.save_messages(
                         req.session_id, current_messages,
                         bool(agent.cut_off or needs_resume),
-                        first_user_text=(visible_message if is_first else ""),
+                        first_user_text=(memory_source if is_first else ""),
                     )
+                    if ids:
+                        for msg, mid in zip(current_messages, ids):
+                            msg['_msg_id'] = mid
+                        _record_user_id(turn, current_messages, ids)
                     last_partial_save = time.time()
                 except Exception:            # noqa: BLE001
                     pass
@@ -1481,7 +1567,7 @@ def chat(req: ChatRequest, request: Request):
                         if partial_at is None:
                             partial_at = len(agent.messages) - 1
                         public_text.append(event.get('text') or '')
-                    elif etype in ('tool_start', 'answer', 'done'):
+                    elif etype in ('tool_start', 'answer_break', 'answer', 'done'):
                         partial_at = None
                         public_text.clear()
                     if etype in ("thinking", "content", "done") and time.time() - last_partial_save > 2:
@@ -1514,6 +1600,10 @@ def chat(req: ChatRequest, request: Request):
                                 last_cp_save = time.time()
                     elif etype == "done":
                         got_done = True
+                        awaiting = awaiting or bool(event.get('awaiting'))
+                    elif etype == 'await_user':
+                        awaiting = True
+                        question = {key: event.get(key) for key in ('question', 'options', 'allow_custom')}
                     elif etype in ("error", "cut"):
                         needs_resume = True
                         _save_checkpoint(req.session_id, cp)
@@ -1566,18 +1656,34 @@ def chat(req: ChatRequest, request: Request):
                     if stopped:
                         messages = _stopped_history(messages[:interrupted_at], partial_at,
                                                     ''.join(public_text))
-                        # 检索等前置步骤就可能被中断，此时 agent 尚未添加本轮问题。
-                        # 历史投影带 _ts，本轮新追加的用户消息（含内部续写指令）不带。
-                        if not any(m.get('role') == 'user' and '_ts' not in m for m in messages):
-                            messages = history + [{'role': 'user', 'content': visible_message}]
-                    store.save_messages(
+                    # 检索、压缩或上传处理可能在追加本轮问题之前失败或中断。
+                    if _turn_user_index(messages) is None:
+                        messages = history + [{'role': 'user', 'content': visible_message, **user_meta}]
+                    if question and question['question'] and not stopped:
+                        messages.append({'role': 'assistant', 'content': question['question'],
+                                         '_await_user': question})
+                    answers = _answer_indices(messages)
+                    if answers and getattr(agent, 'memory_refs', None):
+                        messages[answers[-1]]['_memory_refs'] = agent.memory_refs
+                    ids = store.save_messages(
                         req.session_id, messages,
                         bool(agent.cut_off or needs_resume),
-                        first_user_text=(visible_message if is_first else ""),
+                        first_user_text=(memory_source if is_first else ""),
+                        answer_turns={i: (turn.id, segment) for segment, i in enumerate(answers)},
                     )
                     saved = True
+                    if ids:
+                        _record_user_id(turn, messages, ids)
+                        if answers:
+                            turn.assistant_ids = [ids[i] for i in answers]
+                            turn.assistant_id = turn.assistant_ids[-1]
+                            turn.memory_count = len(messages[answers[-1]].get('_memory_refs', []))
+                        seq = _push_ids(turn, seq)
                 except Exception:            # noqa: BLE001
                     pass                     # 落库失败别影响已经吐出去的流
+                turn.awaiting_user = awaiting
+                turn.advance_queue = bool(saved and stream_ok and got_done and not (
+                    stopped or needs_resume or agent.cut_off or awaiting or req.after_turn_id))
                 if stopped:
                     turn.stopped_saved = saved and stream_ok and cleanup_error is None
                     receipt = {'type': 'stopped', 'turn_id': turn.id, 'saved': turn.stopped_saved}
@@ -1591,11 +1697,61 @@ def chat(req: ChatRequest, request: Request):
         if req.after_turn_id is not None:
             raise HTTPException(status_code=409, detail="上一轮状态已变，补充未发送，请核对会话")
         raise HTTPException(status_code=409, detail="上一条还在回，等它说完再发")
-    return StreamingResponse(
-        stream_turn(turn, 0, request),
-        media_type="text/event-stream",
-        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no", "X-Turn-Id": turn.id},
-    )
+    return turn
+
+
+chat_queue = bind_queue(app, lambda: hub, ChatRequest, _start_chat, _owned_session, _interactive)
+
+
+def _turn_user_index(messages):
+    """跳过历史、摘要和工具后的内部提醒。仅续写时用户输入会替换成内部指令。"""
+    internal = None
+    for i in range(len(messages) - 1, -1, -1):
+        msg = messages[i]
+        if '_ts' in msg:
+            break
+        if msg.get('role') != 'user':
+            continue
+        if msg.get('internal'):
+            internal = i
+            continue
+        text = msg.get('content')
+        if isinstance(text, str) and text.startswith('【之前聊过的内容已经压成摘要了，接着聊就好】'):
+            continue
+        return i
+    return internal
+
+
+def _record_user_id(turn, messages, ids):
+    """首次写入失败时，补回后续成功落库的本轮用户消息编号。"""
+    if not getattr(turn, 'user_id', None):
+        index = _turn_user_index(messages)
+        if index is not None:
+            turn.user_id = ids[index]
+
+
+def _answer_indices(messages):
+    """工具调用前后的公开段落都可引用，记忆入口只放在末条。"""
+    answers = []
+    for i in range(len(messages) - 1, -1, -1):
+        msg = messages[i]
+        if '_ts' in msg or (msg.get('role') == 'user' and not msg.get('internal')):
+            break
+        if msg.get('role') == 'assistant' and not msg.get('internal') and str(msg.get('content') or '').strip():
+            answers.append(i)
+    return answers[::-1]
+
+
+def _message_ids(turn):
+    return {'user_id': getattr(turn, 'user_id', None), 'assistant_id': getattr(turn, 'assistant_id', None),
+            'assistant_ids': getattr(turn, 'assistant_ids', []),
+            'memory_count': getattr(turn, 'memory_count', 0)}
+
+
+def _push_ids(turn, seq):
+    event = {'type': 'message_ids', 'turn_id': turn.id, **_message_ids(turn)}
+    turn.push(f'id: {seq}\ndata: {_sse_payload(event)}\n\n')
+    return seq + 1
 
 
 @app.get('/api/shoal')
@@ -1666,16 +1822,18 @@ def chat_stop(req: ChatStop, request: Request):
 def chat_live(session_id: str, request: Request):
     """这个会话现在还在不在跑。App 切回前台时问一句：还在跑就把画面接回去。"""
     user = _user_of(request)
-    if not store.get(user["id"], session_id):
-        raise HTTPException(status_code=404, detail="会话不存在喵（可能被删了）")
-    turn = hub.live(session_id)
-    if not turn or turn.owner_id != user["id"]:
-        return {"session_id": session_id, "running": False}
-    return {"session_id": session_id, **turn.state()}
+    with chat_queue.guard(session_id):
+        if not store.get(user["id"], session_id):
+            raise HTTPException(status_code=404, detail="会话不存在喵（可能被删了）")
+        turn = hub.live(session_id)
+        if not turn or turn.owner_id != user["id"]:
+            return {"session_id": session_id, "running": False}
+        return {"session_id": session_id, **turn.state(), **_message_ids(turn),
+                'message': getattr(turn, 'message', ''), 'reply': getattr(turn, 'reply', None)}
 
 
 @app.get("/api/chat/live/stream")
-async def chat_live_stream(session_id: str, request: Request, since: int = 0):
+async def chat_live_stream(session_id: str, request: Request, since: int = 0, turn_id: str | None = None):
     """从 since（第几个事件）开始接着收。断线重连走这里，不用重新发问。
 
     已经跑完但还在残留期内的轮次也能从头重放一遍，客户端错过整轮时靠这个补。
@@ -1686,6 +1844,8 @@ async def chat_live_stream(session_id: str, request: Request, since: int = 0):
     turn = hub.live(session_id)
     if not turn or turn.owner_id != user["id"]:
         raise HTTPException(status_code=404, detail="没有正在跑的回复")
+    if turn_id is not None and turn_id != turn.id:
+        raise HTTPException(409, '回复已切换，请刷新会话')
     return StreamingResponse(
         stream_turn(turn, since, request),
         media_type="text/event-stream",

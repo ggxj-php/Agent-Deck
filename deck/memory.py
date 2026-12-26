@@ -26,7 +26,7 @@ from contextlib import contextmanager
 import numpy as np
 import requests
 
-from . import settings
+from . import memory_trace, settings
 from .config import PROJECT_ROOT
 
 # 主机私有库。环境变量必须是绝对路径，免得误写进项目目录。
@@ -209,6 +209,8 @@ def _connect():
                 }
                 if "vector_origin" not in columns:
                     conn.execute("ALTER TABLE memory_items ADD COLUMN vector_origin TEXT")
+                with _transaction(conn):
+                    memory_trace.migrate(conn)
                 _schema_ready.add(path)
         yield conn
     finally:
@@ -375,7 +377,7 @@ def edit(owner, item_id, text):
         if row is None or not row["enabled"] or not settings.memory_feature_enabled():
             raise ValueError("记忆已关闭，不能编辑")
         changed = conn.execute(
-            "UPDATE memory_items SET text = ?, vector = ?, vector_origin = ? "
+            "UPDATE memory_items SET text = ?, vector = ?, vector_origin = ?, basis = 'edited' "
             "WHERE owner = ? AND id = ?",
             (cleaned, _vector_blob(vector), origin, owner, item_id),
         )
@@ -432,6 +434,11 @@ def current(owner, revision):
         return False
 
 
+def trace_refs(texts):
+    """只接受召回时绑定的来源。纯文本没有可靠来源，不能反查同文条目。"""
+    return [dict(t.ref) for t in texts if isinstance(t, memory_trace.Recalled)]
+
+
 def recall(owner, text):
     """召回本轮可用记忆，返回 (revision, 文本列表)。
 
@@ -452,19 +459,10 @@ def recall(owner, text):
             if row is None or not row["enabled"]:
                 return (None, [])
             revision = row["revision"]
-            items = [
-                {
-                    "id": item["id"],
-                    "text": item["text"],
-                    "vector": item["vector"],
-                    "origin": item["vector_origin"],
-                }
-                for item in conn.execute(
-                    "SELECT id, text, vector, vector_origin FROM memory_items "
-                    "WHERE owner = ? ORDER BY id",
-                    (owner,),
-                )
-            ]
+            items = conn.execute(
+                "SELECT id, text, vector, vector_origin AS origin, trace_tag FROM memory_items "
+                "WHERE owner = ? ORDER BY id", (owner,),
+            ).fetchall()
     except sqlite3.Error:
         return (None, [])
     query_terms = _terms(query)
@@ -490,9 +488,9 @@ def recall(owner, text):
         if coverage < KW_MIN_COVERAGE and similarity < VEC_MIN_SIM:
             continue
         score = _KW_WEIGHT * coverage + _VEC_WEIGHT * max(0.0, similarity)
-        ranked.append((score, item["id"], item["text"]))
-    ranked.sort(key=lambda entry: (entry[0], entry[1]), reverse=True)
-    texts = [entry[2] for entry in ranked[:MAX_RECALL]]
+        ranked.append((score, item))
+    ranked.sort(key=lambda entry: (entry[0], entry[1]["id"]), reverse=True)
+    texts = [memory_trace.Recalled(item["text"], "memory", item) for _, item in ranked[:MAX_RECALL]]
     # 向量请求可能耗掉 250ms：期间被关闭 / 清空 / 删除，就别再返回旧内容。
     try:
         with _connect() as conn:
