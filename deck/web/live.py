@@ -32,6 +32,8 @@ class Turn:
         self.ok = True
         self.error = ""
         self.cancelled = False
+        self.stopped_saved = False
+        self._sealed = False
         self._chunks: list[str] = []
         self._done = False
         self._lock = threading.Lock()
@@ -42,16 +44,29 @@ class Turn:
         with self._lock:
             self._chunks.append(chunk)
 
-    def cancel(self) -> None:
+    def cancel(self, on_cancel=None) -> bool:
         """请求停下：后台循环处理完手头这个事件就跳出，跟以前拔网线一个效果。"""
-        self.cancelled = True
+        with self._lock:
+            if self._done or self._sealed or self.cancelled:
+                return False
+            self.cancelled = True
+            # finish 之前通知小鱼，避免误停同会话的下一轮。
+            if on_cancel:
+                on_cancel()
+            return True
+
+    def seal(self) -> bool:
+        """收尾开始后不再受理停止，避免正常完成与用户中断同时成立。"""
+        with self._lock:
+            self._sealed = True
+            return self.cancelled
 
     def finish(self, ok: bool = True, error: str = "") -> None:
         with self._lock:
             self.ok = ok
             self.error = error
-            self._done = True
             self.finished = time.time()
+            self._done = True
 
     # ---- 消费者 ----
 
@@ -63,6 +78,8 @@ class Turn:
         with self._lock:
             return {
                 "running": not self._done,
+                "turn_id": self.id,
+                "cancelled": self.cancelled,
                 "ok": self.ok,
                 "error": self.error,
                 "chunks": len(self._chunks),
@@ -88,11 +105,18 @@ class Hub:
             return turn
 
     def start(self, session_id: str, owner_id: int,
-              work: Callable[[Turn], None]) -> Turn | None:
+              work: Callable[[Turn], None], *, after_turn_id: str | None = None) -> Turn | None:
         """起一轮。同一会话已有在跑的就返回 None（调用方回 409，别交叉写历史）。"""
         with self._lock:
             current = self._turns.get(session_id)
             if current and not current._done:
+                return None
+            # 在同一把锁里核对并替换上一轮。即使两台设备同时插嘴，也只接受一条。
+            if after_turn_id is not None and not (
+                current and current.owner_id == owner_id and current.id == after_turn_id
+                and current.cancelled and current.stopped_saved and current.ok
+                and time.time() - current.finished <= KEEP_DONE
+            ):
                 return None
             turn = Turn(session_id, owner_id)
             self._turns[session_id] = turn

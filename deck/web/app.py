@@ -1325,6 +1325,7 @@ def _checkpoint_note(cp: dict) -> str:
 class ChatRequest(BaseModel):
     session_id: str
     message: str = ""
+    after_turn_id: str | None = None  # 插嘴仅接在这次中断并保存的回复之后
     image: str | None = None           # 老字段，兼容旧前端（等价于 images 一张）
     images: list[str] | None = None    # 一次可以传多张
     files: list[dict] | None = None    # 上传的附件：[{id: "xxx"}]
@@ -1464,13 +1465,25 @@ def chat(req: ChatRequest, request: Request):
                 except Exception:            # noqa: BLE001
                     pass
 
+            partial_at = None
+            public_text = []
+            interrupted_at = None
+            stream_ok = False
             try:
-                for event in agent.ask_stream(req.message, req.image, req.thinking, req.images):
-                    # 用户按了「停止」：跳出循环。agent 的 finally 会把已跑出来的历史落库
-                    if turn.cancelled:
-                        needs_resume = True
-                        break
+                events = () if turn.cancelled else agent.ask_stream(req.message, req.image, req.thinking, req.images)
+                for event in events:
                     etype = event.get("type") if isinstance(event, dict) else ""
+                    if turn.cancelled or (etype == 'done' and turn.seal()):
+                        # 记录生成器 finally 追加原始草稿之前的位置。
+                        interrupted_at = len(agent.messages) - 1
+                        break
+                    if etype == 'content':
+                        if partial_at is None:
+                            partial_at = len(agent.messages) - 1
+                        public_text.append(event.get('text') or '')
+                    elif etype in ('tool_start', 'answer', 'done'):
+                        partial_at = None
+                        public_text.clear()
                     if etype in ("thinking", "content", "done") and time.time() - last_partial_save > 2:
                         persist_partial()
                     if etype == "tool_start":
@@ -1520,7 +1533,22 @@ def chat(req: ChatRequest, request: Request):
                             pass
                     turn.push(f"id: {seq}\ndata: {_sse_payload(event)}\n\n")
                     seq += 1
+                    if turn.cancelled:
+                        interrupted_at = len(agent.messages) - 1
+                        break
+                stream_ok = True
             finally:
+                stopped = turn.seal()
+                cleanup_error = None
+                if stopped:
+                    needs_resume = True
+                    # 先让生成器清理临时图片，再丢弃它在 finally 中补的未公开草稿。
+                    if interrupted_at is not None and hasattr(events, 'close'):
+                        try:
+                            events.close()
+                        except Exception as exc:
+                            # 清理失败也要尽量保住正文，但本轮不再允许自动接话。
+                            cleanup_error = exc
                 # 不管正常结束、报错还是客户端全断了，都把这次跑出来的历史落库
                 if not got_done or needs_resume:
                     needs_resume = True
@@ -1532,27 +1560,41 @@ def chat(req: ChatRequest, request: Request):
                             memory_growth.enqueue(owner_id, memory_ticket, memory_source)
                         except Exception as exc:
                             print(f'[memory] enqueue skipped: {type(exc).__name__}', flush=True)
+                saved = False
                 try:
                     messages = list(agent.messages[1:])
+                    if stopped:
+                        messages = _stopped_history(messages[:interrupted_at], partial_at,
+                                                    ''.join(public_text))
+                        # 检索等前置步骤就可能被中断，此时 agent 尚未添加本轮问题。
+                        # 历史投影带 _ts，本轮新追加的用户消息（含内部续写指令）不带。
+                        if not any(m.get('role') == 'user' and '_ts' not in m for m in messages):
+                            messages = history + [{'role': 'user', 'content': visible_message}]
                     store.save_messages(
                         req.session_id, messages,
                         bool(agent.cut_off or needs_resume),
                         first_user_text=(visible_message if is_first else ""),
                     )
+                    saved = True
                 except Exception:            # noqa: BLE001
                     pass                     # 落库失败别影响已经吐出去的流
+                if stopped:
+                    turn.stopped_saved = saved and stream_ok and cleanup_error is None
+                    receipt = {'type': 'stopped', 'turn_id': turn.id, 'saved': turn.stopped_saved}
+                    turn.push(f'id: {seq}\ndata: {_sse_payload(receipt)}\n\n')
+                    if cleanup_error is not None:
+                        raise cleanup_error
 
     # 这一轮跑在后台线程里，HTTP 连接只是订阅者：网页关掉、App 切后台都不影响它。
-    current = hub.live(req.session_id)
-    if current is not None and current.state()["running"]:
-        raise HTTPException(status_code=409, detail="上一条还在回，等它说完再发")
-    turn = hub.start(req.session_id, owner_id, work)
+    turn = hub.start(req.session_id, owner_id, work, after_turn_id=req.after_turn_id)
     if turn is None:
+        if req.after_turn_id is not None:
+            raise HTTPException(status_code=409, detail="上一轮状态已变，补充未发送，请核对会话")
         raise HTTPException(status_code=409, detail="上一条还在回，等它说完再发")
     return StreamingResponse(
         stream_turn(turn, 0, request),
         media_type="text/event-stream",
-        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no", "X-Turn-Id": turn.id},
     )
 
 
@@ -1580,8 +1622,28 @@ def fish_stop(req: FishStop, request: Request):
     return {'ok': shoal.stop(owner, req.session_id, req.id)}
 
 
+def _stopped_history(messages, partial_at, text):
+    """只保留已经发布的半句，给尚未收到回执的工具补齐协议消息。"""
+    if partial_at is not None:
+        messages = messages[:partial_at]
+        if text.strip():
+            messages.append({'role': 'assistant', 'content': text})
+    replies = set()
+    for msg in reversed(messages):
+        if msg.get('role') == 'tool':
+            replies.add(msg.get('tool_call_id'))
+            continue
+        for call in msg.get('tool_calls') or []:
+            if call['id'] not in replies:
+                messages.append({'role': 'tool', 'tool_call_id': call['id'],
+                                 'content': '用户中断，执行结果未知。不要自动重试。'})
+        break
+    return messages
+
+
 class ChatStop(BaseModel):
     session_id: str
+    turn_id: str | None = None
 
 
 @app.post("/api/chat/stop")
@@ -1595,9 +1657,9 @@ def chat_stop(req: ChatStop, request: Request):
     turn = hub.live(req.session_id)
     if not turn or turn.owner_id != user["id"]:
         return {"ok": False, "reason": "没有在跑的回复"}
-    turn.cancel()
-    shoal.stop_session(user['id'], req.session_id)
-    return {"ok": True}
+    if req.turn_id is not None and req.turn_id != turn.id:
+        return {'ok': False, 'reason': '回复已切换'}
+    return {'ok': turn.cancel(lambda: shoal.stop_session(user['id'], req.session_id))}
 
 
 @app.get("/api/chat/live")
@@ -1627,7 +1689,7 @@ async def chat_live_stream(session_id: str, request: Request, since: int = 0):
     return StreamingResponse(
         stream_turn(turn, since, request),
         media_type="text/event-stream",
-        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no", "X-Turn-Id": turn.id},
     )
 
 

@@ -510,18 +510,6 @@ def test_注销记忆清理失败返回503且不删账号(monkeypatch):
 
 # ---------------- chat：附件 / 断点之前截原文 ----------------
 
-class _Turn:
-    def __init__(self):
-        self.cancelled = False
-        self.chunks = []
-
-    def push(self, chunk):
-        self.chunks.append(chunk)
-
-    def state(self):
-        return {"running": False}
-
-
 class _Hub:
     def __init__(self):
         self.started = []
@@ -529,10 +517,13 @@ class _Hub:
     def live(self, session_id):
         return None
 
-    def start(self, session_id, owner_id, work):
+    def start(self, session_id, owner_id, work, *, after_turn_id=None):
+        from deck.web.live import Turn
+
         self.started.append((session_id, owner_id))
-        work(_Turn())
-        return _Turn()
+        turn = Turn(session_id, owner_id)
+        work(turn)
+        return turn
 
 
 class _ChatStore:

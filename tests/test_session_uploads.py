@@ -114,25 +114,16 @@ def _request(user_id=OWNER):
 
 # ---------------- web 入口的假件（同 test_memory_flow，只观察交给下一层的东西） ----------------
 
-class _Turn:
-    def __init__(self):
-        self.cancelled = False
-        self.chunks = []
-
-    def push(self, chunk):
-        self.chunks.append(chunk)
-
-    def state(self):
-        return {"running": False}
-
-
 class _Hub:
     def live(self, session_id):
         return None
 
-    def start(self, session_id, owner_id, work):
-        work(_Turn())
-        return _Turn()
+    def start(self, session_id, owner_id, work, *, after_turn_id=None):
+        from deck.web.live import Turn
+
+        turn = Turn(session_id, owner_id)
+        work(turn)
+        return turn
 
 
 class _ChatStore:
