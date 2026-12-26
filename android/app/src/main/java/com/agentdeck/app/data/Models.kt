@@ -29,6 +29,15 @@ data class Persona(
     }
 }
 
+/** 账号下绑定的一个已验证邮箱（`user.emails[]`）。 */
+data class EmailInfo(
+    val id: Long = 0,
+    val email: String = "",
+    val verifiedAt: Double = 0.0,
+    val createdAt: Double = 0.0,
+    val source: String = "",
+)
+
 /** 登录用户。字段与后端 `auth.public_user()` 一一对应。 */
 data class Account(
     val id: Long = 0,
@@ -38,7 +47,15 @@ data class Account(
     val banned: Boolean = false,
     /** 注册时间（Unix 秒），用于用户中心显示。 */
     val createdAt: Double = 0.0,
-)
+    /** 主邮箱（老字段，可能为空）。 */
+    val email: String = "",
+    /** 账号绑定的全部已验证邮箱（可能多个）。 */
+    val emails: List<EmailInfo> = emptyList(),
+    val hasEmail: Boolean = false,
+) {
+    /** 是否已绑定过邮箱：后端 `has_email` 优先，兼容只返回 `emails` 的服务端。 */
+    val hasAnyEmail: Boolean get() = hasEmail || emails.isNotEmpty() || email.isNotBlank()
+}
 
 /**
  * `/api/auth/me` 的完整回包：用户 + 会话数 + 数据库是否健康。
@@ -80,6 +97,54 @@ data class MemorySnapshot(
     val revision: Long = 0L,
     val items: List<MemoryItem> = emptyList(),
     val scope: String = "",
+)
+
+/**
+ * 成长记忆里的一条（`/api/memory/growth` 的 `entries[]`）。
+ *
+ * [kind]：`profile` 画像 / `fact` 事实或项目 / `task` 待跟进事项 / `diary` 日记。
+ * [basis]：`explicit` 本人原话 / `inferred` 归纳推断 / `summary` 自动日记 / `edited` 用户手改。
+ * [day] 是北京时间日期字符串（`yyyy-MM-dd`）。
+ */
+data class MemoryGrowthEntry(
+    val id: Long = 0L,
+    val kind: String = "",
+    val text: String = "",
+    val basis: String = "",
+    val day: String = "",
+)
+
+/**
+ * `/api/memory/growth` 的快照（GET 和所有成长写接口的成功返回都是它）。
+ *
+ * - [profileIds] 指向**旧记忆**的 id：展示在画像页，不在长期记忆页重复，编辑/删除走旧接口。
+ * - [pending]/[drafts]/[failed]/[review] 只用于展示状态，客户端不自动重提任务。
+ * - [scope] 同样来自响应头 `X-Memory-Scope`。
+ */
+data class MemoryGrowthSnapshot(
+    val enabled: Boolean = false,
+    val revision: Long = 0L,
+    val available: Boolean = false,
+    val entries: List<MemoryGrowthEntry> = emptyList(),
+    val profileIds: List<Long> = emptyList(),
+    val pending: Int = 0,
+    val drafts: Int = 0,
+    val failed: Int = 0,
+    val review: String = "idle",
+    val scope: String = "",
+)
+
+/** 发送邮箱验证码成功后的限频信息。 */
+data class CodeSent(
+    val retryAfter: Int = 60,
+    val expiresIn: Int = 600,
+)
+
+/** 忘记密码第一步（按用户名查打码邮箱）的结果。 */
+data class ResetHint(
+    val kind: String = "",
+    val hasAccount: Boolean = false,
+    val masked: List<String> = emptyList(),
 )
 
 /** 侧边栏的一条会话。 */

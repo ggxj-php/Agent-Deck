@@ -73,8 +73,45 @@ class ChatViewModel(private val api: DeckApi) : ViewModel() {
     /** 用户主动按了停止：流被掐断时不该再画一个「断在半路」的报错。 */
     private var stopping = false
 
+    /** 登录态代次：登录 / 登出 / 失效 / 换服务器时 +1，用来让旧账号的在途响应失效。 */
+    private var sessionEpoch = 0
+
     init {
+        // 受保护接口返回 401（登录态过期或被重置密码撤销）→ 清理旧账号并回登录页。
+        // 登录接口自己的密码错误 401 不会走到这里（DeckApi 已按路径排除）。
+        api.onAuthLost = { onSessionExpired() }
         boot()
+    }
+
+    /** 在后台线程被 DeckApi 调用：切主线程后只处理一次。 */
+    private fun onSessionExpired() {
+        viewModelScope.launch {
+            if (_state.value.account == null) return@launch
+            expireSession()
+        }
+    }
+
+    /**
+     * 登录态失效：清掉凭据、旧账号页面与磁盘缓存，停在登录页；在途旧响应靠 [sessionEpoch] 失效。
+     * 多个接口同时 401 时只会走到这里一次（状态已被置成未登录）。
+     */
+    private fun expireSession() {
+        sessionEpoch += 1
+        api.cancelChat()
+        sendJob?.cancel()
+        attaching = false
+        stopping = false
+        api.clearSession()
+        clearCache()
+        _state.value = ChatUiState(
+            booting = false,
+            persona = _state.value.persona,
+            serverUrl = api.baseUrl,
+            needsServer = api.needsServer,
+            thinking = _state.value.thinking,
+            avatarVersion = AppSettings.avatarVersion(DeckApp.instance),
+            loginError = "登录已失效，请重新登录",
+        )
     }
 
     // ---------------- 启动 ----------------
@@ -89,6 +126,7 @@ class ChatViewModel(private val api: DeckApi) : ViewModel() {
 
     private fun boot() {
         viewModelScope.launch {
+            val epoch = sessionEpoch
             // 还没配服务器（开源版默认是占位地址）：先把登录页放出来让用户填，
             // 不然所有请求都打到 example.com，只能看到一句莫名其妙的网络错误。
             if (api.needsServer) {
@@ -105,11 +143,13 @@ class ChatViewModel(private val api: DeckApi) : ViewModel() {
 
             // 1) 先把上次的界面铺出来：第二次打开不用盯着转圈（缓存只用于显示）
             val cached = loadCache()
+            if (epoch != sessionEpoch) return@launch
             if (cached != null) restoreCache(cached)
 
             // 2) me / persona / stickers / sessions 一起发。串着发的话每多一个 RTT
             //    就多等一截，而它们之间没有任何依赖。
             val result = fetchBoot()
+            if (epoch != sessionEpoch) return@launch
             val data = result.getOrNull()
             if (data == null) {
                 onBootFailed(result.exceptionOrNull(), cached != null)
@@ -185,6 +225,7 @@ class ChatViewModel(private val api: DeckApi) : ViewModel() {
      */
     private suspend fun onBootFailed(error: Throwable?, hasCache: Boolean) {
         if (error is DeckException && error.code == 401) {
+            api.clearSession()
             clearCache()
             _state.update {
                 it.copy(
@@ -193,7 +234,8 @@ class ChatViewModel(private val api: DeckApi) : ViewModel() {
                     sessions = emptyList(),
                     currentSessionId = null,
                     messages = emptyList(),
-                    loginError = null,
+                    // 从没登录过（没有上次缓存）直接进登录页时不吓人；有缓存才说明是登录态失效
+                    loginError = if (hasCache) "登录已失效，请重新登录" else null,
                 )
             }
             return
@@ -268,11 +310,14 @@ class ChatViewModel(private val api: DeckApi) : ViewModel() {
         }
     }
 
-    /** 退出登录 / 换服务器 / 换账号：界面缓存和图片缓存一起清，别把上一个人的内容留下。 */
+    /** 退出登录 / 换服务器 / 换账号 / 失效：界面缓存和图片缓存一起清，别把上一个人的内容留下。 */
     private fun clearCache() {
         stickerLib = emptyMap()
         AppSettings.resetAvatarVersion(DeckApp.instance)
         lastHistory = emptyList()
+        pendingContent.setLength(0)
+        queuedStickers.clear()
+        attaching = false
         api.clearHttpCache()
         viewModelScope.launch(Dispatchers.IO) {
             // 图片是「加载过就一直留着」，这里不清就会把上一个人的图留在磁盘上
@@ -292,6 +337,7 @@ class ChatViewModel(private val api: DeckApi) : ViewModel() {
             return
         }
         viewModelScope.launch {
+            sessionEpoch += 1
             runCatching { api.logout() }
             // 换了服务器，上一个站的人设/会话/图片一张都不能留
             clearCache()
@@ -309,19 +355,33 @@ class ChatViewModel(private val api: DeckApi) : ViewModel() {
 
     // ---------------- 登录 / 登出 ----------------
 
+    /**
+     * 登录：`identifier` 可以是用户名或邮箱（含 `@` 由服务端按已绑定邮箱查）。
+     * 密码错误的 401 由 DeckApi 按路径排除，不会触发「登录态失效」跳转。
+     */
     fun login(name: String, password: String) {
-        if (name.isBlank() || password.isEmpty()) {
-            _state.update { it.copy(loginError = "用户名和密码都得填") }
+        val identifier = name.trim()
+        if (identifier.isEmpty() || password.isEmpty()) {
+            _state.update { it.copy(loginError = "用户名 / 邮箱和密码都得填") }
             return
         }
+        if (identifier.length > 254) {
+            _state.update { it.copy(loginError = "用户名 / 邮箱太长了") }
+            return
+        }
+        if (_state.value.loggingIn) return
         viewModelScope.launch {
-            _state.update { it.copy(loggingIn = true, loginError = null) }
+            val epoch = sessionEpoch
+            _state.update { it.copy(loggingIn = true, loginError = null, authNotice = null) }
             try {
-                api.login(name.trim(), password)
+                api.login(identifier, password)
+                if (epoch != sessionEpoch) return@launch
                 afterAuth()
             } catch (error: DeckException) {
+                if (epoch != sessionEpoch) return@launch
                 _state.update { it.copy(loggingIn = false, loginError = error.message) }
             } catch (error: Exception) {
+                if (epoch != sessionEpoch) return@launch
                 _state.update {
                     it.copy(loggingIn = false, loginError = "登录失败：${error.message ?: "网络异常"}")
                 }
@@ -329,19 +389,32 @@ class ChatViewModel(private val api: DeckApi) : ViewModel() {
         }
     }
 
-    /** 切换登录 / 注册页签；切到注册就顺手拿一张验证码。 */
+    /** 切换登录 / 注册 / 忘记密码；切到注册就顺手拿一张验证码。 */
     fun switchAuthMode(mode: AuthMode) {
-        _state.update { it.copy(authMode = mode, loginError = null) }
+        _state.update {
+            it.copy(
+                authMode = mode,
+                loginError = null,
+                authNotice = null,
+                authBusy = false,
+                forgotStep = 1,
+                forgotIdentifier = "",
+                forgotMasked = emptyList(),
+            )
+        }
         if (mode == AuthMode.REGISTER && _state.value.captcha == null) refreshCaptcha()
     }
 
     fun refreshCaptcha() {
         viewModelScope.launch {
+            val epoch = sessionEpoch
             _state.update { it.copy(captchaLoading = true, loginError = null) }
             try {
                 val captcha = api.captcha()
+                if (epoch != sessionEpoch) return@launch
                 _state.update { it.copy(captcha = captcha, captchaLoading = false) }
             } catch (error: Exception) {
+                if (epoch != sessionEpoch) return@launch
                 _state.update {
                     it.copy(
                         captchaLoading = false,
@@ -376,15 +449,20 @@ class ChatViewModel(private val api: DeckApi) : ViewModel() {
             refreshCaptcha()
             return
         }
+        if (_state.value.loggingIn) return
         viewModelScope.launch {
-            _state.update { it.copy(loggingIn = true, loginError = null) }
+            val epoch = sessionEpoch
+            _state.update { it.copy(loggingIn = true, loginError = null, authNotice = null) }
             try {
                 api.register(user, password, invite.trim(), captchaId, answer.trim())
+                if (epoch != sessionEpoch) return@launch
                 afterAuth()
             } catch (error: DeckException) {
+                if (epoch != sessionEpoch) return@launch
                 _state.update { it.copy(loggingIn = false, loginError = error.message) }
                 refreshCaptcha()
             } catch (error: Exception) {
+                if (epoch != sessionEpoch) return@launch
                 _state.update {
                     it.copy(loggingIn = false, loginError = "注册失败：${error.message ?: "网络异常"}")
                 }
@@ -393,16 +471,256 @@ class ChatViewModel(private val api: DeckApi) : ViewModel() {
         }
     }
 
+    // ---------------- 邮箱注册 / 忘记密码 ----------------
+
+    private fun authCooldown(e: DeckException): Long {
+        val seconds = e.retryAfter ?: 0
+        return if (seconds > 0) System.currentTimeMillis() + seconds * 1000L else _state.value.authCooldownUntil
+    }
+
+    private fun authMessage(e: Exception, fallback: String): String = when (e) {
+        is DeckException -> e.message.orEmpty().ifBlank { fallback }
+        else -> "$fallback：${e.message ?: "网络异常"}"
+    }
+
+    private fun validEmail(raw: String): Boolean {
+        val addr = raw.trim()
+        val at = addr.indexOf('@')
+        return addr.length in 3..254 && at > 0 && at < addr.length - 1 && !addr.any { it.isWhitespace() } &&
+            addr.substring(at + 1).contains('.')
+    }
+
+    /** 发送邮箱注册验证码（6 位数字，10 分钟内有效）。 */
+    fun sendRegisterEmailCode(email: String) {
+        val addr = email.trim()
+        if (!validEmail(addr)) {
+            _state.update { it.copy(loginError = "请填写正确的邮箱地址", authNotice = null) }
+            return
+        }
+        if (_state.value.authBusy) return
+        if (System.currentTimeMillis() < _state.value.authCooldownUntil) return
+        _state.update { it.copy(authBusy = true, loginError = null, authNotice = null) }
+        viewModelScope.launch {
+            try {
+                val sent = api.sendEmailCode(addr)
+                _state.update {
+                    it.copy(
+                        authBusy = false,
+                        authNotice = "验证码已发送到 $addr，10 分钟内有效",
+                        authCooldownUntil = System.currentTimeMillis() + sent.retryAfter.coerceAtLeast(1) * 1000L,
+                    )
+                }
+            } catch (e: DeckException) {
+                _state.update {
+                    it.copy(authBusy = false, loginError = authMessage(e, "发送失败"), authCooldownUntil = authCooldown(e))
+                }
+            } catch (e: Exception) {
+                _state.update {
+                    it.copy(authBusy = false, loginError = "发送失败：${e.message ?: "网络异常"}")
+                }
+            }
+        }
+    }
+
+    /** 邮箱验证码注册：用户名 + 密码 + 邮箱 + 验证码；不需要邀请码和图形验证码。 */
+    fun registerWithEmail(name: String, password: String, email: String, code: String) {
+        val user = name.trim()
+        val addr = email.trim()
+        val answer = code.trim()
+        if (user.length < 3 || user.length > 20) {
+            _state.update { it.copy(loginError = "用户名要 3~20 个字", authNotice = null) }
+            return
+        }
+        if (password.length < 8) {
+            _state.update { it.copy(loginError = "密码至少 8 位", authNotice = null) }
+            return
+        }
+        if (!validEmail(addr)) {
+            _state.update { it.copy(loginError = "请填写正确的邮箱地址", authNotice = null) }
+            return
+        }
+        if (answer.isEmpty()) {
+            _state.update { it.copy(loginError = "邮箱验证码得填", authNotice = null) }
+            return
+        }
+        if (_state.value.loggingIn || _state.value.authBusy) return
+        viewModelScope.launch {
+            val epoch = sessionEpoch
+            _state.update { it.copy(loggingIn = true, loginError = null, authNotice = null) }
+            try {
+                api.registerWithEmail(user, password, addr, answer)
+                if (epoch != sessionEpoch) return@launch
+                afterAuth()
+            } catch (error: DeckException) {
+                if (epoch != sessionEpoch) return@launch
+                _state.update {
+                    it.copy(
+                        loggingIn = false,
+                        loginError = error.message,
+                        authCooldownUntil = if (error.code == 429) authCooldown(error) else it.authCooldownUntil,
+                    )
+                }
+            } catch (error: Exception) {
+                if (epoch != sessionEpoch) return@launch
+                _state.update {
+                    it.copy(loggingIn = false, loginError = "注册失败：${error.message ?: "网络异常"}")
+                }
+            }
+        }
+    }
+
+    /**
+     * 忘记密码第一步：输入含 `@` 直接发重置链接；否则按用户名查打码邮箱。
+     */
+    fun submitForgot(input: String) {
+        val value = input.trim()
+        if (value.isEmpty()) {
+            _state.update { it.copy(loginError = "请输入用户名或邮箱", authNotice = null) }
+            return
+        }
+        if (value.length > 254) {
+            _state.update { it.copy(loginError = "输入内容太长了", authNotice = null) }
+            return
+        }
+        if (_state.value.authBusy) return
+        if (System.currentTimeMillis() < _state.value.authCooldownUntil) return
+        _state.update { it.copy(authBusy = true, loginError = null, authNotice = null) }
+        viewModelScope.launch {
+            try {
+                if (value.contains('@')) {
+                    val sent = api.requestPasswordReset(value, null)
+                    _state.update {
+                        it.copy(
+                            authBusy = false,
+                            authNotice = "如果该邮箱已绑定账号，重置链接已发送，请查收邮件（15 分钟内有效）",
+                            authCooldownUntil = System.currentTimeMillis() + sent.retryAfter.coerceAtLeast(1) * 1000L,
+                        )
+                    }
+                } else {
+                    val hint = api.passwordResetHint(value)
+                    when {
+                        !hint.hasAccount -> _state.update {
+                            it.copy(authBusy = false, authNotice = "没有找到这个用户名，请检查是否输入正确")
+                        }
+                        hint.masked.isEmpty() -> _state.update {
+                            it.copy(authBusy = false, authNotice = "这个账号还没有绑定邮箱，请先登录后在用户中心绑定邮箱")
+                        }
+                        else -> _state.update {
+                            it.copy(
+                                authBusy = false,
+                                forgotStep = 2,
+                                forgotIdentifier = value,
+                                forgotMasked = hint.masked,
+                            )
+                        }
+                    }
+                }
+            } catch (e: DeckException) {
+                _state.update {
+                    it.copy(
+                        authBusy = false,
+                        loginError = authMessage(e, "发送失败"),
+                        authCooldownUntil = if (e.code == 429) authCooldown(e) else it.authCooldownUntil,
+                    )
+                }
+            } catch (e: Exception) {
+                _state.update {
+                    it.copy(authBusy = false, loginError = "发送失败：${e.message ?: "网络异常"}")
+                }
+            }
+        }
+    }
+
+    /** 忘记密码第二步：按用户名补全完整邮箱，服务端校验归属后才发链接。 */
+    fun completeForgot(email: String) {
+        val addr = email.trim()
+        val identifier = _state.value.forgotIdentifier
+        if (identifier.isBlank()) {
+            _state.update { it.copy(forgotStep = 1, loginError = "请重新输入用户名") }
+            return
+        }
+        if (!validEmail(addr)) {
+            _state.update { it.copy(loginError = "请填写完整邮箱地址", authNotice = null) }
+            return
+        }
+        if (_state.value.authBusy) return
+        if (System.currentTimeMillis() < _state.value.authCooldownUntil) return
+        _state.update { it.copy(authBusy = true, loginError = null, authNotice = null) }
+        viewModelScope.launch {
+            try {
+                val sent = api.requestPasswordReset(addr, identifier)
+                _state.update {
+                    it.copy(
+                        authBusy = false,
+                        forgotStep = 1,
+                        forgotIdentifier = "",
+                        forgotMasked = emptyList(),
+                        authNotice = "重置链接已发送到 $addr，请查收邮件（15 分钟内有效）",
+                        authCooldownUntil = System.currentTimeMillis() + sent.retryAfter.coerceAtLeast(1) * 1000L,
+                    )
+                }
+            } catch (e: DeckException) {
+                _state.update {
+                    it.copy(
+                        authBusy = false,
+                        loginError = authMessage(e, "发送失败"),
+                        authCooldownUntil = if (e.code == 429) authCooldown(e) else it.authCooldownUntil,
+                    )
+                }
+            } catch (e: Exception) {
+                _state.update {
+                    it.copy(authBusy = false, loginError = "发送失败：${e.message ?: "网络异常"}")
+                }
+            }
+        }
+    }
+
+    fun backToForgotStep1() {
+        _state.update {
+            it.copy(
+                forgotStep = 1,
+                forgotIdentifier = "",
+                forgotMasked = emptyList(),
+                loginError = null,
+                authNotice = null,
+            )
+        }
+    }
+
     /** 登录或注册成功后的共同收尾：并行拉人设、会话、表情包，并把 cookie 同步给 WebView。 */
     private suspend fun afterAuth() {
+        sessionEpoch += 1
+        val epoch = sessionEpoch
+        // 新登录态开始：上一轮登录态迟到的 401 不再影响这次会话
+        api.beginSession()
         // 换了账号：上一个账号的界面缓存、图片缓存都不能留
         clearCache()
-        val data = fetchBoot().getOrThrow()
+        val boot = fetchBoot()
+        val data = boot.getOrNull()
+        if (data == null) {
+            if (epoch == sessionEpoch) {
+                val error = boot.exceptionOrNull()
+                if (error is DeckException && error.code == 401) api.clearSession()
+                _state.update {
+                    it.copy(
+                        loggingIn = false,
+                        authBusy = false,
+                        loginError = when (error) {
+                            is DeckException -> error.message.orEmpty().ifBlank { "登录后加载账号信息失败" }
+                            else -> "登录成功但加载账号信息失败：${error?.message ?: "网络异常"}"
+                        },
+                    )
+                }
+            }
+            return
+        }
+        if (epoch != sessionEpoch) return
         if (data.stickers.isNotEmpty()) stickerLib = data.stickers
         api.syncWebViewCookie()
         _state.update {
             it.copy(
                 loggingIn = false,
+                authBusy = false,
                 account = data.info.account,
                 accountSessions = data.info.sessions,
                 persona = data.persona ?: it.persona,
@@ -418,6 +736,11 @@ class ChatViewModel(private val api: DeckApi) : ViewModel() {
                 oldestHistoryId = 0L,
                 captcha = null,
                 authMode = AuthMode.LOGIN,
+                authNotice = null,
+                authCooldownUntil = 0L,
+                forgotStep = 1,
+                forgotIdentifier = "",
+                forgotMasked = emptyList(),
                 serverUrl = api.baseUrl,
                 needsServer = false,
                 loginError = null,
@@ -429,8 +752,14 @@ class ChatViewModel(private val api: DeckApi) : ViewModel() {
         checkForUpdate()
     }
 
+    /** 绑定邮箱成功后把服务端返回的最新用户对象直接落到界面。 */
+    fun updateAccount(account: Account) {
+        _state.update { it.copy(account = account) }
+    }
+
     fun logout() {
         viewModelScope.launch {
+            sessionEpoch += 1
             api.logout()
             api.syncWebViewCookie()
             clearCache()
@@ -447,12 +776,15 @@ class ChatViewModel(private val api: DeckApi) : ViewModel() {
         }
     }
 
-    /** 重新拉一次 `/api/auth/me`：用户中心打开时刷一下会话数和注册时间。 */
+    /** 重新拉一次 `/api/auth/me`：用户中心打开时刷一下会话数、邮箱和注册时间。 */
     fun refreshAccount() {
         viewModelScope.launch {
+            val epoch = sessionEpoch
             // 顺手把人设也拉一次：改过欢迎语、换过头像，在用户中心刷新最能立刻看到
             val persona = runCatching { api.persona() }.getOrNull()
+            if (epoch != sessionEpoch) return@launch
             runCatching { api.me() }.onSuccess { info ->
+                if (epoch != sessionEpoch) return@onSuccess
                 _state.update {
                     it.copy(
                         account = info.account,
@@ -461,6 +793,7 @@ class ChatViewModel(private val api: DeckApi) : ViewModel() {
                     )
                 }
             }
+            if (epoch != sessionEpoch) return@launch
             // 头像真的换了才换缓存 key；没换就别为了一张圆图再下一次
             syncAvatarTag()
         }
@@ -476,11 +809,13 @@ class ChatViewModel(private val api: DeckApi) : ViewModel() {
      * 失败（断网、服务端不支持 Range）就什么都不做，继续用缓存，下次再试。
      */
     private suspend fun syncAvatarTag() {
+        val epoch = sessionEpoch
         val state = _state.value
         // 不带版本号的原始地址：带版本的话拿到的永远是「当前这份」的标记，比不出变化
         val url = state.persona.avatarUrl(state.serverUrl)
         if (url.isEmpty()) return
         val tag = api.avatarTag(url) ?: return
+        if (epoch != sessionEpoch) return
         val saved = AppSettings.avatarTag(DeckApp.instance)
         if (saved.isNullOrEmpty()) {
             // 第一次记下来：磁盘里那张就是当前的，不用重取
@@ -497,7 +832,9 @@ class ChatViewModel(private val api: DeckApi) : ViewModel() {
 
     fun checkForUpdate(manual: Boolean = false) {
         viewModelScope.launch {
+            val epoch = sessionEpoch
             val info = runCatching { UpdateChecker.check(api.baseUrl) { api.latestApk() } }.getOrNull()
+            if (epoch != sessionEpoch) return@launch
             if (info != null) {
                 _state.update { it.copy(update = info) }
             } else if (manual) {
@@ -520,12 +857,16 @@ class ChatViewModel(private val api: DeckApi) : ViewModel() {
             return
         }
         viewModelScope.launch {
+            val epoch = sessionEpoch
             try {
                 api.changePassword(oldPassword, newPassword)
+                if (epoch != sessionEpoch) return@launch
                 _state.update { it.copy(toast = "密码改好了，下次用新密码登录") }
             } catch (error: DeckException) {
+                if (epoch != sessionEpoch) return@launch
                 _state.update { it.copy(toast = error.message) }
             } catch (error: Exception) {
+                if (epoch != sessionEpoch) return@launch
                 _state.update { it.copy(toast = "改密码失败：${error.message ?: "网络异常"}") }
             }
         }
@@ -535,7 +876,9 @@ class ChatViewModel(private val api: DeckApi) : ViewModel() {
 
     fun refreshSessions() {
         viewModelScope.launch {
+            val epoch = sessionEpoch
             runCatching { api.sessions() }.onSuccess { list ->
+                if (epoch != sessionEpoch) return@onSuccess
                 _state.update { it.copy(sessions = list) }
             }
         }
@@ -544,8 +887,10 @@ class ChatViewModel(private val api: DeckApi) : ViewModel() {
     fun newSession() {
         if (_state.value.busy) return
         viewModelScope.launch {
+            val epoch = sessionEpoch
             runCatching { api.createSession() }
                 .onSuccess { session ->
+                    if (epoch != sessionEpoch) return@onSuccess
                     _state.update {
                         it.copy(
                             sessions = listOf(session) + it.sessions,
@@ -576,12 +921,14 @@ class ChatViewModel(private val api: DeckApi) : ViewModel() {
         // 槽位是会话内的概念：切到另一个会话就是另一批题，上一个会话的 key 不能带过来，
         // 否则同一题的 Q4 会把新会话里的成品误撤掉
         val switching = _state.value.currentSessionId != id
+        val epoch = sessionEpoch
         viewModelScope.launch {
             try {
                 if (!silent) _state.update { it.copy(currentSessionId = id) }
                 // 首屏只拉最近一页，更早的等用户往上翻。老服务端不认 limit，会回全量、
                 // has_more=false，行为跟以前完全一样。
                 val page = api.history(id, limit = HISTORY_PAGE)
+                if (epoch != sessionEpoch) return@launch
                 val loaded = HistoryParser.toMessages(page.history) { mood, name ->
                     stickerUrl(name, mood)
                 }
@@ -603,11 +950,14 @@ class ChatViewModel(private val api: DeckApi) : ViewModel() {
                 saveCache()
                 // 正文里没有清单（历史只存文字），单独拉一次快照。老服务端没这个路由 →
                 // 返回空，什么都不做。
+                if (epoch != sessionEpoch) return@launch
                 applyHistoryTodo(id, api.sessionTodo(id))
+                if (epoch != sessionEpoch) return@launch
                 // 这个会话在服务器上可能还挂着一轮（重开 App、切回这个会话都会走到这儿）
                 // 刚拉过历史，服务器若已跑完就没必要再拉一遍（reloadIfCutOff = false）
                 runCatching { reattachIfRunning(reloadIfCutOff = false) }
             } catch (error: Exception) {
+                if (epoch != sessionEpoch) return@launch
                 // 静默刷新失败：缓存还在屏幕上，别因为一次刷新把会话清空
                 if (silent && _state.value.messages.isNotEmpty()) {
                     _state.update { it.copy(toast = "刷新消息失败，先显示上次的内容") }
@@ -638,6 +988,7 @@ class ChatViewModel(private val api: DeckApi) : ViewModel() {
             return
         }
         _state.update { it.copy(loadingOlder = true, olderError = null) }
+        val epoch = sessionEpoch
         viewModelScope.launch {
             try {
                 val page = api.history(
@@ -646,6 +997,7 @@ class ChatViewModel(private val api: DeckApi) : ViewModel() {
                     before = cursor,
                     withContext = false,
                 )
+                if (epoch != sessionEpoch) return@launch
                 val older = HistoryParser.toMessages(page.history) { mood, name ->
                     stickerUrl(name, mood)
                 }
@@ -675,6 +1027,7 @@ class ChatViewModel(private val api: DeckApi) : ViewModel() {
                     )
                 }
             } catch (error: Exception) {
+                if (epoch != sessionEpoch) return@launch
                 _state.update {
                     if (it.currentSessionId != sessionId) return@update it
                     it.copy(
@@ -698,8 +1051,10 @@ class ChatViewModel(private val api: DeckApi) : ViewModel() {
      * 只在「用户主动往上翻、且分页确实一条都没进展」时才走，首屏不受影响。
      */
     private suspend fun reloadAllHistory(sessionId: String) {
+        val epoch = sessionEpoch
         try {
             val page = api.history(sessionId)
+            if (epoch != sessionEpoch) return
             val full = HistoryParser.toMessages(page.history) { mood, name ->
                 stickerUrl(name, mood)
             }
@@ -723,6 +1078,7 @@ class ChatViewModel(private val api: DeckApi) : ViewModel() {
             }
             saveCache()
         } catch (error: Exception) {
+            if (epoch != sessionEpoch) return
             _state.update {
                 if (it.currentSessionId != sessionId) return@update it
                 it.copy(
@@ -735,8 +1091,10 @@ class ChatViewModel(private val api: DeckApi) : ViewModel() {
 
     fun deleteSession(id: String) {
         viewModelScope.launch {
+            val epoch = sessionEpoch
             runCatching { api.deleteSession(id) }
                 .onSuccess {
+                    if (epoch != sessionEpoch) return@onSuccess
                     _state.update { current ->
                         val remaining = current.sessions.filterNot { it.id == id }
                         val nextId = if (current.currentSessionId == id) remaining.firstOrNull()?.id else current.currentSessionId
@@ -778,9 +1136,11 @@ class ChatViewModel(private val api: DeckApi) : ViewModel() {
         // 发送时固定捕获目标会话：之后切换/新建会话不能把这条消息改投到别的会话。
         // 只有当前还没有会话（首次发送）时才在协程里自动建一个。
         val targetSessionId = _state.value.currentSessionId
+        val epoch = sessionEpoch
 
         sendJob = viewModelScope.launch {
-            val sessionId = targetSessionId ?: ensureSession() ?: return@launch
+            val sessionId = targetSessionId ?: ensureSession(epoch) ?: return@launch
+            if (epoch != sessionEpoch) return@launch
             // 先挂前台服务再发请求：切到别的应用、锁屏都别让这条流断掉
             ChatForeground.start(DeckApp.instance, sessionId)
             stopping = false
@@ -828,22 +1188,25 @@ class ChatViewModel(private val api: DeckApi) : ViewModel() {
                     images = images,
                     thinking = useThinking,
                     files = files.map { it.id },
-                    onEvent = { event -> handle(event) },
+                    onEvent = { event -> if (epoch == sessionEpoch) handle(event) },
                     onTick = { lastReadAt = System.currentTimeMillis() },
                 )
             } catch (cancel: CancellationException) {
                 throw cancel
             } catch (error: Exception) {
+                // 登录态失效：旧账号的流异常不再写入界面
+                if (epoch != sessionEpoch) return@launch
                 if (wasStopped()) {
                     handle(ChatEvent.Notice("已停止"))
                     // 用户主动掐断，同样算中断：执行过程保持展开
                     updateLastAssistant { it.copy(outcome = TurnOutcome.INTERRUPTED) }
                 } else {
                     val takeOver = if (isRecoverableDrop(error)) {
-                        takeOverStream(sessionId)
+                        takeOverStream(sessionId, epoch)
                     } else {
                         TakeOverResult.UNKNOWN
                     }
+                    if (epoch != sessionEpoch) return@launch
                     if (takeOver == TakeOverResult.ATTACHED) {
                         // 只是连接断了：服务器上这一轮还在跑（或者刚跑完、缓冲还在），
                         // 把画面接回去就行。这里绝不能画「超时」，用户会以为任务挂了。
@@ -861,7 +1224,7 @@ class ChatViewModel(private val api: DeckApi) : ViewModel() {
                 }
             } finally {
                 // 已经交给接管的协程收尾了，这里再 finish 一次会把刚接上的流标成结束
-                if (!recovered) finishTurn(sessionId)
+                if (epoch == sessionEpoch && !recovered) finishTurn(sessionId)
             }
         }
     }
@@ -919,15 +1282,16 @@ class ChatViewModel(private val api: DeckApi) : ViewModel() {
         _state.update { it.copy(toast = null) }
     }
 
-    private suspend fun ensureSession(): String? {
+    private suspend fun ensureSession(epoch: Int = sessionEpoch): String? {
         _state.value.currentSessionId?.let { return it }
         return runCatching { api.createSession() }
             .onSuccess { session ->
+                if (epoch != sessionEpoch) return@onSuccess
                 _state.update {
                     it.copy(sessions = listOf(session) + it.sessions, currentSessionId = session.id)
                 }
             }
-            .onFailure { report(it) }
+            .onFailure { if (epoch == sessionEpoch) report(it) }
             .getOrNull()
             ?.id
     }
@@ -952,12 +1316,13 @@ class ChatViewModel(private val api: DeckApi) : ViewModel() {
         _state.update { it.copy(busy = false) }
         // 收掉前台服务；人在别的应用里的话补一条「回复完成了」
         ChatForeground.finished(DeckApp.instance, lastAssistantText().orEmpty())
+        val epoch = sessionEpoch
         viewModelScope.launch {
             runCatching { api.contextUsage(sessionId) }.onSuccess { usage ->
-                _state.update { it.copy(context = usage) }
+                if (epoch == sessionEpoch) _state.update { it.copy(context = usage) }
             }
             runCatching { api.sessions() }.onSuccess { list ->
-                _state.update { it.copy(sessions = list) }
+                if (epoch == sessionEpoch) _state.update { it.copy(sessions = list) }
             }
         }
         viewModelScope.launch { /* 让最后一条正文的 WebView 有机会完成渲染 */ }
@@ -1277,9 +1642,19 @@ class ChatViewModel(private val api: DeckApi) : ViewModel() {
             return
         }
         viewModelScope.launch {
+            val epoch = sessionEpoch
+            // 回前台刷一次用户信息：刷新邮箱列表，也顺便发现「密码被邮件重置后旧登录态失效」
+            runCatching { api.me() }.onSuccess { info ->
+                if (epoch == sessionEpoch) {
+                    _state.update { it.copy(account = info.account, accountSessions = info.sessions) }
+                }
+            }
+            if (epoch != sessionEpoch) return@launch
             // 切回来先看看服务器上是不是还挂着一轮（App 被杀掉、或者流断在别处时）
             runCatching { reattachIfRunning(reloadIfCutOff = true) }
+            if (epoch != sessionEpoch) return@launch
             val ok = api.ping()
+            if (epoch != sessionEpoch) return@launch
             if (!ok) {
                 _state.update { it.copy(toast = "连不上服务器，检查一下网络或服务器地址") }
             }
@@ -1303,7 +1678,9 @@ class ChatViewModel(private val api: DeckApi) : ViewModel() {
      */
     private suspend fun reattachIfRunning(reloadIfCutOff: Boolean = true): Boolean {
         val sessionId = _state.value.currentSessionId ?: return false
+        val epoch = sessionEpoch
         val live = runCatching { api.liveState(sessionId) }.getOrNull() ?: return false
+        if (epoch != sessionEpoch) return false
         val last = _state.value.messages.lastOrNull()
         // 还在跑要接；跑完了但缓冲还在、而本地连这一轮的回复都没有（历史里只剩那句提问，
         // 说明落库发生在我们拉历史之后），也得靠重放补上，否则屏幕上就停在自己的问题上
@@ -1328,11 +1705,13 @@ class ChatViewModel(private val api: DeckApi) : ViewModel() {
      * 还在跑、或者刚跑完缓冲还在，就从 0 重放整轮；缓冲也过期了，就重拉历史用落库的
      * 结果补上。只有「连在不在跑都问不到」才交给原来的报错逻辑。
      */
-    private suspend fun takeOverStream(sessionId: String): TakeOverResult {
+    private suspend fun takeOverStream(sessionId: String, epoch: Int = sessionEpoch): TakeOverResult {
         // 网络刚切回来、或者连接还在半死状态时，第一次问很可能直接失败——
         // 这时报「超时」最冤：服务器上任务还在跑。所以退两步再问，别急着判死。
         repeat(TAKEOVER_ATTEMPTS) { attempt ->
+            if (epoch != sessionEpoch) return TakeOverResult.UNKNOWN
             val live = runCatching { api.liveState(sessionId) }.getOrNull()
+            if (epoch != sessionEpoch) return TakeOverResult.UNKNOWN
             if (live != null) {
                 return when (planRecovery(true, live.running, live.chunks)) {
                     StreamRecovery.REPLAY -> {
@@ -1372,6 +1751,7 @@ class ChatViewModel(private val api: DeckApi) : ViewModel() {
         stopping = false
         ChatForeground.userStopped = false
         sendJob = viewModelScope.launch {
+            val epoch = sessionEpoch
             var attempt = 0
             try {
                 while (true) {
@@ -1380,13 +1760,14 @@ class ChatViewModel(private val api: DeckApi) : ViewModel() {
                         api.streamLive(
                             sessionId = sessionId,
                             since = 0,
-                            onEvent = { event -> handle(event) },
+                            onEvent = { event -> if (epoch == sessionEpoch) handle(event) },
                             onTick = { lastReadAt = System.currentTimeMillis() },
                         )
                         return@launch
                     } catch (cancel: CancellationException) {
                         throw cancel
                     } catch (error: Exception) {
+                        if (epoch != sessionEpoch) return@launch
                         if (wasStopped()) {
                             handle(ChatEvent.Notice("已停止"))
                             // 用户主动掐断，同样算中断：执行过程保持展开
@@ -1412,6 +1793,7 @@ class ChatViewModel(private val api: DeckApi) : ViewModel() {
                             return@launch
                         }
                         val live = runCatching { api.liveState(sessionId) }.getOrNull()
+                        if (epoch != sessionEpoch) return@launch
                         if (live != null && !live.running && live.chunks == 0) {
                             reloadHistory(sessionId)
                             return@launch
@@ -1421,7 +1803,7 @@ class ChatViewModel(private val api: DeckApi) : ViewModel() {
                 }
             } finally {
                 attaching = false
-                finishTurn(sessionId)
+                if (epoch == sessionEpoch) finishTurn(sessionId)
             }
         }
     }
@@ -1468,8 +1850,10 @@ class ChatViewModel(private val api: DeckApi) : ViewModel() {
      * 和气泡一起弄丢——比报错还糟。
      */
     private suspend fun reloadHistory(sessionId: String): ReloadResult {
+        val epoch = sessionEpoch
         val page = runCatching { api.history(sessionId, limit = HISTORY_PAGE) }.getOrNull()
             ?: return ReloadResult.FAILED
+        if (epoch != sessionEpoch) return ReloadResult.FAILED
         val loaded = HistoryParser.toMessages(page.history) { mood, name -> stickerUrl(name, mood) }
         if (loaded.isEmpty()) return ReloadResult.FAILED
         // 历史最后必须是助手回复，否则这一轮根本没落库
@@ -1490,7 +1874,8 @@ class ChatViewModel(private val api: DeckApi) : ViewModel() {
             )
         }
         saveCache()
-        applyHistoryTodo(sessionId, api.sessionTodo(sessionId))
+        val todo = api.sessionTodo(sessionId)
+        if (epoch == sessionEpoch) applyHistoryTodo(sessionId, todo)
         return ReloadResult.REPLACED
     }
 
@@ -1664,6 +2049,8 @@ class ChatViewModel(private val api: DeckApi) : ViewModel() {
         name?.takeIf { it.isNotBlank() } ?: stickerLib[mood]?.randomOrNull().orEmpty()
 
     private fun report(error: Throwable) {
+        // 已经退回登录页了：旧账号的失败提示不要弹到登录页上
+        if (_state.value.account == null) return
         val text = if (error is DeckException) error.message else (error.message ?: "操作失败")
         _state.update { it.copy(toast = text) }
     }

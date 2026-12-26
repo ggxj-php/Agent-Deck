@@ -127,6 +127,8 @@ fun ChatScreen(state: ChatUiState, viewModel: ChatViewModel) {
     var showDownloads by remember { mutableStateOf(false) }
     var showVideos by remember { mutableStateOf(false) }
     var showMemory by remember { mutableStateOf(false) }
+    var showBindEmail by remember { mutableStateOf(false) }
+    var showEmailReset by remember { mutableStateOf(false) }
     var showIssues by remember { mutableStateOf(false) }
     var showSkills by remember { mutableStateOf(false) }
     var showTakeover by remember { mutableStateOf(false) }
@@ -263,6 +265,10 @@ fun ChatScreen(state: ChatUiState, viewModel: ChatViewModel) {
                         viewModel.checkForUpdate(manual = true)
                     },
                     onOpenAccount = { showAccount = true },
+                    onBindEmail = {
+                        scope.launch { drawerState.close() }
+                        showBindEmail = true
+                    },
                 )
             }
         },
@@ -360,6 +366,30 @@ fun ChatScreen(state: ChatUiState, viewModel: ChatViewModel) {
                 viewModel.logout()
             },
             onSetServer = viewModel::setServerUrl,
+            onBindEmail = {
+                showAccount = false
+                showBindEmail = true
+            },
+            onResetByEmail = {
+                showAccount = false
+                showEmailReset = true
+            },
+        )
+    }
+
+    if (showBindEmail) {
+        BindEmailDialog(
+            palette = palette,
+            onDismiss = { showBindEmail = false },
+            onBound = viewModel::updateAccount,
+        )
+    }
+
+    if (showEmailReset) {
+        ResetByEmailDialog(
+            palette = palette,
+            emails = state.account?.emails?.map { it.email }.orEmpty(),
+            onDismiss = { showEmailReset = false },
         )
     }
 
@@ -512,6 +542,8 @@ private fun AccountSheet(
     onChangePassword: () -> Unit,
     onLogout: () -> Unit,
     onSetServer: (String) -> Unit,
+    onBindEmail: () -> Unit,
+    onResetByEmail: () -> Unit,
 ) {
     val sheetState = androidx.compose.material3.rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val clipboard = androidx.compose.ui.platform.LocalClipboardManager.current
@@ -602,6 +634,68 @@ private fun AccountSheet(
                 Spacer(Modifier.height(12.dp))
             }
 
+            // 我的邮箱：列出后端返回的全部已验证邮箱，没有时给绑定入口
+            Text(
+                text = "我的邮箱",
+                fontSize = 12.5.sp,
+                fontWeight = FontWeight.Medium,
+                color = palette.ink,
+            )
+            Spacer(Modifier.height(6.dp))
+            val emails = state.account?.emails.orEmpty()
+            if (emails.isEmpty()) {
+                Text(
+                    text = if (!state.account?.email.isNullOrBlank()) {
+                        state.account?.email.orEmpty()
+                    } else {
+                        "还没有绑定邮箱，绑定后可用邮箱登录和找回密码"
+                    },
+                    fontSize = 12.sp,
+                    color = palette.inkSoft,
+                    lineHeight = 17.sp,
+                )
+            } else {
+                emails.forEach { info ->
+                    Surface(
+                        color = palette.softFill,
+                        shape = RoundedCornerShape(9.dp),
+                        modifier = Modifier.fillMaxWidth().padding(bottom = 5.dp),
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = info.email,
+                                    fontSize = 12.5.sp,
+                                    color = palette.ink,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                val sourceLabel = when (info.source) {
+                                    "register" -> "注册邮箱"
+                                    "bind" -> "绑定邮箱"
+                                    else -> info.source.ifBlank { "已验证" }
+                                }
+                                Text(
+                                    text = sourceLabel + " · 已验证",
+                                    fontSize = 10.sp,
+                                    color = palette.inkSoft,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+            TextButton(
+                onClick = onBindEmail,
+                contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 0.dp, vertical = 4.dp),
+            ) {
+                Text("＋ 绑定新邮箱", fontSize = 12.5.sp, color = palette.accent)
+            }
+
+            Spacer(Modifier.height(6.dp))
             AccountInfoRow("注册时间", formatAccountDate(state.account?.createdAt ?: 0.0), palette)
             AccountInfoRow("我的会话", "${state.accountSessions} 条", palette)
             if (BuildConfig.ALLOW_SERVER_SWITCH) {
@@ -659,20 +753,22 @@ private fun AccountSheet(
 
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 AccountAction("改密码", palette, onChangePassword, Modifier.weight(1f))
-                if (state.account?.isAdmin == true) {
-                    AccountAction(
-                        text = "管理员后台",
-                        palette = palette,
-                        onClick = {
-                            val intent = android.content.Intent(
-                                android.content.Intent.ACTION_VIEW,
-                                android.net.Uri.parse(state.serverUrl.trimEnd('/') + "/admin"),
-                            ).addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
-                            runCatching { context.startActivity(intent) }
-                        },
-                        modifier = Modifier.weight(1f),
-                    )
-                }
+                AccountAction("用邮箱改密码", palette, onResetByEmail, Modifier.weight(1f))
+            }
+            if (state.account?.isAdmin == true) {
+                Spacer(Modifier.height(8.dp))
+                AccountAction(
+                    text = "管理员后台",
+                    palette = palette,
+                    onClick = {
+                        val intent = android.content.Intent(
+                            android.content.Intent.ACTION_VIEW,
+                            android.net.Uri.parse(state.serverUrl.trimEnd('/') + "/admin"),
+                        ).addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+                        runCatching { context.startActivity(intent) }
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                )
             }
             Spacer(Modifier.height(8.dp))
             AccountAction(
@@ -1299,6 +1395,7 @@ private fun DrawerContent(
     onOpenTakeover: () -> Unit,
     onCheckUpdate: () -> Unit,
     onOpenAccount: () -> Unit,
+    onBindEmail: () -> Unit,
 ) {
     val clipboard = androidx.compose.ui.platform.LocalClipboardManager.current
     val context = LocalContext.current
@@ -1378,6 +1475,31 @@ private fun DrawerContent(
         ) {
             DrawerQuickButton("我的视频", Icons.Rounded.Movie, palette, onOpenVideos, Modifier.weight(1f))
             DrawerQuickButton("我的记忆", Icons.Rounded.Memory, palette, onOpenMemory, Modifier.weight(1f))
+        }
+
+        // 没绑定邮箱时显示绑定入口；绑定后隐藏
+        if (state.account?.hasAnyEmail != true) {
+            Spacer(Modifier.height(8.dp))
+            Surface(
+                onClick = onBindEmail,
+                shape = RoundedCornerShape(10.dp),
+                color = palette.softFill,
+                border = androidx.compose.foundation.BorderStroke(1.dp, palette.line),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                ) {
+                    Text(
+                        text = "还没有绑定邮箱",
+                        fontSize = 12.sp,
+                        color = palette.inkSoft,
+                        modifier = Modifier.weight(1f),
+                    )
+                    Text("绑定邮箱 ›", fontSize = 12.sp, color = palette.accent)
+                }
+            }
         }
 
         Spacer(Modifier.height(10.dp))

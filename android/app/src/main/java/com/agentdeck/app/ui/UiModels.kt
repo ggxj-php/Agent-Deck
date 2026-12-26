@@ -92,8 +92,8 @@ enum class TurnOutcome {
     INTERRUPTED,
 }
 
-/** 登录页的两个页签。 */
-enum class AuthMode { LOGIN, REGISTER }
+/** 登录页的页签：登录 / 注册 / 忘记密码。 */
+enum class AuthMode { LOGIN, REGISTER, FORGOT }
 
 // ---------------- 任务清单（Todo） ----------------
 //
@@ -215,6 +215,16 @@ data class ChatUiState(
     val captchaLoading: Boolean = false,
     val update: UpdateInfo? = null,
     val loggingIn: Boolean = false,
+    /** 发送验证码 / 找回密码等轻量认证请求在途。 */
+    val authBusy: Boolean = false,
+    /** 验证码已发送、重置邮件已发送等非错误提示。 */
+    val authNotice: String? = null,
+    /** 429 限频后的可再次操作时刻（毫秒时间戳，0 = 没有倒计时）。 */
+    val authCooldownUntil: Long = 0L,
+    /** 忘记密码：1 = 输入用户名或邮箱；2 = 按用户名补全完整邮箱。 */
+    val forgotStep: Int = 1,
+    val forgotIdentifier: String = "",
+    val forgotMasked: List<String> = emptyList(),
     val loginError: String? = null,
     val toast: String? = null,
 )

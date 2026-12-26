@@ -21,7 +21,7 @@ import java.io.IOException
 import java.util.concurrent.TimeUnit
 
 /** 后端明确返回的错误（带 HTTP 状态码），UI 直接把 message 摆出来就行。 */
-class DeckException(val code: Int, message: String) : IOException(message)
+class DeckException(val code: Int, message: String, val retryAfter: Int? = null) : IOException(message)
 
 /** 服务器上这个会话现在还有没有一轮在跑（切回前台时问一句）。 */
 data class LiveState(val running: Boolean, val chunks: Int = 0)
@@ -104,6 +104,119 @@ internal fun parseMemorySnapshot(text: String, scope: String = ""): MemorySnapsh
         items = items,
         scope = scope,
     )
+}
+
+/**
+ * 解析 `/api/memory/growth` 的成长快照。纯函数，单测直接钉字段名。
+ *
+ * 空文本条目丢掉；`profile_ids` 只保留正整数（它们指向旧记忆的 id，是独立的命名空间）。
+ */
+internal fun parseMemoryGrowthSnapshot(text: String, scope: String = ""): MemoryGrowthSnapshot {
+    val obj = JSONObject(text)
+    val array = obj.optJSONArray("entries")
+    val entries = if (array == null) emptyList() else {
+        (0 until array.length()).mapNotNull { index ->
+            val item = array.optJSONObject(index) ?: return@mapNotNull null
+            val body = item.optString("text").trim()
+            if (body.isEmpty()) null else MemoryGrowthEntry(
+                id = item.optLong("id"),
+                kind = item.optString("kind").trim().lowercase(),
+                text = body,
+                basis = item.optString("basis").trim().lowercase(),
+                day = item.optString("day").trim(),
+            )
+        }
+    }
+    val ids = obj.optJSONArray("profile_ids")
+    val profileIds = if (ids == null) emptyList() else {
+        (0 until ids.length()).mapNotNull { index ->
+            val id = ids.optLong(index, 0L)
+            if (id > 0L) id else null
+        }
+    }
+    return MemoryGrowthSnapshot(
+        enabled = obj.optBoolean("enabled", false),
+        revision = obj.optLong("revision", 0L),
+        available = obj.optBoolean("available", false),
+        entries = entries,
+        profileIds = profileIds,
+        pending = obj.optInt("pending", 0),
+        drafts = obj.optInt("drafts", 0),
+        failed = obj.optInt("failed", 0),
+        review = obj.optString("review", "idle").ifBlank { "idle" },
+        scope = scope,
+    )
+}
+
+/** 解析账号对象（`login` / `register` / `email/bind` / `me` 里的 `user`）。 */
+internal fun parseAccount(user: JSONObject?): Account {
+    if (user == null) return Account()
+    val array = user.optJSONArray("emails")
+    val emails = if (array == null) emptyList() else {
+        (0 until array.length()).mapNotNull { index ->
+            val item = array.optJSONObject(index) ?: return@mapNotNull null
+            val address = item.optString("email").trim()
+            if (address.isEmpty()) null else EmailInfo(
+                id = item.optLong("id"),
+                email = address,
+                verifiedAt = item.optDouble("verified_at", 0.0),
+                createdAt = item.optDouble("created_at", 0.0),
+                source = item.optString("source"),
+            )
+        }
+    }
+    return Account(
+        id = user.optLong("id"),
+        name = user.optString("name"),
+        inviteCode = user.optString("invite_code"),
+        isAdmin = user.optBoolean("is_admin"),
+        banned = user.optBoolean("banned"),
+        createdAt = user.optDouble("created_at", 0.0),
+        email = user.optString("email").trim(),
+        emails = emails,
+        hasEmail = user.optBoolean("has_email", false),
+    )
+}
+
+/** 解析 `password/reset/hint` 的返回。 */
+internal fun parseResetHint(text: String): ResetHint {
+    val obj = JSONObject(text)
+    val array = obj.optJSONArray("masked")
+    val masked = if (array == null) emptyList() else {
+        (0 until array.length()).mapNotNull { index ->
+            array.optString(index).trim().takeIf { it.isNotEmpty() }
+        }
+    }
+    return ResetHint(
+        kind = obj.optString("kind"),
+        hasAccount = obj.optBoolean("has_account"),
+        masked = masked,
+    )
+}
+
+/** 这个路径的 401 是不是「登录态失效」，而不是登录/注册等公开接口的业务失败。 */
+internal fun isProtectedAuthPath(path: String): Boolean {
+    val clean = path.substringBefore('?').trimEnd('/')
+    return when (clean) {
+        "/api/auth/login",
+        "/api/auth/register",
+        "/api/auth/captcha",
+        "/api/auth/logout",
+        "/api/auth/password/reset/hint",
+        "/api/auth/password/reset/request",
+        "/api/auth/email/send-code",
+        "/api/auth/email/register",
+        "/api/ping",
+        "/api/app/latest" -> false
+        else -> true
+    }
+}
+
+private fun parseRetryAfter(headers: okhttp3.Headers, obj: JSONObject?): Int? {
+    val fromBody = obj?.optInt("retry_after", 0) ?: 0
+    if (fromBody > 0) return fromBody
+    val fromHeader = headers["Retry-After"]?.trim()?.toIntOrNull() ?: 0
+    return fromHeader.takeIf { it > 0 }
 }
 
 /**
@@ -221,10 +334,51 @@ class DeckApi(context: android.content.Context) {
     @Volatile
     private var chatCall: Call? = null
 
+    // ---------------- 登录态失效（401）全局通知 ----------------
+
+    /** 每次登录/登出/失效都会 +1：只让「当前这一轮登录态」的 401 触发一次回登录页。 */
+    private val authEpoch = java.util.concurrent.atomic.AtomicInteger(0)
+
+    /** 受保护接口返回 401 时回调（在 OkHttp 线程上）；由 ViewModel 切主线程清理并跳登录页。 */
+    @Volatile
+    var onAuthLost: (() -> Unit)? = null
+
+    /** 登录 / 注册成功后调用：让旧登录态发出的迟到 401 失效。 */
+    fun beginSession() {
+        authEpoch.incrementAndGet()
+    }
+
+    /** 退出登录 / 切换账号时调用。 */
+    fun endSession() {
+        authEpoch.incrementAndGet()
+    }
+
+    /** 登录态已失效（401）：只清本地凭据与缓存，不再向服务端发注销请求。 */
+    fun clearSession() {
+        runCatching { cookieJar.clear() }
+        endSession()
+        clearHttpCache()
+    }
+
+    /**
+     * 当前登录态遇到 401：原子地推进 epoch，只有第一个 401 会触发回调，
+     * 并发的其它 401 以及旧登录态迟到的 401 都不会再跳转第二次。
+     */
+    private fun notifyUnauthorized(epoch: Int, path: String) {
+        if (!isProtectedAuthPath(path)) return
+        if (authEpoch.compareAndSet(epoch, epoch + 1)) {
+            onAuthLost?.invoke()
+        }
+    }
+
     // ---------------- 账号 ----------------
 
-    suspend fun login(name: String, password: String): Account {
-        val body = JSONObject().put("name", name).put("password", password).toString()
+    /**
+     * 登录：`identifier` 是「用户名或邮箱」。
+     * 服务端只看是否含 `@`：含 `@` 按已绑定邮箱查，否则按用户名查。
+     */
+    suspend fun login(identifier: String, password: String): Account {
+        val body = JSONObject().put("identifier", identifier).put("password", password).toString()
         val text = call("POST", "/api/auth/login", body)
         val user = JSONObject(text).optJSONObject("user")
         return parseAccount(user)
@@ -293,9 +447,82 @@ class DeckApi(context: android.content.Context) {
         return parseAccount(JSONObject(text).optJSONObject("user"))
     }
 
+    // ---------------- 邮箱注册 / 绑定 / 找回密码 ----------------
+
+    /** 发送注册验证码（6 位数字，10 分钟有效；同一邮箱 60 秒一次）。 */
+    suspend fun sendEmailCode(email: String): CodeSent {
+        val body = JSONObject()
+            .put("email", email)
+            .put("purpose", "register")
+            .toString()
+        val reply = callRaw("POST", "/api/auth/email/send-code", body)
+        val obj = runCatching { JSONObject(reply.body) }.getOrNull()
+        return CodeSent(
+            retryAfter = parseRetryAfter(reply.headers, obj) ?: 60,
+            expiresIn = obj?.optInt("expires_in", 600) ?: 600,
+        )
+    }
+
+    /** 邮箱验证码注册：不要求邀请码和图形验证码；成功后同样写登录 cookie。 */
+    suspend fun registerWithEmail(
+        name: String,
+        password: String,
+        email: String,
+        code: String,
+    ): Account {
+        val body = JSONObject()
+            .put("name", name)
+            .put("password", password)
+            .put("email", email)
+            .put("code", code)
+            .toString()
+        val text = call("POST", "/api/auth/email/register", body)
+        return parseAccount(JSONObject(text).optJSONObject("user"))
+    }
+
+    /** 发送绑定邮箱验证码（需要登录态）。 */
+    suspend fun sendBindEmailCode(email: String): CodeSent {
+        val body = JSONObject().put("email", email).toString()
+        val reply = callRaw("POST", "/api/auth/email/bind/send-code", body)
+        val obj = runCatching { JSONObject(reply.body) }.getOrNull()
+        return CodeSent(
+            retryAfter = parseRetryAfter(reply.headers, obj) ?: 60,
+            expiresIn = obj?.optInt("expires_in", 600) ?: 600,
+        )
+    }
+
+    /** 确认绑定邮箱，返回最新用户对象。 */
+    suspend fun bindEmail(email: String, code: String): Account {
+        val body = JSONObject().put("email", email).put("code", code).toString()
+        val text = call("POST", "/api/auth/email/bind", body)
+        return parseAccount(JSONObject(text).optJSONObject("user"))
+    }
+
+    /** 忘记密码第一步（按用户名查打码邮箱）。 */
+    suspend fun passwordResetHint(identifier: String): ResetHint {
+        val body = JSONObject().put("identifier", identifier).toString()
+        return parseResetHint(call("POST", "/api/auth/password/reset/hint", body))
+    }
+
+    /**
+     * 发送 15 分钟一次性改密码链接。
+     * 直接用邮箱找回时 [identifier] 传 null；按用户名补全完整邮箱时传用户名，服务端会校验归属。
+     */
+    suspend fun requestPasswordReset(email: String, identifier: String? = null): CodeSent {
+        val body = JSONObject().put("email", email)
+        if (!identifier.isNullOrBlank()) body.put("identifier", identifier)
+        val reply = callRaw("POST", "/api/auth/password/reset/request", body.toString())
+        val obj = runCatching { JSONObject(reply.body) }.getOrNull()
+        return CodeSent(
+            retryAfter = parseRetryAfter(reply.headers, obj) ?: 60,
+            expiresIn = obj?.optInt("expires_in", 900) ?: 900,
+        )
+    }
+
     suspend fun logout() {
         runCatching { call("POST", "/api/auth/logout", "{}") }
         cookieJar.clear()
+        endSession()
     }
 
     /** 改密码：要先验旧密码，成功后会重新回到登录页。 */
@@ -503,8 +730,10 @@ class DeckApi(context: android.content.Context) {
 
         val call = client.newCall(request)
         chatCall = call
+        val epoch = authEpoch.get()
         try {
             call.execute().use { response ->
+                if (response.code == 401) notifyUnauthorized(epoch, "/api/chat")
                 if (!response.isSuccessful) throw errorFrom(response)
                 val source = response.body?.source() ?: throw DeckException(500, "服务端没有返回内容")
                 var received = 0
@@ -572,8 +801,10 @@ class DeckApi(context: android.content.Context) {
 
         val call = client.newCall(request)
         chatCall = call
+        val epoch = authEpoch.get()
         try {
             call.execute().use { response ->
+                if (response.code == 401) notifyUnauthorized(epoch, "/api/chat/live/stream")
                 if (!response.isSuccessful) throw errorFrom(response)
                 val source = response.body?.source() ?: throw DeckException(500, "服务端没有返回内容")
                 var received = 0
@@ -760,7 +991,9 @@ class DeckApi(context: android.content.Context) {
             "PUT" -> builder.put((body ?: "{}").toRequestBody(jsonMedia))
             else -> builder.post((body ?: "{}").toRequestBody(jsonMedia))
         }
+        val epoch = authEpoch.get()
         client.newCall(builder.build()).execute().use { response ->
+            if (response.code == 401) notifyUnauthorized(epoch, path)
             if (!response.isSuccessful) throw errorFrom(response)
             ApiReply(response.body?.string().orEmpty(), response.headers)
         }
@@ -789,6 +1022,58 @@ class DeckApi(context: android.content.Context) {
     /** 清空全部记忆（保留开关状态）。 */
     suspend fun clearMemory(scope: String): MemorySnapshot =
         memoryWrite("DELETE", "/api/memory", null, scope)
+
+    // ---- 成长记忆（长期画像 / 日记 / 回顾，「20261226 邮箱与记忆中心」） ----
+
+    /**
+     * 成长快照。旧服务端没有这个路由会返回 404，由调用方降级成「只有旧列表」。
+     * 注意：scope 单独从响应头取，调用方还要校验它和 `/api/memory` 的一致。
+     */
+    suspend fun memoryGrowth(): MemoryGrowthSnapshot {
+        val reply = callRaw("GET", "/api/memory/growth", null)
+        return parseMemoryGrowthSnapshot(reply.body, reply.headers["X-Memory-Scope"].orEmpty())
+    }
+
+    /** 手动提交历史回顾：days=7 / 30 / 0（全部）。仅入队，不是同步生成；调用方需二次确认。 */
+    suspend fun reviewMemory(days: Int, scope: String): MemoryGrowthSnapshot =
+        growthWrite(
+            "POST",
+            "/api/memory/growth/review",
+            JSONObject().put("days", days).toString(),
+            scope,
+        )
+
+    /** 编辑一条成长记忆（日记最多 600 字，其它 160 字；服务端会标 edited）。 */
+    suspend fun editGrowthEntry(id: Long, text: String, scope: String): MemoryGrowthSnapshot =
+        growthWrite(
+            "PATCH",
+            "/api/memory/growth/$id",
+            JSONObject().put("text", text).toString(),
+            scope,
+        )
+
+    /** 删除一条成长记忆。 */
+    suspend fun deleteGrowthEntry(id: Long, scope: String): MemoryGrowthSnapshot =
+        growthWrite("DELETE", "/api/memory/growth/$id", null, scope)
+
+    private suspend fun growthWrite(
+        method: String,
+        path: String,
+        body: String?,
+        scope: String,
+    ): MemoryGrowthSnapshot {
+        val reply = callRaw(
+            method,
+            path,
+            body,
+            mapOf(
+                "X-Memory-Action" to "1",
+                "X-Memory-Scope" to scope,
+            ),
+        )
+        val nextScope = reply.headers["X-Memory-Scope"].orEmpty().ifEmpty { scope }
+        return parseMemoryGrowthSnapshot(reply.body, nextScope)
+    }
 
     /**
      * 记忆写请求：必须带 `X-Memory-Action: 1` + 最近一次 GET 带回的 `X-Memory-Scope`，
@@ -828,21 +1113,10 @@ class DeckApi(context: android.content.Context) {
             response.code == 401 -> "登录已失效，请重新登录"
             response.code == 403 && banned -> "账号被封禁，请联系管理员"
             response.code == 429 -> "操作太频繁，稍后再试"
+            response.code == 503 -> "服务暂时不可用，请稍后再试"
             else -> "服务返回 ${response.code}"
         }
-        return DeckException(response.code, message)
-    }
-
-    private fun parseAccount(user: JSONObject?): Account {
-        if (user == null) return Account()
-        return Account(
-            id = user.optLong("id"),
-            name = user.optString("name"),
-            inviteCode = user.optString("invite_code"),
-            isAdmin = user.optBoolean("is_admin"),
-            banned = user.optBoolean("banned"),
-            createdAt = user.optDouble("created_at", 0.0),
-        )
+        return DeckException(response.code, message, parseRetryAfter(response.headers, obj))
     }
 
     private fun parseContext(obj: JSONObject?): ContextUsage {
