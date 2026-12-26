@@ -10,8 +10,9 @@
 <link rel="stylesheet" href="/static/vendor/highlight.css">
 <link rel="stylesheet" href="/static/style.css?v=20261226-email">
 <link rel="stylesheet" href="/static/memory.css?v=20261226-confirm">
-<link rel="stylesheet" href="/static/sidebar.css?v=20261226-email">
-<link rel="preload" href="/static/app.js?v=20261226-email" as="script">
+<link rel="stylesheet" href="/static/tides.css?v=20261226-1">
+<link rel="stylesheet" href="/static/sidebar.css?v=20261226-shoal">
+<link rel="preload" href="/static/app.js?v=20261226-shoal" as="script">
 <link rel="preload" href="/static/ui-text.js" as="script">
 <style>
 /* Git 一次性审批：只在有待确认操作时出现在输入区上方，复用主题变量，手机可点按 */
@@ -120,6 +121,8 @@
       </summary>
       <div class="side-more-menu" id="side-more-menu">
         <a class="side-admin" id="side-admin" href="/admin" hidden>管理员后台</a>
+        <button type="button" class="side-link" id="fish-history">小鱼协作记录</button>
+        <button type="button" class="side-link" id="star-history">鱼鱼眼中的你</button>
         <button type="button" class="side-link" id="side-issue">意见反馈</button>
         <a class="side-link side-download" href="/download" target="_blank" rel="noopener">下载 App</a>
         <button type="button" class="side-link" id="side-pass">改密码</button>
@@ -319,10 +322,13 @@
 </div>
 
 <!-- 我的记忆：侧栏入口在「我的视频」下面；开关 + 列表管理只走 /api/memory -->
+<dialog class="tide-sheet" id="fish-dialog" aria-label="小鱼协作"></dialog>
+<dialog class="tide-sheet" id="ocean" aria-label="鱼鱼眼中的你"></dialog>
 <dialog class="memory-dialog" id="memory-dialog" aria-labelledby="memory-title">
   <div class="memory-box">
     <div class="memory-head">
       <h2 class="memory-title" id="memory-title">我的记忆</h2>
+      <button type="button" id="memory-ocean" disabled>鱼鱼眼中的你 <span aria-hidden="true">↗</span></button>
       <button type="button" class="memory-close" id="memory-close" aria-label="关闭">×</button>
     </div>
     <p class="memory-status" id="memory-status" role="status" aria-live="polite" hidden></p>
@@ -394,8 +400,9 @@ window.MathJax = {
 };
 </script>
 <script src="/static/ui-text.js"></script>
-<script src="/static/app.js?v=20261226-email"></script>
-<script src="/static/memory.js?v=20261226-confirm"></script>
+<script src="/static/tides.js?v=20261226-1"></script>
+<script src="/static/app.js?v=20261226-shoal"></script>
+<script src="/static/memory.js?v=20261226-shoal"></script>
 <script defer src="/static/vendor/mathjax/tex-svg.js"></script>
 </body>
 </html>

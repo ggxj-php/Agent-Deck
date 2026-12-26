@@ -267,7 +267,7 @@ def _consume_stream(stream, model):
 
 def stream_chat(messages: list, tools: list, model: str = "",
                 api_key: str = "", base_url: str = "", thinking: bool = True,
-                tool_choice=None):
+                tool_choice=None, *, child=False):
     """流式发一次请求，边收边吐增量；出错按分类决定「重试 / 放弃 / 让上层压缩」。
 
     依次产出 ("thinking", 片段) / ("content", 片段) / ("tool_pending", 名字)，
@@ -302,9 +302,10 @@ def stream_chat(messages: list, tools: list, model: str = "",
                 model=model,
                 messages=messages,
                 tools=tools,
-                max_tokens=MAX_TOKENS,
+                max_tokens=min(MAX_TOKENS, 1800) if child else MAX_TOKENS,
                 stream=True,
                 stream_options={"include_usage": True},
+                **({"timeout": 60} if child else {}),
                 **kwargs,
             )
             for event in _consume_stream(stream, model):
@@ -315,6 +316,9 @@ def stream_chat(messages: list, tools: list, model: str = "",
             if isinstance(exc, QuotaExceeded):
                 usage_mod.record(ok=False)
             err = classify(exc)
+            if child and err.code in RETRYABLE:
+                # 小鱼有共享的限流退避，禁止再叠加主对话的重试。
+                raise err
             # 图片审核误判/空流：先降级成黑白高对比图再重试，避免原图一直被拦。
             image_problem = (_has_image_content(messages) and not emitted
                              and attempt < LLM_MAX_RETRIES

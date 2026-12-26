@@ -19,6 +19,7 @@ from . import (
     ratelimit,
     sandbox,
     settings,
+    shoal,
     skill_policy,
     skill_router,
     skills,
@@ -1212,6 +1213,7 @@ class DeckAgent:
             )
             fuse_notified = False
 
+            school = getattr(self, 'school', None)
             for _ in range(MAX_ROUNDS):
                 message = None
                 finish_reason = None
@@ -1250,6 +1252,8 @@ class DeckAgent:
                         # 记忆工具只在「开启 + 本轮还没保存过」时给；关闭或已保存就不再下发。
                         if memory_revision is not None and not memory_saved:
                             specs = list(specs) + [MEMORY_FACT_SPEC]
+                        if school and not school.used:
+                            specs = [*specs, shoal.SPEC]
                         sent_messages = _gateway_messages(
                             _sendable(
                                 _trim_history(_rehydrate(self.messages, owner=self.owner))
@@ -1731,6 +1735,9 @@ class DeckAgent:
                         )
                 # 先把所有 tool_start 发出去，前端立刻把所有卡片画出来
                 for plan in plans:
+                    if plan['name'] == shoal.NAME:
+                        plan['_fish_args'] = plan['arguments']
+                        plan['arguments'] = plan['call']['function']['arguments'] = '{}'
                     yield {
                         "type": "tool_start",
                         "name": plan["name"],
@@ -1805,6 +1812,18 @@ class DeckAgent:
                             fuse.blocked_text() if fuse.global_stop else fuse.blocked_text(name)
                         )
                         budget_stopped = True
+                        continue
+                    if name == shoal.NAME:
+                        plan['args'] = {}
+                        plan['result'] = '本轮无法继续派遣，请自行完成。'
+                        if school and not school.used:
+                            turn_metrics.tool_started(name)
+                            yield {'type':'shoal', 'batch':school.batch, 'session_id':self.session_id}
+                            try:
+                                plan['result'] = school.run(plan['_fish_args'], specs)
+                            except Exception:
+                                plan['result'] = '协作暂不可用，请自行完成。'
+                            yield {'type':'shoal', 'batch':school.batch, 'session_id':self.session_id, 'finished':True}
                         continue
                     if name == MEMORY_TOOL:
                         # 记忆保存不走并发工具池：放在熔断计数之后串行处理，

@@ -42,6 +42,10 @@
   const progress = document.getElementById('memory-progress');
   const notice = document.getElementById('memory-notice');
   const confirmRow = document.getElementById('memory-confirm-row');
+  const oceanBtn = document.getElementById('memory-ocean');
+  oceanBtn.addEventListener('click', function () {
+    if (snapshot && growth && !busy) window.Tides?.ocean(snapshot, growth);
+  });
   const confirmAll = document.getElementById('memory-confirm-all');
   const inferredCount = document.getElementById('memory-inferred-count');
   const settings = document.getElementById('memory-settings');
@@ -175,6 +179,7 @@
     toggleBtn.setAttribute('aria-checked', enabled ? 'true' : 'false');
     toggleText.textContent = enabled ? '已开启' : '已关闭';
     toggleBtn.disabled = !snapshot || !scope;
+    oceanBtn.disabled = !growth;
     const extra = growth ? growth.entries : [];
     const shown = extra.filter(e => view === 'long' ? ['fact','task'].includes(e.kind) : e.kind === view);
     const linked = new Set(growth && growth.profile_ids || []);
@@ -224,6 +229,8 @@
   }
 
   function clearLocalState() {
+    oceanBtn.disabled = true;
+    window.Tides?.clearOcean();
     confirmRow.hidden = true;
     confirmAll.onclick = null;
     inferredCount.textContent = '';
@@ -279,7 +286,7 @@
     dropSession();
   }
 
-  function load(gen) {
+  function load(gen, showOcean = false) {
     dialog.dataset.state = 'loading';
     Promise.all([api('/api/memory'), api(growthPath).catch(function (err) {
       if (isSessionError(err)) throw err;
@@ -295,6 +302,7 @@
       apply(result.data);
       setStatus('');
       dialog.dataset.state = 'ready';
+      if (showOcean && dialog.open && growth) oceanBtn.click();
     }).catch(function (err) {
       if (gen !== generation) return;
       if (isSessionError(err)) {
@@ -492,11 +500,17 @@
     toggleBtn.disabled = review.disabled = true;
     clearBtn.hidden = true;
     setStatus('刷新中…');
+    oceanBtn.disabled = true;
     confirmRow.hidden = true;
     load(++generation);
   });
   dialog.addEventListener('close', function () { if (!dialog.open) dropSession(); });
   opener.addEventListener('click', open);
+  document.getElementById('star-history').addEventListener('click', function () {
+    clearLocalState();
+    if (!dialog.open) dialog.showModal();
+    load(++generation, true);
+  });
   closeBtn.addEventListener('click', function () { dialog.close(); });
   toggleBtn.addEventListener('click', toggle);
   clearBtn.addEventListener('click', clearAll);

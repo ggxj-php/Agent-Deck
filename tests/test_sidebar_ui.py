@@ -34,7 +34,7 @@ INDEX_HTML = STATIC_DIR / "index.html"
 FAKE_ORIGIN = "http://sidebar.test"
 VIEWPORT = {"width": 360, "height": 740}
 LONG_TITLE = "一个特别长的会话标题" * 8
-ASSET_VERSION = "20261226-email"
+ASSET_VERSION = "20261226-shoal"
 
 
 class FakeDeck:

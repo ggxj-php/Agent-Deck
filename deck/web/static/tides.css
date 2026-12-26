@@ -1,0 +1,81 @@
+/* 潮汐手记：深海封面，正文保持纸面高对比。 */
+#memory-ocean,.tide-sheet,.shoal-card {--deep:#10495c;--foam:#e2f5f4;--water:#176e79;--mist:#587580;--edge:#d7e7e8;--paper:#fafdfe;color:var(--deep);font-size:14px;line-height:1.6;overflow-wrap:anywhere}
+#memory-ocean {font:inherit;font-size:12px;padding:7px 12px;color:#185b69;background:var(--foam);border:0;border-radius:40px;cursor:pointer}
+.tide-sheet {box-sizing:border-box;width:min(510px,calc(100vw - 20px));max-width:none;max-height:calc(100dvh - 36px);background:var(--paper);border:0;border-radius:24px;padding:0;overscroll-behavior:contain;scrollbar-width:thin;box-shadow:0 28px 80px #102c4750}
+.tide-sheet::backdrop {background:#06263d70;backdrop-filter:blur(5px)}
+.tide-sheet button,.shoal-card button {border:none;cursor:pointer;color:inherit;font:inherit;background:transparent;min-width:0;padding:0}
+.tide-sheet button:disabled {cursor:default}
+.tide-sheet button:focus-visible,.shoal-card button:focus-visible {outline:3px solid #e49847;outline-offset:1px}
+.tide-sheet .tide-head,.tide-foot,.tide-tabs {display:flex;align-items:center;justify-content:space-between;gap:8px}
+.tide-head,.tide-foot {position:sticky;z-index:3;padding:11px 18px;background:#fafdfeef;backdrop-filter:blur(12px)}
+.tide-head {top:0;border-bottom:1px solid var(--edge)}
+.tide-foot {bottom:0;border-top:1px solid var(--edge);padding-bottom:max(12px,env(safe-area-inset-bottom))}
+.tide-head h2 {margin:0;font-size:17px;letter-spacing:.04em}
+.tide-sheet .tide-x {font-size:23px;border-radius:50%;background:var(--foam);height:36px;width:36px;line-height:1}
+.tide-body {padding:12px 20px 24px}
+.tide-sheet h3 {font-size:16px;margin:21px 0 4px;letter-spacing:.04em}
+.tide-body>h3:first-child {margin-top:6px}
+.tide-muted,.tide-sheet small {font-size:12px;color:var(--mist)}
+.tide-muted {margin:2px 0 12px}
+.tide-sheet .tide-link,.shoal-card .tide-link {font-weight:600;font-size:13px;color:var(--water);min-height:42px;padding:0 6px}
+#ocean {--paper:#091326;--deep:#f2f6ff;--water:#89e3f3;--mist:#abbbd7;--foam:#192d49;--edge:#26364e;width:min(540px,calc(100vw - 14px));background:#081224;scrollbar-width:none;max-height:calc(100dvh - 24px);color-scheme:dark}
+#ocean .tide-head {background:#060d1fec;border-bottom:none;padding:15px 21px 6px;color:#f8f8ff}
+#ocean .tide-head h2 {font:600 20px/1.5 'Songti SC','Noto Serif CJK SC',serif;letter-spacing:.11em}
+#ocean .tide-x {background:#c9eaff10;border:1px solid #c9eaff30;color:#dfedff}
+.universe {background:linear-gradient(180deg,#060d1f 0,transparent 39%,transparent 67%,#081224 99%),url('/static/cosmos/milky-way.webp') center center/cover;isolation:isolate;padding-top:8px}
+.tide-stats {display:grid;grid-template-columns:repeat(3,1fr);margin:3px 16px 0}
+.tide-stats div {display:grid;justify-items:center;gap:1px;color:#bfcfe3;font-size:12px;position:relative;letter-spacing:.05em}
+.tide-stats div+div:before {content:'';position:absolute;left:0;top:21%;height:58%;width:1px;background:linear-gradient(transparent,#c1d4f34f,transparent)}
+.tide-stats b {font:normal 27px/1.3 Georgia,serif;color:#fff;font-variant-numeric:tabular-nums;text-shadow:0 0 16px #9ecffb77}
+.tide-map {width:100%;position:relative;aspect-ratio:1/.97;isolation:isolate;--pan:0px;--tilt:0px}
+.tide-dust {position:absolute;inset:0;width:100%;height:100%;pointer-events:none}
+.tide-map button {position:absolute;width:32%;aspect-ratio:1;transform:translate(-50%,-50%);border-radius:50%;isolation:isolate;touch-action:manipulation}
+.tide-map .tide-you {width:36%;top:45.6%;left:50%;background:url('/static/cosmos/gaia.webp') center/contain no-repeat;filter:drop-shadow(-5px -5px 14px #5caff75c);transform:translate(calc(-50% + var(--pan)),calc(-50% + var(--tilt)));transition:transform .55s ease-out}
+.tide-map [data-orbit=profile] {left:24%;top:18%;--sz:127%;--hue:#f2c99a;--planet:url('/static/cosmos/amber.webp')}
+.tide-map [data-orbit=task] {left:81%;top:26%;--sz:54%;--hue:#8cf3ff;--planet:url('/static/cosmos/glacier.webp')}
+.tide-map [data-orbit=fact] {left:20%;top:66%;--sz:60%;--hue:#ffbc8a;--planet:url('/static/cosmos/ember.webp')}
+.tide-map [data-orbit=diary] {left:73%;top:74%;--sz:76%;--hue:#b5acff;--planet:url('/static/cosmos/iris.webp')}
+.planet-skin {position:absolute;inset:0;display:block;pointer-events:none;background:var(--planet) center / var(--sz) auto no-repeat;filter:drop-shadow(0 0 11px color-mix(in srgb,var(--hue) 32%,transparent));transform:translate(calc(var(--pan) * -.45),calc(var(--tilt) * -.45));transition:transform .55s ease,filter .45s;overflow:visible}
+[data-orbit=profile] .planet-skin {inset:-18%;background-size:96% auto}
+.planet-label {display:flex;align-items:baseline;justify-content:center;gap:5px;position:absolute;top:79%;left:50%;transform:translateX(-50%);font-size:13px;font-weight:500;white-space:nowrap;letter-spacing:.03em;color:#f4f7ff;text-shadow:0 2px 3px #000,0 0 7px #030923,0 0 12px #030923}
+[data-orbit=diary] .planet-label {top:86%}
+.planet-label b {font:normal 15px Georgia,serif;color:var(--hue)}
+.tide-node[aria-pressed=true] .planet-skin,.tide-node:focus-visible .planet-skin {transform:scale(1.13);filter:drop-shadow(0 0 12px var(--hue))}
+.tide-node[aria-pressed=true] .planet-label {color:var(--hue)}
+.tide-invite {font-size:12px;color:#a1b8d4;text-align:center;letter-spacing:.11em;margin-top:-6px}
+.tide-hero,.tide-focus {border-top:1px solid #a6d5f137;padding:15px 2px 4px;margin-top:4px}
+.tide-hero small {color:#a5dff4;letter-spacing:.09em}
+.tide-hero p {margin:7px 0 1px;font:500 17px/1.78 'Songti SC','Noto Serif CJK SC',serif;white-space:pre-wrap}
+.tide-focus h3 {margin:0}
+#ocean .tide-record[data-basis=inferred] small {color:#f8c18d}
+#ocean .tide-calendar .tide-day:not(:disabled) {background:#20405a;color:#cbf4fc}
+#ocean .tide-calendar .tide-day[aria-pressed=true] {background:#97e6ea;color:#07132a}
+#ocean .tide-label {font-size:12px}
+.tide-record {position:relative;margin:11px 0;padding:0 0 0 13px;border-left:2px solid #8acecd}
+.tide-record[data-basis=inferred] {border-color:#e5ae68}
+.tide-record[data-basis=inferred] small {color:#895013}
+.tide-record p,.fish-log p {white-space:pre-wrap;margin:4px 0;line-height:1.75}
+.tide-tags {display:flex;flex-wrap:wrap;gap:7px;margin-top:10px}
+.tide-tags .tide-tag {white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:100%;border-radius:32px;padding:8px 13px;background:var(--foam);font-size:13px}
+.tide-tabs .tide-link {min-width:40px}
+.tide-tabs .tide-link[aria-label] {font-size:23px}
+.tide-tabs .tide-link:disabled {opacity:.25}
+.tide-tabs h3 {margin:0}
+.tide-calendar {display:grid;grid-template-columns:repeat(7,minmax(0,1fr));gap:3px;font-size:13px;text-align:center;margin-bottom:22px}
+.tide-calendar span {color:var(--mist);padding-bottom:5px}
+.tide-calendar .tide-day {font-variant-numeric:tabular-nums;min-height:37px;border-radius:12px;background:#dcf3f0;color:#125a60;font-weight:600}
+.tide-calendar .tide-day:disabled {color:#809499;background:transparent;font-weight:400}
+.tide-calendar .tide-day[aria-pressed=true] {background:#125765;color:white}
+.shoal-card {margin:8px 0;padding:13px;border-radius:16px;border:1px solid var(--edge);background:linear-gradient(110deg,#f4fcfc,#edf5ff);white-space:normal;max-width:100%;box-sizing:border-box;min-width:0}
+.shoal-card strong {display:block;margin:0 0 6px;font-size:13px}
+.tide-body .shoal-line,.shoal-card .shoal-line {display:grid;grid-template-columns:auto minmax(0,1fr) auto;align-items:center;gap:8px;text-align:left;width:100%;border-top:1px solid var(--edge);padding:12px 0;font-size:13px}
+.fish-no {color:var(--water);font-weight:600}
+.fish-state {white-space:nowrap;color:var(--mist);font-size:12px}
+.shoal-line[data-state=running] .fish-state {color:#09745f}
+.tide-date {display:block;margin:16px 0 5px}
+.fish-log>div {padding:12px 0;border-bottom:1px solid var(--edge)}
+.fish-log .fish-tool p {font-size:12px;max-height:160px;overflow:auto;border-radius:10px;background:#eaf2f6;padding:9px}
+.fish-log .fish-task {color:var(--water)}
+.tide-foot .fish-stop {color:#963f41;border:1px solid #ddbabb;border-radius:20px;padding:8px 13px;font-size:13px}
+@media(max-width:350px){.tide-body{padding-inline:12px}.planet-label{font-size:12px;gap:3px}.tide-stats b{font-size:24px}}
+@media(prefers-reduced-motion:reduce){.tide-map button,.planet-skin{transition:none}}

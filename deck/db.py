@@ -114,6 +114,14 @@ CREATE TABLE IF NOT EXISTS sessions (
 );
 CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id, updated_at DESC);
 
+CREATE TABLE IF NOT EXISTS fish_runs (
+    id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    batch TEXT NOT NULL, slot INTEGER NOT NULL, title TEXT NOT NULL,
+    state TEXT NOT NULL, events TEXT NOT NULL, created REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS fish_history ON fish_runs(session_id,created);
+
 CREATE TABLE IF NOT EXISTS messages (
     id         INTEGER PRIMARY KEY AUTOINCREMENT,
     session_id TEXT    NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,

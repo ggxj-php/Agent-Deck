@@ -45,6 +45,7 @@ from .. import (
     sandbox,
     settings,
     share,
+    shoal,
     state_store,
     store,
     uploads,
@@ -340,6 +341,7 @@ async def lifespan(_app):
     _start_upload_sweeper()
     # 备用网关体检：启动就查一次，之后每 30 秒一次；没配 token 的话它自己不查也不发。
     gateway_tool.start_monitor()
+    shoal.recover()
     stop_mail = mail_queue.start()
     stop_growth = memory_growth.start()
     try:
@@ -1416,7 +1418,9 @@ def chat(req: ChatRequest, request: Request):
             agent = DeckAgent(messages=history, cut_off=bool(sess["cut_off"]),
                               owner=owner_id, interactive=interactive,
                               session_id=req.session_id,
-                              memory_source=memory_source)
+                               memory_source=memory_source)
+            if shoal.eligible(memory_source):
+                agent.school = shoal.School(owner_id, req.session_id, lambda: turn.cancelled)
             # 系统提示词可能在后台/配置里被改过：每个新回合都按当前版本重建。
             # 摘要只用于检测“是否变化”，真正注入仍由 DeckAgent 用当前 prompt 完成。
             current_prompt = settings.system_prompt()
@@ -1552,6 +1556,30 @@ def chat(req: ChatRequest, request: Request):
     )
 
 
+@app.get('/api/shoal')
+def fish_history(request: Request, session_id: str, batch: str = '', before: int = 0):
+    owner = _user_of(request)['id']
+    if not store.get(owner, session_id) or not 0 <= before < 2**63:
+        raise HTTPException(status_code=404, detail='会话不存在')
+    return JSONResponse({'items': shoal.history(owner, session_id, batch, before)},
+                        headers={'Cache-Control': 'private, no-store'})
+
+
+class FishStop(BaseModel):
+    session_id: str
+    id: str
+
+
+@app.post('/api/shoal/stop')
+def fish_stop(req: FishStop, request: Request):
+    owner = _user_of(request)['id']
+    if request.headers.get('X-Fish-Action') != '1':
+        raise HTTPException(status_code=400, detail='缺少操作标记')
+    if not store.get(owner, req.session_id):
+        raise HTTPException(status_code=404, detail='会话不存在')
+    return {'ok': shoal.stop(owner, req.session_id, req.id)}
+
+
 class ChatStop(BaseModel):
     session_id: str
 
@@ -1568,6 +1596,7 @@ def chat_stop(req: ChatStop, request: Request):
     if not turn or turn.owner_id != user["id"]:
         return {"ok": False, "reason": "没有在跑的回复"}
     turn.cancel()
+    shoal.stop_session(user['id'], req.session_id)
     return {"ok": True}
 
 

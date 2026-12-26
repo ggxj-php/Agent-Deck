@@ -3309,14 +3309,23 @@ function handleEvent(turn, event) {
       contentChunk(turn, event.text);
       break;
     case 'tool_pending':
+      if (event.name === 'delegate_fish') { showLoading(turn, '正在分配小鱼任务…'); break; }
       // 模型正在生成工具参数（画图那一大段 HTML 可能要十几秒）：先显示进度
       showLoading(turn, `正在准备 ${event.name}…`);
       break;
     case 'tool_start':
+      if (event.name === 'delegate_fish') break;
       // send_sticker 不用画工具卡片，紧接着的 sticker 事件就是它的样子
       if (event.name !== 'send_sticker') toolStart(turn, event.name, event.arguments);
       break;
+    case 'shoal':
+      settleThinking(turn);
+      turn.content = null;
+      window.Tides?.watch(turn, event);
+      scrollToBottom();
+      break;
     case 'tool_end':
+      if (event.name === 'delegate_fish') { showLoading(turn, '正在汇总…'); break; }
       toolEnd(turn, event.name, event.result);
       // Git 工具跑完可能刚生成待确认记录：工具结果一到就拉一次
       refreshGitApprovals();
