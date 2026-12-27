@@ -34,6 +34,7 @@ from pydantic import BaseModel, Field
 
 from .. import (
     auth,
+    browser,
     captcha,
     cleanup,
     context,
@@ -1888,6 +1889,7 @@ TAKEOVER_HTML = """<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"
   <button data-z="fit" class="on">适应</button>
   <button data-z="0.5">50%</button><button data-z="1">100%</button>
   <button data-z="1.5">150%</button><button data-z="2">200%</button>
+  <span style="flex:none;color:#ccc;font-size:12px">接管连通后允许音视频，缺图时可手动刷新远端网页</span>
 </div>
 <div id="scroller"><div id="wrap"><iframe id="v" src="/novnc/vnc_lite.html?autoconnect=true&resize=off&path=api/takeover/ws&v=4"></iframe></div></div>
 <script>
@@ -1975,7 +1977,15 @@ async def takeover_ws(ws: WebSocket):
             pass
 
     try:
-        await asyncio.gather(pump_to_up(), pump_to_down())
+        # 任一端断开立即恢复资源策略，不能等另一端也主动退出。
+        pumps = [asyncio.create_task(pump_to_up()), asyncio.create_task(pump_to_down())]
+        try:
+            with browser.takeover_media(user['id']):
+                await asyncio.wait(pumps, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            for task in pumps:
+                task.cancel()
+            await asyncio.gather(*pumps, return_exceptions=True)
     finally:
         try:
             await upstream.close()

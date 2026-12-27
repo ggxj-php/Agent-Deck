@@ -4,7 +4,7 @@
 - 一个 Chromium 实例、每个用户一个 BrowserContext（登录态隔离，省内存）；
 - 所有 Playwright 操作跑在**单独的线程**里（Playwright 的 sync API 要求单线程），
   其它线程通过队列提交任务，避免 greenlet 跨线程报错；
-- 默认拦掉图片/字体/媒体渲染（省内存，图要下载走 context.request 另取）；
+- 默认加载图片、字体，仅限制音视频；本人接管期间允许媒体请求；
 - 每个用户一个步骤预算（BROWSER_MAX_STEPS），超了直接拒绝，配合 core 的熔断；
 - 空闲自动关 Context / 关浏览器，避免 2~4G 小机器被吃满。
 """
@@ -14,6 +14,8 @@ import re
 import threading
 import time
 import zipfile
+from contextlib import contextmanager
+from functools import partial
 from urllib.parse import urlparse
 
 from . import sandbox
@@ -31,6 +33,24 @@ from .config import (
 WORKSPACE = os.path.join(PROJECT_ROOT, "workspace")
 BROWSER_DIR = os.path.join(WORKSPACE, "browser")
 MAX_IMAGES = 40
+
+# noVNC 连接在 Web 线程，路由在浏览器线程。接管入口只提供账号，没有会话 ID。
+_takeovers = {}
+_takeover_lock = threading.Lock()
+
+
+@contextmanager
+def takeover_media(uid):
+    """同一账号多窗口/重连时，最后一个连接断开才恢复省流。"""
+    with _takeover_lock:
+        _takeovers[uid] = _takeovers.get(uid, 0) + 1
+    try:
+        yield
+    finally:
+        with _takeover_lock:
+            _takeovers[uid] -= 1
+            if not _takeovers[uid]:
+                del _takeovers[uid]
 
 
 def session_key(owner):
@@ -243,13 +263,16 @@ class BrowserManager:
         self._browser = await self._pw.chromium.launch(**kwargs)
         self._started = time.time()
 
-    async def _route(self, route):
+    async def _route(self, route, owner=None):
         try:
-            rtype = route.request.resource_type
-            if BROWSER_BLOCK_ASSETS and rtype in ("image", "media", "font"):
-                await route.abort()
-            else:
-                await route.continue_()
+            if BROWSER_BLOCK_ASSETS and route.request.resource_type == 'media':
+                uid = owner[0] if isinstance(owner, tuple) else owner
+                with _takeover_lock:
+                    taking_over = uid in _takeovers
+                if not taking_over:
+                    await route.abort()
+                    return
+            await route.continue_()
         except Exception:                       # noqa: BLE001
             try:
                 await route.continue_()
@@ -272,7 +295,7 @@ class BrowserManager:
         )
         ctx.set_default_timeout(BROWSER_TIMEOUT_MS)
         ctx.set_default_navigation_timeout(BROWSER_TIMEOUT_MS)
-        await ctx.route("**/*", self._route)
+        await ctx.route("**/*", partial(self._route, owner=owner))
         sess = _Session(ctx)
         sess.page = await ctx.new_page()
 
