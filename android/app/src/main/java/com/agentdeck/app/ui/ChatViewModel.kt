@@ -2087,14 +2087,20 @@ class ChatViewModel(private val api: DeckApi) : ViewModel() {
         refreshQueue()
         // 一轮结束（含只点停止）：核对最新历史、队列与 live，下一轮或重连靠它对齐
         val keepNotices = turn.tailNotices.toList()
-        // 被停止的轮次：保留本地气泡（半句、未回执工具卡与「已停止」提示），历史只用来补编号
-        val preserveTurnId = if (turn.stopped != null) turn.turnId else ""
+        // 本轮本地气泡要保留：半句、未回执工具卡、「已停止」提示，以及正常跑完时的
+        // 执行过程（思考/工具链）——历史接口只回正文与段落编号，直接用它覆盖会把
+        // 工具链刷没。历史只用来补编号/记忆数（见 preserveLocalBubble）。
+        val preserveTurnId = turn.turnId
+        // 拍下收尾后的本地气泡（含工具链/思考）：即使对账请求在途时被别的刷新盖掉，
+        // 也能用这份快照把它接回来，而不是只剩历史正文。
+        val keepBubble = _state.value.messages.lastOrNull { it.id == turn.assistantLocalId }
         viewModelScope.launch {
             reconcileHistory(
                 sessionId,
                 thenReattach = false,
                 keepNotices = keepNotices,
                 preserveTurnId = preserveTurnId,
+                keepBubble = keepBubble,
             )
         }
     }
@@ -3705,6 +3711,7 @@ class ChatViewModel(private val api: DeckApi) : ViewModel() {
         thenReattach: Boolean = true,
         keepNotices: List<String> = emptyList(),
         preserveTurnId: String = "",
+        keepBubble: UiMessage? = null,
     ) {
         if (sessionEpoch < 0) return
         val epoch = sessionEpoch
@@ -3726,11 +3733,13 @@ class ChatViewModel(private val api: DeckApi) : ViewModel() {
         }
         if (_state.value.locatingMessageId > 0L) return
         val loaded = parseHistory(page)
-        val merged = if (preserveTurnId.isNotBlank()) {
-            preserveStoppedBubble(loaded, keepNotices, preserveTurnId)
-        } else {
-            withTailNotices(loaded, keepNotices)
-        }
+        val merged = TurnKeep.preserveLocalBubble(
+            local = _state.value.messages,
+            loaded = loaded,
+            notices = keepNotices,
+            turnId = preserveTurnId,
+            keep = keepBubble,
+        )
         syncNextId(merged)
         lastHistory = page.history
         _state.update { state ->
@@ -3755,98 +3764,6 @@ class ChatViewModel(private val api: DeckApi) : ViewModel() {
         if (thenReattach && epoch == sessionEpoch && _state.value.currentSessionId == sessionId) {
             runCatching { reattachIfRunning(reloadIfCutOff = false, onlyRunning = true) }
         }
-    }
-
-    /** 历史重拉后把本轮本地提示补回最后一条助手消息（避免刚显示的「已停止」被刷掉）。 */
-    private fun withTailNotices(messages: List<UiMessage>, notices: List<String>): List<UiMessage> {
-        val extra = notices.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
-        if (extra.isEmpty()) return messages
-        val last = messages.lastOrNull()
-        if (last != null && last.role == Role.ASSISTANT) {
-            val existing = last.blocks.filterIsInstance<Block.Notice>().map { it.text }.toSet()
-            val add = extra.filterNot { it in existing }
-            if (add.isEmpty()) return messages
-            return messages.dropLast(1) + last.copy(blocks = last.blocks + add.map { Block.Notice(it) })
-        }
-        // 首字前就停下的轮次历史里只有提问：只挂一条提示气泡，不补造正文
-        return messages + UiMessage(
-            id = messages.maxOfOrNull { it.id }?.plus(1L) ?: 1L,
-            role = Role.ASSISTANT,
-            blocks = extra.map { Block.Notice(it) },
-            outcome = TurnOutcome.INTERRUPTED,
-        )
-    }
-
-    /**
-     * 停止后的核对：历史里属于本轮的半句只用来补编号与记忆数，
-     * 本地气泡保留（含未回执的工具卡与「已停止」提示），避免一刷新就把半句/工具卡刷没。
-     */
-    private fun preserveStoppedBubble(
-        loaded: List<UiMessage>,
-        notices: List<String>,
-        turnId: String,
-    ): List<UiMessage> {
-        val live = _state.value.messages.lastOrNull { it.role == Role.ASSISTANT && it.turnId == turnId }
-            ?: return withTailNotices(loaded, notices)
-        val last = loaded.lastOrNull()
-        val histSame = last != null && last.role == Role.ASSISTANT && last.turnId == turnId
-        if (last != null && last.role == Role.ASSISTANT && !histSame) {
-            // 历史末尾不是本轮（极少见）：不保留旧气泡，免得错序或重复
-            return withTailNotices(loaded, notices)
-        }
-        val prefix = if (histSame) loaded.dropLast(1) else loaded
-        val histBubble = if (histSame) last else null
-        val mergedBubble = mergeStoppedBubble(live, histBubble, notices)
-            .let { it.copy(id = (prefix.maxOfOrNull { m -> m.id } ?: 0L) + 1L) }
-        return prefix + mergedBubble
-    }
-
-    /** 把历史里本轮的段编号/记忆数补到本地被停止的气泡上，并补回本地提示。 */
-    private fun mergeStoppedBubble(live: UiMessage, hist: UiMessage?, notices: List<String>): UiMessage {
-        val histIds: Map<Int, Long> = buildMap {
-            hist?.blocks?.forEach { block ->
-                val seg = when (block) {
-                    is Block.Text -> block.segment
-                    is Block.Ask -> block.segment
-                    else -> -1
-                }
-                val id = when (block) {
-                    is Block.Text -> block.messageId
-                    is Block.Ask -> block.messageId
-                    else -> 0L
-                }
-                if (seg >= 0 && id > 0L && (block !is Block.Text || hasVisibleText(block.markdown))) {
-                    put(seg, id)
-                }
-            }
-        }
-        var blocks = live.blocks
-        if (histIds.isNotEmpty()) {
-            blocks = blocks.map { block ->
-                when (block) {
-                    is Block.Text -> histIds[block.segment]?.let { block.copy(messageId = it) } ?: block
-                    is Block.Ask -> histIds[block.segment]?.let { block.copy(messageId = it) } ?: block
-                    else -> block
-                }
-            }
-        }
-        val existing = blocks.filterIsInstance<Block.Notice>().map { it.text }.toSet()
-        val extra = notices.map { it.trim() }.filter { it.isNotEmpty() && it !in existing }.distinct()
-        val serverId = hist?.serverId?.takeIf { it > 0L } ?: live.serverId
-        val memoryCount = hist?.memoryCount ?: live.memoryCount
-        val memoryMessageId = when {
-            memoryCount <= 0 -> 0L
-            hist != null && hist.memoryMessageId > 0L -> hist.memoryMessageId
-            serverId > 0L -> serverId
-            else -> live.memoryMessageId
-        }
-        return live.copy(
-            blocks = blocks + extra.map { Block.Notice(it) },
-            serverId = serverId,
-            turnId = live.turnId.ifBlank { hist?.turnId.orEmpty() },
-            memoryCount = memoryCount,
-            memoryMessageId = memoryMessageId,
-        )
     }
 
     /**
