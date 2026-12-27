@@ -270,8 +270,8 @@ class _Fish:
                     result = "不允许此操作，请直接回答。"
                 elif signature in seen:
                     result = seen[signature]
-                elif searches.get(name, 0) >= 2:
-                    result = "本轮同类检索已达上限，按已有资料回答。"
+                elif searches.get(name, 0) >= 2 or not self.school.reserve(name):
+                    result = "本轮工具或检索已达上限，按已有资料回答。"
                 else:
                     budget -= 1
                     if name in (
@@ -368,8 +368,14 @@ class School:
         self.batch = secrets.token_hex(12)
         self.used = False
         self.effects = []
+        self._budget_lock = threading.Lock()
+        self._reserve = None
 
-    def run(self, raw, specs):
+    def reserve(self, name):
+        with self._budget_lock:
+            return self._reserve is None or self._reserve(name)
+
+    def run(self, raw, specs, *, reserve=None):
         if self.used or self.cancelled():
             return "本轮不再派遣，请自行收尾。"
         self.used = True
@@ -411,6 +417,7 @@ class School:
                         ),
                     )
             _active.update({f.uid: f for f in children})
+        self._reserve = reserve
         try:
             with ThreadPoolExecutor(max_workers=len(children), thread_name_prefix="fish") as pool:
                 results = list(pool.map(lambda f: f.run(tools), children))
@@ -421,6 +428,7 @@ class School:
                 results, ensure_ascii=False
             )
         finally:
+            self._reserve = None
             with _lock:
                 for f in children:
                     _active.pop(f.uid, None)

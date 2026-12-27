@@ -64,7 +64,7 @@ from .tools.sticker import IMMUNITY_MOOD, MOODS, immunity_allowed, pick_sticker
 
 
 # 搜索类工具在一轮提问里最多调几次（提示词管不住模型，这里硬拦）
-SEARCH_TOOLS = ("web_search", "search_knowledge", "search_meme_wiki")
+SEARCH_TOOLS = ("web_search", "search_knowledge", "search_meme_wiki", "ultra_search")
 TURN_SEARCH_LIMIT = 2
 SEARCH_LIMITS = {"search_meme_wiki": 2}
 
@@ -1812,8 +1812,7 @@ class DeckAgent:
                         plan["args"] = {}
                         if name == "web_search":
                             hint = (
-                                "当前搜索结果如果不理想，不要再重复 web_search，"
-                                "改用兜底搜索工具 ultra_search；拿到结果后直接作答。"
+                                "普通搜索低分时已按权限自动尝试兜底；不要重复 web_search 或付费查询。"
                             )
                         elif name == "search_meme_wiki":
                             hint = (
@@ -1867,7 +1866,21 @@ class DeckAgent:
                             turn_metrics.tool_started(name)
                             yield {'type':'shoal', 'batch':school.batch, 'session_id':self.session_id}
                             try:
-                                plan["result"] = school.run(plan["_fish_args"], specs)
+                                def reserve_child_tool(tool):
+                                    # 主轮在等待 School，子线程由 School 串行预占预算。
+                                    if fuse.is_blocked(tool):
+                                        return False
+                                    # 搜索次数由每条鱼独立统计，不读写主会话 search_counts。
+                                    fuse.observe_call()
+                                    return not fuse.is_blocked(tool)
+
+                                available = [
+                                    spec for spec in specs
+                                    if not fuse.is_blocked(spec['function']['name'])
+                                ]
+                                plan["result"] = school.run(
+                                    plan["_fish_args"], available, reserve=reserve_child_tool
+                                )
                                 # 复用主轮记忆校验和 UI 事件，不能伪造主模型工具回执或重跑工具。
                                 for effect, params, output in school.effects:
                                     raw = json.dumps(params, ensure_ascii=False)

@@ -219,6 +219,55 @@ def test_bad_args_and_turn_cap(pool):
     assert len(s.history(1, "1a")) == 1
 
 
+@pytest.mark.parametrize("budget, count", [(1, 0), (10, 4)])
+def test_two_fish_share_fuse_but_count_searches_independently(pool, budget, count):
+    import test_memory_flow as flow
+
+    from deck import core
+
+    flow.env.__wrapped__(pool)
+    pool.setattr(core, "TURN_TOOL_BUDGET", budget)
+    school, raw = batch(2)
+    agent, _, _ = flow._agent(
+        pool,
+        [
+            {"role": "assistant", "content": "", "tool_calls": [flow._tool(s.NAME, raw)]},
+            {"role": "assistant", "content": "汇总"},
+        ],
+        specs=[flow._spec("web_search")],
+        session_id="1a",
+    )
+    agent.school = school
+    calls = []
+
+    def query(messages, *args, **kw):
+        if len(messages) == 2:
+            yield (
+                "message",
+                {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [
+                        dict(
+                            flow._tool(
+                                "web_search",
+                                json.dumps({"keyword": messages[1]["content"] + str(i)}),
+                            ),
+                            id=str(i),
+                        )
+                        for i in range(3)
+                    ],
+                },
+            )
+        else:
+            yield from reply(messages)
+
+    pool.setattr(s.llm, "stream_chat", query)
+    pool.setattr(s, "invoke", lambda *args: calls.append(args) or "结果")
+    list(agent.ask_stream("派小鱼"))
+    assert len(calls) == count
+
+
 def test_retry(pool):
     calls = []
 
