@@ -219,6 +219,67 @@ def test_bad_args_and_turn_cap(pool):
     assert len(s.history(1, "1a")) == 1
 
 
+@pytest.mark.parametrize("child", [False, True])
+@pytest.mark.parametrize("mode", ["direct", "vision", "disabled", "broken"])
+def test_screenshot_next_turn(pool, tmp_path, child, mode):
+    from pathlib import Path
+
+    import test_memory_flow as flow
+    from PIL import Image
+
+    from deck import core, sandbox, tools
+    from deck.tools import browser, docs
+
+    pool.setattr(sandbox, "WORKSPACE", str(tmp_path))
+    pool.setattr(s.settings, "chat_supports_image", lambda: mode != "vision")
+
+    def screenshot(key):
+        assert key == (1, "1a")
+        path = Path(sandbox.browser_workspace()) / "shot-test.png"
+        Image.new("RGB", (100, 80), "green").save(path)
+        if mode == "broken":
+            path.write_bytes(b"broken")
+        return {"path": str(path), "url": "https://example.org/", "title": "示例"}
+
+    from types import SimpleNamespace
+
+    pool.setattr(browser.browser, "manager", lambda: SimpleNamespace(screenshot=screenshot))
+    pool.setattr(browser, "_download_link", lambda path: "/d/link/shot-test.png")
+    pool.setattr(docs, "_describe_image", lambda *a: ("绿色网页", None))
+    names = ["browser_screenshot", "get_time"]
+    specs = [flow._spec(n) for n in names + (["read_img"] if mode != "disabled" else [])]
+    if child:
+        seen = scripted(pool, [(n, {}) for n in names])
+        assert "结论" in run(*batch(1), specs)
+        messages = seen[1][0]
+        public = str(s.history(1, "1a"))
+    else:
+        flow.env.__wrapped__(pool)
+        agent, llm, _ = flow._agent(
+            pool,
+            [
+                {"role": "assistant", "content": "", "tool_calls": [flow._tool(n) for n in names]},
+                {"role": "assistant", "content": "结束"},
+            ],
+            specs=specs,
+            session_id="1a",
+        )
+        pool.setattr(core, "execute", tools.execute)
+        pool.setattr(s.settings, "tool_groups", lambda: None)
+        public = str(list(agent.ask_stream("看看网页截图")))
+        messages = llm.calls[1]["messages"]
+    receipts = [m["content"] for m in messages if m["role"] == "tool"]
+    assert len(receipts) == 2 and "/d/link/" in receipts[0] and "/d/link/" in public
+    assert "browser/1/shot-test.png" in receipts[0]
+    assert "base64," not in public + str(receipts) and str(tmp_path) not in public
+    if mode == "direct":
+        assert [m["role"] for m in messages[-3:]] == ["tool", "tool", "user"]
+        assert messages[-1]["content"][1]["image_url"]["url"].startswith("data:image/")
+    else:
+        assert "base64," not in str(messages)
+        assert ("绿色网页" if mode == "vision" else "未自动读图") in receipts[0]
+
+
 @pytest.mark.parametrize("budget, count", [(1, 0), (10, 4)])
 def test_two_fish_share_fuse_but_count_searches_independently(pool, budget, count):
     import test_memory_flow as flow

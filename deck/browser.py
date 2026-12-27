@@ -747,7 +747,8 @@ class BrowserManager:
         self._step(sess)
         outdir = _output_dir(owner)
         os.makedirs(outdir, exist_ok=True)
-        path = os.path.join(outdir, time.strftime("shot-%Y%m%d-%H%M%S.png"))
+        # 同一会话的大鱼、小鱼可能在一秒内各截一次，不能互相覆盖。
+        path = os.path.join(outdir, f"shot-{time.time_ns()}.png")
         await sess.page.screenshot(path=path, full_page=False)
         return {"ok": True, "path": path, "url": sess.page.url, "title": await sess.page.title()}
 
