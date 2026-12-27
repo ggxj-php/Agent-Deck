@@ -43,16 +43,22 @@ class ChatService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_STOP_TURN) {
-            // 通知栏的「停止」：先叫服务器别跑了，再掐掉本地这条流
+            // 通知栏的「停止」交给 ViewModel 走与页面按钮相同的流程：带上当前轮次发
+            // POST /api/chat/stop，但保留原 SSE 连接，等同一轮的 stopped 回执收尾。
+            val handler = ChatForeground.onNotificationStop
+            if (handler != null) {
+                Handler(Looper.getMainLooper()).post { handler() }
+                return START_NOT_STICKY
+            }
+            // ViewModel 不在（进程被重建等）时的兜底：只叫服务器停，不假装用户点了停止
             val session = intent.getStringExtra(EXTRA_SESSION).orEmpty()
+            val turnId = ChatForeground.turnId
             if (session.isNotEmpty()) {
                 val api = DeckApp.instance.api
                 kotlinx.coroutines.CoroutineScope(Dispatchers.IO).launch {
-                    runCatching { api.requestStop(session) }
+                    runCatching { api.requestStop(session, turnId.takeIf { it.isNotBlank() }) }
                 }
             }
-            // 标记一下「是用户自己停的」，否则 ViewModel 会把这条断流画成红色报错
-            ChatForeground.userStopped = true
             DeckApp.instance.api.cancelChat()
             ChatForeground.reset()
             stopSelfSafely()
@@ -62,7 +68,14 @@ class ChatService : Service() {
         val text = intent?.getStringExtra(EXTRA_TEXT)?.takeIf { it.isNotBlank() } ?: "正在回复…"
         ChatForeground.text = text
         lastText = text
+        // 系统要求 startForegroundService 之后必须尽快 startForeground：
+        // 哪怕这一轮已经结束（stop 早于服务启动，比如刚发出就被 4xx 拒绝），也要先挂上前台
         startForegroundCompat(buildRunning(text))
+        if (!ChatForeground.onServiceStarted()) {
+            stopSelfSafely()
+            ChatForeground.onServiceDestroyed()
+            return START_NOT_STICKY
+        }
         acquireLocks()
         startTicker()
         return START_NOT_STICKY
@@ -75,6 +88,7 @@ class ChatService : Service() {
         wakeLock = null
         runCatching { wifiLock?.takeIf { it.isHeld }?.release() }
         wifiLock = null
+        ChatForeground.onServiceDestroyed()
         super.onDestroy()
     }
 
@@ -214,6 +228,14 @@ object ChatForeground {
     @Volatile
     var session: String = ""
 
+    /** 当前回复的轮次号（`X-Turn-Id`），通知栏停止要带上它，避免停到下一轮。 */
+    @Volatile
+    var turnId: String = ""
+
+    /** ViewModel 注册的通知栏停止入口：走「只发停止请求、保留原流等回执」的流程。 */
+    @Volatile
+    var onNotificationStop: (() -> Unit)? = null
+
     /** App 现在是不是在前台：在后台跑完才值得弹「回复完成了」。 */
     @Volatile
     var inForeground: Boolean = false
@@ -223,12 +245,16 @@ object ChatForeground {
     var userStopped: Boolean = false
 
     private var running = false
+    /** 服务的 onStartCommand 已经跑过（已 startForeground）。 */
+    private var serviceLive = false
 
     fun start(context: Context, sessionId: String) {
         ChatService.ensureChannel(context)
-        session = sessionId
-        text = "正在回复…"
-        running = true
+        synchronized(this) {
+            session = sessionId
+            text = "正在回复…"
+            running = true
+        }
         // 后台被系统拦下来最多是个没通知，别让它把发送流程炸了
         runCatching {
             ContextCompat.startForegroundService(
@@ -241,19 +267,36 @@ object ChatForeground {
         }
     }
 
+    /** 服务已挂上前台：返回这一轮是否还需要继续跑（false 表示它启动前就已经结束了）。 */
+    @Synchronized
+    fun onServiceStarted(): Boolean {
+        serviceLive = true
+        return running
+    }
+
+    @Synchronized
+    fun onServiceDestroyed() {
+        serviceLive = false
+    }
+
     /** 更新进度文案（内容尾巴、正在跑的工具名）。服务每秒来取。 */
     fun update(value: String) {
         if (value.isNotBlank()) text = value
     }
 
     fun stop(context: Context) {
-        running = false
+        synchronized(this) {
+            running = false
+            // 服务还没跑起来（或已经销毁）就别急着 stopService：交给 onStartCommand 先挂前台再自我了断
+            if (!serviceLive) return
+        }
         runCatching { context.stopService(Intent(context, ChatService::class.java)) }
     }
 
     fun reset() {
         running = false
         session = ""
+        turnId = ""
         text = ""
     }
 

@@ -36,131 +36,45 @@ object HistoryParser {
     fun toMessages(items: List<HistoryItem>, stickerUrl: (String, String) -> String): List<UiMessage> {
         val out = ArrayList<UiMessage>()
         var seed = 0L
+        val seen = HashSet<Long>()
+        // 当前打开着的助手轮次气泡下标；遇到用户消息或换轮次立即断开
+        var openTurnIndex = -1
         for (item in items) {
+            if (item.id > 0L && !seen.add(item.id)) continue
             seed += 1
-            // 有数据库 id 就用它：分页时两页各自从 1 编号会撞 key，
-            // 而且「翻旧页不重复」也只能靠稳定 id 判断。老服务端不给 id，退回顺序编号。
             val messageId = if (item.id > 0L) item.id else seed
             when (item.role) {
                 "user" -> {
-                    // 服务端 display() 已经滤掉内部消息，这里再兜一层：
-                    // 老数据、或者服务端哪次漏了，界面上就会冒出紫色「内部图片」气泡。
-                    if (item.text.startsWith(INTERNAL_IMAGE_PREFIX)) continue
-                    // 兼容旧数据：续传那轮把 checkpoint 工具日志拼进了用户正文，只给用户看「继续」。
-                    // 规则同网页端 _cleanHistoryUserText（标记之后的全是给模型的进度，不是人写的）。
-                    val visible = item.text.substringBefore(CHECKPOINT_MARK).trim()
-                    val imageIds = IMAGE_MARK.findAll(visible).map { it.groupValues[1] }.toList()
-                    val files = FILE_MARK.findAll(visible).map { match ->
-                        UploadedFile(
-                            id = match.groupValues[1],
-                            name = match.groupValues[2],
-                            size = match.groupValues[3].toLongOrNull()?.times(1024) ?: 0L,
-                        )
-                    }.toList()
-                    var body = IMAGE_MARK.replace(visible, "")
-                    body = FILE_MARK.replace(body, "")
-                    body = body.replace(Regex("""\n{3,}"""), "\n\n").trim()
-                    if (body.isEmpty() && imageIds.isEmpty() && files.isEmpty()) continue
-                    out.add(
-                        UiMessage(
-                            id = messageId,
-                            role = Role.USER,
-                            blocks = listOf(Block.Text(body.ifEmpty { "（这条消息只有附件）" })),
-                            images = imageIds.map { "/api/uploads/$it" },
-                            files = files,
-                        )
-                    )
+                    openTurnIndex = -1
+                    val ui = parseUser(item, messageId, seed) ?: continue
+                    out.add(ui)
                 }
 
                 "assistant" -> {
-                    val blocks = ArrayList<Block>()
-                    // 代码块范围先算出来：代码里的 [sticker:...] / [[artifact:...]] 只是示例文本，
-                    // 不能当成真标记拆出去（否则会把代码块劈成两半，正文也会被带进代码块）
-                    val codeRanges = codeRanges(item.text)
-                    // 历史里的表情包标记经常卡在句子中间，先挪到最近的句末/换行，
-                    // 和网页端 snapStickersToBoundaries 一个规则（代码块里的标记不动）
-                    val snapped = if (codeRanges.isEmpty()) snapStickersToBoundaries(item.text) else item.text
-                    // 最终交付标记先在正文里抠掉，卡片留到最后统一贴到气泡底部（v5）：
-                    // 标记写在画图那一刻，位置在正文中间，照原位插卡会把一条回复劈成两半。
-                    // 中间产物（两段标记）照旧留在原位，它们本来就属于「执行过程」。
-                    val sunk = ArrayList<Block.Artifact>()
-                    val kept = StringBuilder(snapped.length)
-                    var last = 0
-                    for (match in ARTIFACT.findAll(snapped)) {
-                        // 代码块里的标记只是示例文本，不抠
-                        if (codeRanges.any { match.range.first in it }) continue
-                        if (!isDeliverable(match)) continue
-                        // appendRange 而不是 append(CharSequence, Int, Int)：后者在 Kotlin 里
-                        // 会撞上 append(vararg Any?) 的重载，把下标当值拼进正文（正文末尾多个 0）
-                        kept.appendRange(snapped, last, match.range.first)
-                        sunk.add(
-                            Block.Artifact(
-                                id = match.groupValues[1],
-                                title = match.groupValues[2],
-                                deliverable = true,
-                            )
-                        )
-                        last = match.range.last + 1
-                    }
-                    kept.appendRange(snapped, last, snapped.length)
-                    val text = kept.toString()
-                    // 抠掉标记后偏移整体变了，代码块范围按新文本重算（没抠过就不用重算）
-                    val textCodeRanges = if (sunk.isEmpty()) codeRanges else codeRanges(text)
-                    // 表情包 / 产物标记要被抠出去单独画，抠点落在 `**` 中间会把格式劈成两半，
-                    // 两段各剩半个标记、都渲染成字面量。先把抠点两侧补平衡，再按标记拆块。
-                    val splitRanges = (ARTIFACT.findAll(text) + STICKER.findAll(text))
-                        .filter { mark -> textCodeRanges.none { mark.range.first in it } }
-                        .map { it.range }
-                        .toList()
-                    val rawText = repairInlineSpans(text, splitRanges)
-                    // 补进去的标记会把后面的偏移整体推后，代码块范围按新文本重算
-                    val safeCodeRanges = if (splitRanges.isEmpty()) textCodeRanges else codeRanges(rawText)
-                    var cursor = 0
-                    for (match in ARTIFACT.findAll(rawText)) {
-                        if (safeCodeRanges.any { match.range.first in it }) continue
-                        appendAssistantSegment(
-                            blocks,
-                            rawText.substring(cursor, match.range.first),
-                            stickerUrl,
-                            safeCodeRanges,
-                            cursor,
-                        )
-                        blocks.add(
-                            Block.Artifact(
-                                id = match.groupValues[1],
-                                title = match.groupValues[2],
-                                // 和网页端同一个判断：第三段忽略大小写等于 deliverable 才算最终交付
-                                deliverable = isDeliverable(match),
-                            )
-                        )
-                        cursor = match.range.last + 1
-                    }
-                    appendAssistantSegment(
-                        blocks,
-                        rawText.substring(cursor),
-                        stickerUrl,
-                        safeCodeRanges,
-                        cursor,
-                    )
-                    // 正文渲染完，最终交付卡按标记出现顺序接到最底下
-                    blocks.addAll(sunk)
-                    // 空回复（比如只调了工具）就不占位置
+                    val blocks = parseAssistant(item, messageId, stickerUrl)
                     if (blocks.isEmpty()) continue
-
-                    // 一次回复在库里可能是好几条连续的 assistant（工具调用会拆条），
-                    // 网页端是合并成一个气泡的，这里照做，否则一条回复会裂成好几个。
-                    // 合并会把前一条末尾的交付卡又夹到中间，合完再沉一次。
-                    val previous = out.lastOrNull()
-                    if (previous != null && previous.role == Role.ASSISTANT) {
-                        out[out.lastIndex] = sinkDeliverableCards(
-                            previous.copy(blocks = previous.blocks + blocks),
-                        )
+                    val sameTurn = item.turnId.isNotBlank() &&
+                        openTurnIndex >= 0 &&
+                        openTurnIndex < out.size &&
+                        out[openTurnIndex].role == Role.ASSISTANT &&
+                        out[openTurnIndex].turnId == item.turnId
+                    if (sameTurn) {
+                        val previous = out[openTurnIndex]
+                        out[openTurnIndex] = mergeAssistant(previous, blocks, item)
                     } else {
-                        out.add(
-                            sinkDeliverableCards(
-                                UiMessage(id = messageId, role = Role.ASSISTANT, blocks = blocks),
-                            )
+                        val ui = UiMessage(
+                            id = messageId,
+                            role = Role.ASSISTANT,
+                            blocks = sinkDeliverableCards(
+                                UiMessage(id = messageId, role = Role.ASSISTANT, blocks = blocks)
+                            ).blocks,
+                            turnId = item.turnId,
+                            serverId = item.id,
+                            memoryCount = item.memoryCount.coerceAtLeast(0),
+                            memoryMessageId = if (item.memoryCount > 0 && item.id > 0L) item.id else 0L,
                         )
+                        out.add(ui)
+                        openTurnIndex = if (item.turnId.isNotBlank()) out.lastIndex else -1
                     }
                 }
             }
@@ -168,43 +82,210 @@ object HistoryParser {
         return out
     }
 
+    /** 解析一条历史用户消息；空/纯内部消息返回 null。 */
+    private fun parseUser(item: HistoryItem, messageId: Long, seed: Long): UiMessage? {
+        if (item.text.startsWith(INTERNAL_IMAGE_PREFIX)) return null
+        val visible = item.text.substringBefore(CHECKPOINT_MARK).trim()
+        val imageIds = IMAGE_MARK.findAll(visible).map { it.groupValues[1] }.toList()
+        val files = FILE_MARK.findAll(visible).map { match ->
+            UploadedFile(
+                id = match.groupValues[1],
+                name = match.groupValues[2],
+                size = match.groupValues[3].toLongOrNull()?.times(1024) ?: 0L,
+            )
+        }.toList()
+        var body = IMAGE_MARK.replace(visible, "")
+        body = FILE_MARK.replace(body, "")
+        body = body.replace(Regex("""\n{3,}"""), "\n\n").trim()
+        if (body.isEmpty() && imageIds.isEmpty() && files.isEmpty()) return null
+        return UiMessage(
+            id = messageId,
+            role = Role.USER,
+            blocks = listOf(Block.Text(body.ifEmpty { "（这条消息只有附件）" })),
+            images = imageIds.map { "/api/uploads/$it" },
+            files = files,
+            serverId = item.id,
+            reply = item.reply,
+        )
+    }
+
+    /** 把一条助手历史项解析成内容块，并给正文/问题段标上消息编号与段号。 */
+    private fun parseAssistant(
+        item: HistoryItem,
+        messageId: Long,
+        stickerUrl: (String, String) -> String,
+    ): List<Block> {
+        val segment = item.segment ?: -1
+        val await = item.awaitUser
+        if (await != null && await.question.isNotBlank()) {
+            return listOf(
+                Block.Ask(
+                    question = await.question,
+                    options = await.options,
+                    allowCustom = await.allowCustom,
+                    interactive = false,
+                    messageId = messageId,
+                    segment = segment,
+                )
+            )
+        }
+        val blocks = ArrayList<Block>()
+        val text = item.text
+        val codeRanges = codeRanges(text)
+        val snapped = if (codeRanges.isEmpty()) snapStickersToBoundaries(text) else text
+        val sunk = ArrayList<Block.Artifact>()
+        val kept = StringBuilder(snapped.length)
+        var last = 0
+        for (match in ARTIFACT.findAll(snapped)) {
+            if (codeRanges.any { match.range.first in it }) continue
+            if (!isDeliverable(match)) continue
+            kept.appendRange(snapped, last, match.range.first)
+            sunk.add(
+                Block.Artifact(
+                    id = match.groupValues[1],
+                    title = match.groupValues[2],
+                    deliverable = true,
+                )
+            )
+            last = match.range.last + 1
+        }
+        kept.appendRange(snapped, last, snapped.length)
+        val stripped = kept.toString()
+        val textCodeRanges = if (sunk.isEmpty()) codeRanges else codeRanges(stripped)
+        val splitRanges = (ARTIFACT.findAll(stripped) + STICKER.findAll(stripped))
+            .filter { mark -> textCodeRanges.none { mark.range.first in it } }
+            .map { it.range }
+            .toList()
+        val rawText = repairInlineSpans(stripped, splitRanges)
+        val safeCodeRanges = if (splitRanges.isEmpty()) textCodeRanges else codeRanges(rawText)
+        var cursor = 0
+        for (match in ARTIFACT.findAll(rawText)) {
+            if (safeCodeRanges.any { match.range.first in it }) continue
+            appendAssistantSegment(
+                blocks,
+                rawText.substring(cursor, match.range.first),
+                stickerUrl,
+                safeCodeRanges,
+                cursor,
+                messageId,
+                segment,
+            )
+            blocks.add(
+                Block.Artifact(
+                    id = match.groupValues[1],
+                    title = match.groupValues[2],
+                    deliverable = isDeliverable(match),
+                )
+            )
+            cursor = match.range.last + 1
+        }
+        appendAssistantSegment(
+            blocks,
+            rawText.substring(cursor),
+            stickerUrl,
+            safeCodeRanges,
+            cursor,
+            messageId,
+            segment,
+        )
+        blocks.addAll(sunk)
+        return blocks
+    }
+
+    private fun mergeAssistant(previous: UiMessage, blocks: List<Block>, item: HistoryItem): UiMessage {
+        val merged = sinkDeliverableCards(previous.copy(blocks = previous.blocks + blocks))
+        val memoryCount = if (item.memoryCount > 0) item.memoryCount else merged.memoryCount
+        val memoryMessageId = if (item.memoryCount > 0 && item.id > 0L) item.id else merged.memoryMessageId
+        return merged.copy(
+            memoryCount = memoryCount,
+            memoryMessageId = memoryMessageId,
+            serverId = if (item.id > 0L) item.id else merged.serverId,
+        )
+    }
+
+    /** 一条消息占用的服务端编号集合（用于翻页去重与进展判断）。 */
+    private fun serverIdsOf(message: UiMessage): Set<Long> {
+        val ids = HashSet<Long>()
+        if (message.role == Role.USER) {
+            if (message.serverId > 0L) ids.add(message.serverId)
+            return ids
+        }
+        for (block in message.blocks) {
+            when (block) {
+                is Block.Text -> if (block.messageId > 0L) ids.add(block.messageId)
+                is Block.Ask -> if (block.messageId > 0L) ids.add(block.messageId)
+                else -> Unit
+            }
+        }
+        if (ids.isEmpty() && message.serverId > 0L) ids.add(message.serverId)
+        return ids
+    }
+
+    private fun existingIds(existing: List<UiMessage>): Set<Long> {
+        val ids = HashSet<Long>()
+        for (message in existing) ids.addAll(serverIdsOf(message))
+        return ids
+    }
+
+    private fun isDuplicate(message: UiMessage, seen: Set<Long>): Boolean {
+        val ids = serverIdsOf(message)
+        if (ids.isNotEmpty()) return ids.all { it in seen }
+        // 没有服务端编号（老服务端/本地临时）只能按本地 id 判重
+        return false
+    }
+
     /**
-     * 把「更早的一页」贴到当前列表前面，保持从旧到新。
-     *
-     * 两件小事：
-     * - 按 id 去重。服务端的排他游标本来就不会给重复项，但「翻页期间正好发了新消息、
-     *   又切回来重新加载」这种时序下宁可多挡一层，也不要在列表里留两份同样的气泡。
-     * - 分页切点落在一轮回复中间时把它合回去。一次回复在库里可能拆成好几条连续的
-     *   assistant（工具调用会拆条），[toMessages] 本来就是合并的；如果切点正好在拆分处，
-     *   一页内各自都合不起来，屏幕上就会裂成两个气泡。这里按同一规则补一次。
-     */
-    /**
-     * 这一页里真正没见过的消息有几条。
-     *
-     * 判断「翻页有没有进展」不能看合并后的条数：切点正好落在两页交界的一轮回复中间时，
-     * [prependOlder] 会把它们并成一个气泡，条数一条都不涨，但内容确实补上了。
-     * 按条数比会误判成「游标失效」，接着走全量兜底、把分页彻底关掉。
+     * 这一页里真正没见过的消息有几条（含同一轮新增的段）。
      */
     fun freshCount(older: List<UiMessage>, existing: List<UiMessage>): Int {
         if (older.isEmpty()) return 0
-        val seen = existing.mapTo(HashSet()) { it.id }
-        return older.count { it.id !in seen }
+        val seen = existingIds(existing)
+        val localSeen = existing.mapTo(HashSet()) { it.id }
+        return older.count { message ->
+            val ids = serverIdsOf(message)
+            if (ids.isNotEmpty()) ids.any { it !in seen } else message.id !in localSeen
+        }
     }
 
     fun prependOlder(older: List<UiMessage>, existing: List<UiMessage>): List<UiMessage> {
         if (older.isEmpty()) return existing
-        val seen = existing.mapTo(HashSet()) { it.id }
-        val fresh = older.filterNot { it.id in seen }
+        val seen = existingIds(existing)
+        val localSeen = existing.mapTo(HashSet()) { it.id }
+        val fresh = older.filterNot { message ->
+            val ids = serverIdsOf(message)
+            if (ids.isNotEmpty()) ids.all { it in seen } else message.id in localSeen
+        }
         if (fresh.isEmpty()) return existing
-
         val head = fresh.last()
         val tail = existing.firstOrNull()
-        if (tail != null && head.role == Role.ASSISTANT && tail.role == Role.ASSISTANT) {
-            // 合并后前一条的交付卡会跑到新补的正文前面，再沉一次（v5）
+        if (tail != null && head.role == Role.ASSISTANT && tail.role == Role.ASSISTANT &&
+            head.turnId.isNotBlank() && head.turnId == tail.turnId
+        ) {
             val merged = sinkDeliverableCards(tail.copy(blocks = head.blocks + tail.blocks))
             return fresh.dropLast(1) + merged + existing.drop(1)
         }
         return fresh + existing
+    }
+
+    /** 往下贴更新的一页（定位/双向翻页用）：按服务端编号去重，同轮接缝合并。 */
+    fun appendNewer(newer: List<UiMessage>, existing: List<UiMessage>): List<UiMessage> {
+        if (newer.isEmpty()) return existing
+        val seen = existingIds(existing)
+        val localSeen = existing.mapTo(HashSet()) { it.id }
+        val fresh = newer.filterNot { message ->
+            val ids = serverIdsOf(message)
+            if (ids.isNotEmpty()) ids.all { it in seen } else message.id in localSeen
+        }
+        if (fresh.isEmpty()) return existing
+        val tail = existing.lastOrNull()
+        val head = fresh.first()
+        if (tail != null && tail.role == Role.ASSISTANT && head.role == Role.ASSISTANT &&
+            tail.turnId.isNotBlank() && tail.turnId == head.turnId
+        ) {
+            val merged = sinkDeliverableCards(tail.copy(blocks = tail.blocks + head.blocks))
+            return existing.dropLast(1) + merged + fresh.drop(1)
+        }
+        return existing + fresh
     }
 
     /** 标记第三段忽略大小写等于 `deliverable` 才算最终交付（和网页端 ARTIFACT_MARK 一致）。 */
@@ -217,27 +298,29 @@ object HistoryParser {
         stickerUrl: (String, String) -> String,
         codeRanges: List<IntRange>,
         segmentStart: Int,
+        messageId: Long,
+        segmentIndex: Int,
     ) {
         if (segment.isEmpty()) return
         var cursor = 0
         var plain = StringBuilder()
         for (match in STICKER.findAll(segment)) {
-            // 代码块里的标记只是文本，跳过
             if (codeRanges.any { (segmentStart + match.range.first) in it }) continue
             plain.append(segment, cursor, match.range.first)
             cursor = match.range.last + 1
-            // 贴纸标记前后常带着换行，直接塞进 Text 会渲染成空段落（看起来一大片空白）
             val text = plain.toString().trim('\n', ' ', '\t')
-            if (text.isNotEmpty()) blocks.add(Block.Text(text))
+            if (text.isNotEmpty()) {
+                blocks.add(Block.Text(text, messageId = messageId, segment = segmentIndex))
+            }
             plain = StringBuilder()
-            // 历史里偶尔只有心情没有文件名（[sticker:laugh]），按心情从表情库随机挑一张；
-            // 挑不到就干脆不显示，绝不能插一个空块占地方。
             val url = stickerUrl(match.groupValues[1], match.groupValues[2])
             if (url.isNotBlank()) blocks.add(Block.Sticker(url))
         }
         plain.append(segment.substring(cursor))
         val tail = plain.toString().trim('\n', ' ', '\t')
-        if (tail.isNotEmpty()) blocks.add(Block.Text(tail))
+        if (tail.isNotEmpty()) {
+            blocks.add(Block.Text(tail, messageId = messageId, segment = segmentIndex))
+        }
     }
 
 

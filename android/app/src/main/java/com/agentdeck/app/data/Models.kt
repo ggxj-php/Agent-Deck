@@ -196,7 +196,83 @@ data class SessionSummary(
  * 老服务端（不支持分页）不返回 id，此时是 0，[com.agentdeck.app.ui.HistoryParser]
  * 会退回「按顺序编号」的老做法。
  */
-data class HistoryItem(val role: String, val text: String, val id: Long = 0L)
+/** 用户消息记录的引用来源（历史/实时里的 `reply`）。 */
+data class ReplyRef(
+    val id: Long = 0L,
+    val role: String = "",
+    val text: String = "",
+)
+
+/** 历史里待回答的问题（`await_user`）。只有最新一条且会话空闲时才恢复选项。 */
+data class AwaitUserInfo(
+    val question: String = "",
+    val options: List<String> = emptyList(),
+    val allowCustom: Boolean = true,
+)
+
+data class HistoryItem(
+    val role: String,
+    val text: String,
+    val id: Long = 0L,
+    /** 同一轮助手回复的轮次号（可缺省；旧记录没有时逐条显示，不再跨条合并）。 */
+    val turnId: String = "",
+    /** 该轮内的正文段号（0 起）；缺失为 null，归组时沿用已有 id，不补 0。 */
+    val segment: Int? = null,
+    val reply: ReplyRef? = null,
+    val memoryCount: Int = 0,
+    val awaitUser: AwaitUserInfo? = null,
+)
+
+/** 一条待发送队列项（`GET /api/sessions/{sid}/queue` 的 items[]）。 */
+data class QueueItem(
+    val id: Long = 0L,
+    val version: Long = 0L,
+    val requestId: String = "",
+    val message: String = "",
+    val thinking: Boolean? = null,
+    val replyTo: Long? = null,
+    val replyTurnId: String? = null,
+    val replySegment: Int? = null,
+    val quote: String? = null,
+)
+
+/** 队列快照：`running` 与 `paused` 可能同时为真。 */
+data class QueueSnapshot(
+    val running: Boolean = false,
+    val turnId: String = "",
+    val paused: Boolean = false,
+    val reason: String = "",
+    val items: List<QueueItem> = emptyList(),
+)
+
+/** 搜索命中（`POST /api/search`）。role=title 且 messageId=null 时直接打开会话。 */
+data class SearchHit(
+    val sessionId: String = "",
+    val title: String = "",
+    val messageId: Long? = null,
+    val role: String = "",
+    val snippet: String = "",
+)
+
+data class SearchResult(
+    val items: List<SearchHit> = emptyList(),
+    val hasMore: Boolean = false,
+)
+
+/** 回答带入的记忆来源条目（`GET /api/sessions/{sid}/messages/{mid}/memories`）。 */
+data class AnswerMemoryItem(
+    val source: String = "",
+    val id: Long = 0L,
+    val kind: String = "",
+    val basis: String = "",
+    val day: String = "",
+    val text: String = "",
+)
+
+data class AnswerMemoryTrace(
+    val items: List<AnswerMemoryItem> = emptyList(),
+    val scope: String = "",
+)
 
 /** 「上下文 xx%」。 */
 data class ContextUsage(
@@ -223,6 +299,10 @@ data class HistoryPage(
     val hasMore: Boolean = false,
     /** 本页最旧一条的数据库 id，下一页作为 `before` 传回去；0 表示服务端没给。 */
     val oldestId: Long = 0L,
+    /** 本页最新一条的数据库 id，向下翻页作为 `after` 传回；0 表示未提供。 */
+    val newestId: Long = 0L,
+    /** 后面还有更新的消息（`has_newer`）。 */
+    val hasNewer: Boolean = false,
 )
 
 /**
@@ -400,6 +480,30 @@ sealed interface ChatEvent {
         val batch: String,
         val finished: Boolean = false,
     ) : ChatEvent
+
+    /**
+     * 服务端停止收尾确认（`{"type":"stopped","turn_id":"...","saved":true}`）。
+     *
+     * 只有同一轮、`saved=true` 且随后收到 `[DONE]`，同时本机停止请求明确
+     * `ok:true`，才允许把「插嘴」的补充发出去。
+     */
+    data class Stopped(val turnId: String, val saved: Boolean) : ChatEvent
+
+    /**
+     * 本轮消息编号通知（`{"type":"message_ids","turn_id":..,"user_id":..,
+     * "assistant_id":..,"assistant_ids":[..],"memory_count":N}`）。
+     * 编号可缺省；`assistant_ids` 按本轮可见回答顺序排列，排除思考、工具卡。
+     */
+    data class MessageIds(
+        val turnId: String = "",
+        val userId: Long? = null,
+        val assistantId: Long? = null,
+        val assistantIds: List<Long> = emptyList(),
+        val memoryCount: Int = 0,
+    ) : ChatEvent
+
+    /** 只分隔当前轮正文段，仍属同一 turn_id：下一次可见正文另起一段。 */
+    data object AnswerBreak : ChatEvent
 
     data class Cut(val reason: String) : ChatEvent
     data class Compressed(val dropped: Int, val beforeTokens: Int, val afterTokens: Int) : ChatEvent

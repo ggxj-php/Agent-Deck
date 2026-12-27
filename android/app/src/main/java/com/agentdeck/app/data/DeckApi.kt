@@ -1,7 +1,14 @@
 package com.agentdeck.app.data
 
 import com.agentdeck.app.BuildConfig
+import com.agentdeck.app.ui.FOLLOWUP_HEADER_TIMEOUT_MS
+import com.agentdeck.app.ui.STOP_REQUEST_TIMEOUT_MS
+import com.agentdeck.app.ui.validFollowupTurnId
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import okhttp3.Cache
 import okhttp3.Call
@@ -24,7 +31,25 @@ import java.util.concurrent.TimeUnit
 class DeckException(val code: Int, message: String, val retryAfter: Int? = null) : IOException(message)
 
 /** 服务器上这个会话现在还有没有一轮在跑（切回前台时问一句）。 */
-data class LiveState(val running: Boolean, val chunks: Int = 0)
+data class LiveState(
+    val running: Boolean,
+    val chunks: Int = 0,
+    val turnId: String = "",
+    val cancelled: Boolean = false,
+    val ok: Boolean = true,
+    val message: String = "",
+    val reply: ReplyRef? = null,
+    val userId: Long? = null,
+    val assistantId: Long? = null,
+    val assistantIds: List<Long> = emptyList(),
+    val memoryCount: Int = 0,
+)
+
+/** `/api/chat/stop` 的处理结果：ok=false 时可能带可展示的 reason（如「回复已切换」）。 */
+data class StopResult(val ok: Boolean, val reason: String = "")
+
+/** 续读时响应头 `X-Turn-Id` 和已绑定的轮次对不上：旧轮的事件不能混进新流。 */
+class TurnMismatchException(message: String) : IOException(message)
 
 /**
  * 历史消息请求路径。
@@ -37,10 +62,16 @@ internal fun historyPath(
     limit: Int = 0,
     before: Long = 0L,
     withContext: Boolean = true,
+    after: Long = 0L,
+    anchor: Long = 0L,
+    wholeTurns: Boolean = false,
 ): String {
     val query = buildList {
         if (limit > 0) add("limit=$limit")
         if (before > 0L) add("before=$before")
+        if (after > 0L) add("after=$after")
+        if (anchor > 0L) add("anchor=$anchor")
+        if (wholeTurns && limit > 0) add("whole_turns=1")
         if (!withContext) add("with_context=0")
     }
     return "/api/sessions/$id/messages" + if (query.isEmpty()) "" else "?" + query.joinToString("&")
@@ -369,6 +400,15 @@ class DeckApi(context: android.content.Context) {
         .addNetworkInterceptor(imageCacheControl)
         .build()
 
+    /**
+     * 聊天（含补充）与停止这两个 POST 专用：关闭连接失败自动重试。
+     * 自动重发可能造成重复提交，甚至把编号已变的轮次停错（增量文档 §4）。
+     */
+    private val noRetryClient: OkHttpClient = client.newBuilder()
+        .connectionPool(ConnectionPool(CHAT_CONNECTIONS, 5, TimeUnit.MINUTES))
+        .retryOnConnectionFailure(false)
+        .build()
+
     /** 给 Coil / 产物下载复用的主客户端（带 cookie；聊天那条长连接也在它上面）。 */
     val httpClient: OkHttpClient get() = client
 
@@ -678,14 +718,23 @@ class DeckApi(context: android.content.Context) {
         limit: Int = 0,
         before: Long = 0L,
         withContext: Boolean = true,
+        after: Long = 0L,
+        anchor: Long = 0L,
+        wholeTurns: Boolean = false,
     ): HistoryPage {
-        val obj = JSONObject(call("GET", historyPath(id, limit, before, withContext), null))
+        val obj = JSONObject(
+            call(
+                "GET",
+                historyPath(id, limit, before, withContext, after, anchor, wholeTurns),
+                null,
+            )
+        )
         val session = obj.optJSONObject("session")
         val array = obj.optJSONArray("history") ?: JSONArray()
         val items = (0 until array.length()).mapNotNull { index ->
             val item = array.optJSONObject(index) ?: return@mapNotNull null
             val text = item.optString("text")
-            if (text.isEmpty()) null else HistoryItem(item.optString("role"), text, item.optLong("id"))
+            if (text.isEmpty()) null else parseHistoryItem(item, text)
         }
         return HistoryPage(
             sessionId = session?.optString("id").orEmpty().ifEmpty { id },
@@ -694,6 +743,120 @@ class DeckApi(context: android.content.Context) {
             context = parseContext(obj.optJSONObject("context")),
             hasMore = obj.optBoolean("has_more", false),
             oldestId = obj.optLong("oldest_id", 0L),
+            newestId = obj.optLong("newest_id", 0L),
+            hasNewer = obj.optBoolean("has_newer", false),
+        )
+    }
+
+    /** 搜索本人全部会话的标题与可见正文（词只放请求体，避免写进访问日志 URL）。 */
+    suspend fun search(query: String, limit: Int = 20, offset: Int = 0): SearchResult {
+        val body = JSONObject()
+            .put("q", query)
+            .put("limit", limit)
+            .put("offset", offset)
+            .toString()
+        val obj = JSONObject(call("POST", "/api/search", body))
+        val array = obj.optJSONArray("items") ?: JSONArray()
+        val items = (0 until array.length()).map { index ->
+            val item = array.optJSONObject(index) ?: JSONObject()
+            val mid = if (item.isNull("message_id")) null else item.optLong("message_id", 0L).takeIf { it > 0L }
+            SearchHit(
+                sessionId = item.optString("session_id"),
+                title = item.optString("title"),
+                messageId = mid,
+                role = item.optString("role"),
+                snippet = item.optString("snippet"),
+            )
+        }
+        return SearchResult(items = items, hasMore = obj.optBoolean("has_more", false))
+    }
+
+    /** 从这里创建分支：只复制到 messageId 为止的可见文字，原会话不变。 */
+    suspend fun branch(sessionId: String, messageId: Long): SessionSummary {
+        val body = JSONObject().put("message_id", messageId).toString()
+        val obj = JSONObject(call("POST", "/api/sessions/$sessionId/branch", body))
+        return SessionSummary(
+            id = obj.optString("id"),
+            title = obj.optString("title", "分支"),
+        )
+    }
+
+    // ---------------- 稍后发送队列 ----------------
+
+    suspend fun queue(sessionId: String): QueueSnapshot =
+        parseQueueSnapshot(call("GET", "/api/sessions/$sessionId/queue", null))
+
+    suspend fun enqueueQueue(sessionId: String, body: String): QueueSnapshot =
+        parseQueueSnapshot(call("POST", "/api/sessions/$sessionId/queue", body))
+
+    suspend fun editQueueItem(sessionId: String, itemId: Long, message: String, version: Long): QueueSnapshot {
+        val body = JSONObject().put("message", message).put("version", version).toString()
+        return parseQueueSnapshot(call("PATCH", "/api/sessions/$sessionId/queue/$itemId", body))
+    }
+
+    suspend fun deleteQueueItem(sessionId: String, itemId: Long, version: Long): QueueSnapshot =
+        parseQueueSnapshot(call("DELETE", "/api/sessions/$sessionId/queue/$itemId?version=$version", null))
+
+    suspend fun resumeQueue(sessionId: String, itemId: Long, version: Long): QueueSnapshot {
+        val body = JSONObject().put("id", itemId).put("version", version).toString()
+        return parseQueueSnapshot(call("POST", "/api/sessions/$sessionId/queue/resume", body))
+    }
+
+    private fun parseQueueSnapshot(text: String): QueueSnapshot {
+        val obj = JSONObject(text)
+        val array = obj.optJSONArray("items") ?: JSONArray()
+        val items = (0 until array.length()).map { index ->
+            val item = array.optJSONObject(index) ?: JSONObject()
+            QueueItem(
+                id = item.optLong("id", 0L),
+                version = item.optLong("version", 0L),
+                requestId = item.optString("request_id"),
+                message = item.optString("message"),
+                thinking = if (item.isNull("thinking")) null else item.optBoolean("thinking"),
+                replyTo = if (item.isNull("reply_to")) null else item.optLong("reply_to", 0L),
+                replyTurnId = if (item.isNull("reply_turn_id")) null else item.optString("reply_turn_id"),
+                replySegment = if (item.isNull("reply_segment")) null else item.optInt("reply_segment"),
+                quote = if (item.isNull("quote")) null else item.optString("quote"),
+            )
+        }
+        return QueueSnapshot(
+            running = obj.optBoolean("running", false),
+            turnId = obj.optString("turn_id"),
+            paused = obj.optBoolean("paused", false),
+            reason = obj.optString("reason"),
+            items = items,
+        )
+    }
+
+    // ---------------- 回答带入的记忆来源 ----------------
+
+    suspend fun answerMemories(sessionId: String, messageId: Long): AnswerMemoryTrace {
+        val reply = callRaw("GET", "/api/sessions/$sessionId/messages/$messageId/memories", null)
+        val obj = JSONObject(reply.body)
+        val array = obj.optJSONArray("items") ?: JSONArray()
+        val items = (0 until array.length()).map { index ->
+            val item = array.optJSONObject(index) ?: JSONObject()
+            AnswerMemoryItem(
+                source = item.optString("source"),
+                id = item.optLong("id", 0L),
+                kind = item.optString("kind"),
+                basis = item.optString("basis"),
+                day = item.optString("day"),
+                text = item.optString("text"),
+            )
+        }
+        return AnswerMemoryTrace(items, reply.headers["X-Memory-Scope"].orEmpty())
+    }
+
+    /** 纠正一条来源记忆：只按 source 选接口，带登录 Cookie、X-Memory-Action 与原 scope。 */
+    suspend fun editAnswerMemory(source: String, id: Long, text: String, scope: String) {
+        val path = if (source == "growth") "/api/memory/growth/$id" else "/api/memory/$id"
+        if (source != "memory" && source != "growth") throw DeckException(400, "未知的记忆来源")
+        callRaw(
+            "PATCH",
+            path,
+            JSONObject().put("text", text).toString(),
+            mapOf("X-Memory-Action" to "1", "X-Memory-Scope" to scope),
         )
     }
 
@@ -731,6 +894,14 @@ class DeckApi(context: android.content.Context) {
     /**
      * 发一条消息，把事件一条条回调出来。函数返回即代表这条流结束（正常或异常）。
      * [onEvent] 在 IO 线程上被调用，切回主线程是 ViewModel 的事。
+     *
+     * [afterTurnId] 非空 = 「插嘴」补充：服务端只接受刚刚停止并保存成功的上一轮，
+     * 响应头必须带非空且不同的新 `X-Turn-Id`；首响应头最多等 15 秒（文档 §2.3 / §4）。
+     * [onTurnId] 在读到响应头后、消费第一帧前回调（可能为空串 = 老服务端没给编号）。
+     * [onEventId] 每条事件处理完后回调它的 SSE 序号（`id:`），续读时按它算 `since`。
+     * [onDone] 读到字面量 `[DONE]` 时回调；连接提前结束不会触发。
+     *
+     * 这两个 POST 用 [noRetryClient]（关闭底层自动重试），避免重复提交。
      */
     suspend fun streamChat(
         sessionId: String,
@@ -738,7 +909,15 @@ class DeckApi(context: android.content.Context) {
         images: List<String> = emptyList(),
         thinking: Boolean = true,
         files: List<String> = emptyList(),
+        afterTurnId: String? = null,
+        replyTo: Long? = null,
+        replyTurnId: String? = null,
+        replySegment: Int? = null,
+        quote: String? = null,
+        onTurnId: (String) -> Unit = {},
         onEvent: (ChatEvent) -> Unit,
+        onEventId: (Int) -> Unit = {},
+        onDone: () -> Unit = {},
         /**
          * 每读到一行就回调一次（心跳注释行也算），参数是已收到的事件条数。
          *
@@ -751,6 +930,14 @@ class DeckApi(context: android.content.Context) {
             .put("session_id", sessionId)
             .put("message", message)
             .put("thinking", thinking)
+        if (afterTurnId != null) payload.put("after_turn_id", afterTurnId)
+        if (replyTo != null && replyTo > 0L) payload.put("reply_to", replyTo)
+        if (!replyTurnId.isNullOrBlank()) {
+            payload.put("reply_turn_id", replyTurnId)
+            // 0 是有效段号，必须原样保留为数字
+            if (replySegment != null && replySegment >= 0) payload.put("reply_segment", replySegment)
+        }
+        if (!quote.isNullOrBlank()) payload.put("quote", quote)
         if (images.isNotEmpty()) {
             val array = JSONArray()
             images.forEach { array.put(it) }
@@ -771,24 +958,60 @@ class DeckApi(context: android.content.Context) {
             .post(payload.toString().toRequestBody(jsonMedia))
             .build()
 
-        val call = client.newCall(request)
+        val call = noRetryClient.newCall(request)
         chatCall = call
         val epoch = authEpoch.get()
+        val gotHeaders = java.util.concurrent.atomic.AtomicBoolean(false)
         try {
-            call.execute().use { response ->
-                if (response.code == 401) notifyUnauthorized(epoch, "/api/chat")
-                if (!response.isSuccessful) throw errorFrom(response)
-                val source = response.body?.source() ?: throw DeckException(500, "服务端没有返回内容")
-                var received = 0
-                while (true) {
-                    val line = source.readUtf8Line() ?: break
-                    val isData = line.startsWith("data:")
-                    val data = if (isData) line.substring(5).trim() else ""
-                    if (isData && data == "[DONE]") break
-                    if (isData) received++
-                    // 先报活再分发：心跳行（": keep-alive"）也算连接还活着
-                    onTick(received)
-                    if (isData) parseEvent(data)?.let(onEvent)
+            coroutineScope {
+                // 只有补充才带「等首响应头 15 秒」的上限；普通发送沿用读超时。
+                val watchdog = if (afterTurnId != null) launch(Dispatchers.Default) {
+                    delay(FOLLOWUP_HEADER_TIMEOUT_MS)
+                    if (!gotHeaders.get()) call.cancel()
+                } else null
+                try {
+                    call.execute().use { response ->
+                        gotHeaders.set(true)
+                        watchdog?.cancel()
+                        if (response.code == 401) notifyUnauthorized(epoch, "/api/chat")
+                        if (!response.isSuccessful) throw errorFrom(response)
+                        val turnHeader = response.header("X-Turn-Id").orEmpty().trim()
+                        if (afterTurnId != null && !validFollowupTurnId(turnHeader, afterTurnId)) {
+                            // 补充没拿到有效新编号：结果未知，不能当成功，也不能自动重发。
+                            throw DeckException(502, "无法确认新的回复编号，补充已保留，请核对会话")
+                        }
+                        onTurnId(turnHeader)
+                        val source = response.body?.source()
+                            ?: throw DeckException(500, "服务端没有返回内容")
+                        var received = 0
+                        var pendingId = -1
+                        while (true) {
+                            val line = source.readUtf8Line() ?: break
+                            if (line.startsWith("id:")) {
+                                pendingId = line.substring(3).trim().toIntOrNull() ?: pendingId
+                                continue
+                            }
+                            val isData = line.startsWith("data:")
+                            val data = if (isData) line.substring(5).trim() else ""
+                            if (isData && data == "[DONE]") {
+                                onDone()
+                                break
+                            }
+                            if (isData) received++
+                            // 先报活再分发：心跳行（": keep-alive"）也算连接还活着
+                            onTick(received)
+                            if (isData) {
+                                val eventId = pendingId
+                                pendingId = -1
+                                val parsed = parseEvent(data)
+                                if (parsed != null) onEvent(parsed)
+                                // 未知编号事件跳过内容但照常推进游标
+                                if (eventId >= 0) onEventId(eventId)
+                            }
+                        }
+                    }
+                } finally {
+                    watchdog?.cancel()
                 }
             }
         } finally {
@@ -807,36 +1030,70 @@ class DeckApi(context: android.content.Context) {
      *
      * 生成已经跟 HTTP 连接解耦了（服务端后台线程跑，连接只是订阅者），所以 App 被杀掉
      * 再打开时，这一轮很可能还在写——切回前台问一句，还在就把画面接回去。
+     * `running` 与 `cancelled` 都看当前账号自己那一轮；缓存禁用（no-store）。
      */
     suspend fun liveState(sessionId: String): LiveState {
         val obj = JSONObject(call("GET", "/api/chat/live?session_id=$sessionId", null))
-        return LiveState(
-            running = obj.optBoolean("running"),
-            chunks = obj.optInt("chunks"),
-        )
+        return parseLiveState(obj)
     }
 
-    /** 叫停服务器上这一轮。以前拔连接它就自己停了，现在得单独说一声。 */
-    suspend fun requestStop(sessionId: String) {
-        runCatching {
-            call("POST", "/api/chat/stop", JSONObject().put("session_id", sessionId).toString())
+    /**
+     * 叫停服务器上这一轮（`POST /api/chat/stop`），带上本机绑定的 `turn_id`。
+     *
+     * 返回 true 仅当 HTTP 成功且响应 JSON 明确 `ok:true`（本机这次请求被受理）。
+     * `ok:false`（正常收尾、另一台设备先停、编号已变）一律当未受理。
+     * 10 秒超时、断网、401 等也返回 false；401 照常走统一登录失效流程。
+     * 不碰本地 SSE 连接：原流还要继续收 `stopped` 和 `[DONE]`。
+     */
+    suspend fun requestStop(sessionId: String, turnId: String? = null): StopResult =
+        withContext(Dispatchers.IO) {
+            val epoch = authEpoch.get()
+            val payload = JSONObject().put("session_id", sessionId)
+            if (!turnId.isNullOrBlank()) payload.put("turn_id", turnId)
+            val request = Request.Builder()
+                .url("$baseUrl/api/chat/stop")
+                .header("Accept", "application/json")
+                .header("User-Agent", USER_AGENT)
+                .post(payload.toString().toRequestBody(jsonMedia))
+                .build()
+            val call = noRetryClient.newCall(request)
+            call.timeout().timeout(STOP_REQUEST_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+            try {
+                call.execute().use { response ->
+                    if (response.code == 401) notifyUnauthorized(epoch, "/api/chat/stop")
+                    if (response.code == 404) return@withContext StopResult(false, "没有在跑的回复")
+                    if (!response.isSuccessful) return@withContext StopResult(false, "")
+                    val obj = runCatching { JSONObject(response.body?.string().orEmpty()) }.getOrNull()
+                    val ok = obj?.optBoolean("ok", false) == true
+                    StopResult(ok, if (ok) "" else obj?.optString("reason").orEmpty())
+                }
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (error: Exception) {
+                StopResult(false, "")
+            }
         }
-    }
 
     /**
      * 接着收一轮已经跑了一半的回复（断线重连）。
      *
-     * [since] 是已经收到的事件条数，服务端从那儿往后发；传 0 就是整轮重放，
-     * 适合「App 被杀掉又打开」——本地什么都没有，重放一遍最省事也最准。
+     * [since] 是已经处理到的事件编号 + 1（`id: 17` 已处理就传 18）；传 0 就是整轮重放。
+     * [expectedTurnId] 非空时先核对响应头 `X-Turn-Id`，不一致立即抛出
+     * [TurnMismatchException]，期间的任何事件都不会被应用（文档 §3）。
      */
     suspend fun streamLive(
         sessionId: String,
         since: Int,
+        expectedTurnId: String = "",
+        onTurnId: (String) -> Unit = {},
         onEvent: (ChatEvent) -> Unit,
+        onEventId: (Int) -> Unit = {},
+        onDone: () -> Unit = {},
         onTick: (received: Int) -> Unit = {},
     ) = withContext(Dispatchers.IO) {
+        val turnQuery = if (expectedTurnId.isNotBlank()) "&turn_id=${queryEncode(expectedTurnId)}" else ""
         val request = Request.Builder()
-            .url("$baseUrl/api/chat/live/stream?session_id=$sessionId&since=$since")
+            .url("$baseUrl/api/chat/live/stream?session_id=$sessionId&since=${since.coerceAtLeast(0)}$turnQuery")
             .header("Accept", "text/event-stream")
             .header("User-Agent", USER_AGENT)
             .get()
@@ -849,16 +1106,37 @@ class DeckApi(context: android.content.Context) {
             call.execute().use { response ->
                 if (response.code == 401) notifyUnauthorized(epoch, "/api/chat/live/stream")
                 if (!response.isSuccessful) throw errorFrom(response)
-                val source = response.body?.source() ?: throw DeckException(500, "服务端没有返回内容")
+                val header = response.header("X-Turn-Id").orEmpty().trim()
+                if (expectedTurnId.isNotBlank() && header != expectedTurnId) {
+                    throw TurnMismatchException("回复轮次已切换")
+                }
+                // 老服务端没有 X-Turn-Id：按无轮次模式继续重放
+                onTurnId(header)
+                val source = response.body?.source()
+                    ?: throw DeckException(500, "服务端没有返回内容")
                 var received = 0
+                var pendingId = -1
                 while (true) {
                     val line = source.readUtf8Line() ?: break
+                    if (line.startsWith("id:")) {
+                        pendingId = line.substring(3).trim().toIntOrNull() ?: pendingId
+                        continue
+                    }
                     val isData = line.startsWith("data:")
                     val data = if (isData) line.substring(5).trim() else ""
-                    if (isData && data == "[DONE]") break
+                    if (isData && data == "[DONE]") {
+                        onDone()
+                        break
+                    }
                     if (isData) received++
                     onTick(received)
-                    if (isData) parseEvent(data)?.let(onEvent)
+                    if (isData) {
+                        val eventId = pendingId
+                        pendingId = -1
+                        val parsed = parseEvent(data)
+                        if (parsed != null) onEvent(parsed)
+                        if (eventId >= 0) onEventId(eventId)
+                    }
                 }
             }
         } finally {
@@ -1221,6 +1499,38 @@ class DeckApi(context: android.content.Context) {
     }
 
     /** 解析一条 SSE 的 data 段；坏 JSON 直接丢掉（和网页端行为一致）。 */
+    private fun parseHistoryItem(item: JSONObject, text: String): HistoryItem {
+        val turnId = item.optString("turn_id").trim()
+        val segment = if (item.has("segment") && !item.isNull("segment")) item.optInt("segment") else null
+        val reply = item.optJSONObject("reply")?.let {
+            ReplyRef(it.optLong("id", 0L), it.optString("role"), it.optString("text"))
+        }
+        val await = item.optJSONObject("await_user")?.let { obj ->
+            val options = ArrayList<String>()
+            obj.optJSONArray("options")?.let { arr ->
+                for (i in 0 until arr.length()) {
+                    val o = arr.optString(i).trim()
+                    if (o.isNotEmpty()) options.add(o)
+                }
+            }
+            AwaitUserInfo(
+                question = obj.optString("question").trim(),
+                options = options,
+                allowCustom = obj.optBoolean("allow_custom", true),
+            )
+        }
+        return HistoryItem(
+            role = item.optString("role"),
+            text = text,
+            id = item.optLong("id", 0L),
+            turnId = turnId,
+            segment = segment,
+            reply = reply,
+            memoryCount = item.optInt("memory_count", 0),
+            awaitUser = await,
+        )
+    }
+
     private fun parseEvent(data: String): ChatEvent? {
         val obj = try {
             JSONObject(data)
@@ -1254,6 +1564,9 @@ class DeckApi(context: android.content.Context) {
             // 最终回答锚点：服务端在最终正文之后发，收尾时按它切组
             "answer" -> ChatEvent.Answer
             "shoal" -> parseShoalChatEvent(obj)
+            "stopped" -> parseStoppedEvent(obj)
+            "message_ids" -> parseMessageIds(obj)
+            "answer_break" -> ChatEvent.AnswerBreak
             "cut" -> ChatEvent.Cut(obj.optString("reason"))
             "compressed" -> ChatEvent.Compressed(
                 dropped = obj.optInt("dropped"),

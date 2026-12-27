@@ -16,24 +16,36 @@ import com.agentdeck.app.data.ContextUsage
 import com.agentdeck.app.data.DeckApi
 import com.agentdeck.app.data.DeckException
 import com.agentdeck.app.data.HistoryItem
+import com.agentdeck.app.data.HistoryPage
+import com.agentdeck.app.data.LiveState
 import com.agentdeck.app.data.Persona
 import com.agentdeck.app.data.SessionSummary
 import com.agentdeck.app.data.TodoItem
+import com.agentdeck.app.data.TurnMismatchException
 import com.agentdeck.app.data.UpdateChecker
 import com.agentdeck.app.data.UploadedFile
+import com.agentdeck.app.data.AnswerMemoryItem
+import com.agentdeck.app.data.QueueSnapshot
+import com.agentdeck.app.data.ReplyRef
+import com.agentdeck.app.data.StopResult
 import com.agentdeck.app.service.ChatForeground
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import org.json.JSONObject
 
 /**
  * 聊天页的全部状态与动作。
@@ -54,6 +66,35 @@ class ChatViewModel(private val api: DeckApi) : ViewModel() {
     private var stickerLib: Map<String, List<String>> = emptyMap()
     private var sendJob: Job? = null
 
+    /** App 是否在前台：切后台停止队列轮询，回前台立即核对。 */
+    @Volatile
+    private var foreground = true
+
+    /** 队列轮询任务与读请求序号（写操作先推进序号，使旧读取失效）。 */
+    private var queuePollJob: Job? = null
+    private var queueSeq = 0
+
+    /** 一次结果未确认的入队请求：用户重试沿用同一 request_id 与完整请求体。 */
+    private data class PendingEnqueue(
+        val sessionId: String,
+        val turnId: String,
+        val requestId: String,
+        val text: String,
+        val quote: QuoteDraft?,
+        val body: String,
+    )
+    private var pendingEnqueue: PendingEnqueue? = null
+
+    /** 搜索/记忆来源请求代次：旧响应回来时丢弃。 */
+    private var searchSeq = 0
+    private var traceSeq = 0
+
+    /** 正在创建分支：防重复点击（创建没有幂等键）。 */
+    private var branching = false
+
+    /** 退后台被隐藏的记忆来源面板；回前台重新打开时恢复（会重新请求，不保留旧内容）。 */
+    private var hiddenTrace: Pair<Long, Int>? = null
+
     /**
      * 这条流最近一次收到字节的时间。
      *
@@ -70,16 +111,95 @@ class ChatViewModel(private val api: DeckApi) : ViewModel() {
     /** 最近一次从服务端拉到的首屏原文：写缓存用它，不拿渲染后的内容块反推。 */
     private var lastHistory: List<HistoryItem> = emptyList()
 
-    /** 用户主动按了停止：流被掐断时不该再画一个「断在半路」的报错。 */
+    /** 旧版「按停止就掐本地流」的标记：新流程只发停止请求、等 stopped 回执，保留作兜底。 */
     private var stopping = false
 
     /** 登录态代次：登录 / 登出 / 失效 / 换服务器时 +1，用来让旧账号的在途响应失效。 */
     private var sessionEpoch = 0
 
+    /** 本轮回复的绑定信息与中断/插嘴状态（空闲为 null）。 */
+    @Volatile
+    private var activeTurn: ActiveTurn? = null
+
+    /** 输入区当前草稿（Composer 每次变化同步过来），用于核对「草稿仍与点击时一致」。 */
+    @Volatile
+    private var composerDraft: String = ""
+
+    /** 本机一次停止/插嘴操作。 */
+    private class InterruptIntent(
+        val kind: InterruptKind,
+        val text: String,
+        val targetTurnId: String,
+        val sessionId: String,
+        val accountEpoch: Int,
+        /** 点击时冻结的引用（不可变副本；等待期间编号落库也不改这份）。 */
+        val quote: QuoteDraft?,
+    ) {
+        /** 原子消费标记：同一次操作最多自动追加一次补充。 */
+        val consumed = AtomicBoolean(false)
+
+        @Volatile
+        var accepted: Boolean? = null
+
+        @Volatile
+        var reason: String = ""
+
+        @Volatile
+        var ack: Deferred<StopResult>? = null
+
+        @Volatile
+        var watchdog: Job? = null
+    }
+
+    /** 当前回复这一轮的状态（从创建气泡起挂着，直到收尾完成）。 */
+    private class ActiveTurn(val sessionId: String, val epoch: Int) {
+        @Volatile var turnId: String = ""
+        @Volatile var stopping: Boolean = false
+        @Volatile var locked: Boolean = false
+        @Volatile var intent: InterruptIntent? = null
+        @Volatile var stopped: ChatEvent.Stopped? = null
+        @Volatile var doneSeen: Boolean = false
+        @Volatile var streamError: Boolean = false
+        @Volatile var closed: Boolean = false
+        /** 本轮用户气泡的本地 id 与服务端编号。 */
+        @Volatile var userLocalId: Long = -1L
+        @Volatile var userServerId: Long = -1L
+        /** 本轮助手气泡的本地 id（一个轮次只有一个气泡）。 */
+        @Volatile var assistantLocalId: Long = -1L
+        @Volatile var followup: Boolean = false
+        @Volatile var refreshAfter: Boolean = false
+        /** 需要回头拉最新历史校准（编号对不上/保存未确认/放弃补充等）。 */
+        @Volatile var needsReconcile: Boolean = false
+        /** 已拿到响应头：草稿可视为已发出，补充可清草稿。 */
+        @Volatile var headerSeen: Boolean = false
+        /** 普通发送时未保留的草稿文字：发送在拿到响应头前失败要还回输入框。 */
+        @Volatile var originalText: String = ""
+        @Volatile var restoreDraftOnFail: Boolean = false
+        @Volatile var keepQuote: Boolean = false
+        /** 本次发送携带的引用（成功后只清仍匹配的那份）。 */
+        @Volatile var sentQuote: QuoteDraft? = null
+        /** 当前正文段结束：下一次可见正文另起一段（answer_break / tool_start）。 */
+        @Volatile var splitPending: Boolean = false
+        /** 当前正在写的段号（-1 = 还没开始）。 */
+        @Volatile var segment: Int = -1
+        /** 本轮已绑定到的最后一条助手消息编号（用于记忆入口）。 */
+        @Volatile var assistantServerId: Long = 0L
+        /** 本轮内存里已经收到过 stopped 回执（避免重复提示）。 */
+        @Volatile var stoppedNoticeShown: Boolean = false
+        /** 本轮收尾后重拉历史仍要保留的本地提示（已停止 / 补充未发送等）。 */
+        val tailNotices = java.util.concurrent.CopyOnWriteArrayList<String>()
+        val finished = AtomicBoolean(false)
+        val lastEventId = AtomicInteger(-1)
+    }
+
     init {
         // 受保护接口返回 401（登录态过期或被重置密码撤销）→ 清理旧账号并回登录页。
         // 登录接口自己的密码错误 401 不会走到这里（DeckApi 已按路径排除）。
         api.onAuthLost = { onSessionExpired() }
+        // 通知栏「停止」与页面按钮走同一条流程：只发停止请求、保留原流等 stopped 回执。
+        ChatForeground.onNotificationStop = {
+            if (activeTurn != null && !activeTurn!!.closed) stop()
+        }
         boot()
     }
 
@@ -101,6 +221,9 @@ class ChatViewModel(private val api: DeckApi) : ViewModel() {
         sendJob?.cancel()
         attaching = false
         stopping = false
+        resetInterruptState()
+        stopQueuePolling()
+        resetConversationUi()
         api.clearSession()
         clearCache()
         _state.value = ChatUiState(
@@ -192,6 +315,7 @@ class ChatViewModel(private val api: DeckApi) : ViewModel() {
                     )
                 }
             }
+            startQueuePolling()
             checkForUpdate()
         }
     }
@@ -318,6 +442,8 @@ class ChatViewModel(private val api: DeckApi) : ViewModel() {
         pendingContent.setLength(0)
         queuedStickers.clear()
         attaching = false
+        resetInterruptState()
+        resetConversationUi()
         api.clearHttpCache()
         viewModelScope.launch(Dispatchers.IO) {
             // 图片是「加载过就一直留着」，这里不清就会把上一个人的图留在磁盘上
@@ -744,8 +870,18 @@ class ChatViewModel(private val api: DeckApi) : ViewModel() {
                 serverUrl = api.baseUrl,
                 needsServer = false,
                 loginError = null,
+                quote = null,
+                queue = QueueSnapshot(),
+                queueLoaded = false,
+                queueNotice = null,
+                search = SearchUiState(),
+                trace = null,
+                locatingMessageId = 0L,
+                highlightMessageId = 0L,
+                historyNotice = null,
             )
         }
+        startQueuePolling()
         data.sessions.firstOrNull()?.let { openSession(it.id) }
         // 后台对一下头像的 ETag：换了就静默换掉，没换不打扰
         runCatching { syncAvatarTag() }
@@ -760,9 +896,14 @@ class ChatViewModel(private val api: DeckApi) : ViewModel() {
     fun logout() {
         viewModelScope.launch {
             sessionEpoch += 1
+            api.cancelChat()
+            sendJob?.cancel()
+            attaching = false
             api.logout()
             api.syncWebViewCookie()
+            stopQueuePolling()
             clearCache()
+            ChatForeground.reset()
             _state.update {
                 ChatUiState(
                     booting = false,
@@ -884,8 +1025,106 @@ class ChatViewModel(private val api: DeckApi) : ViewModel() {
         }
     }
 
+    private fun resetConversationUi() {
+        queueSeq += 1
+        pendingEnqueue = null
+        searchSeq += 1
+        traceSeq += 1
+        branching = false
+        _state.update {
+            it.copy(
+                quote = null,
+                queue = QueueSnapshot(),
+                queueLoaded = false,
+                queueNotice = null,
+                queueWriting = false,
+                search = SearchUiState(generation = searchSeq),
+                trace = null,
+                locatingMessageId = 0L,
+                highlightMessageId = 0L,
+                historyNotice = null,
+                hasNewerHistory = false,
+                newestHistoryId = 0L,
+                loadingNewer = false,
+                loadingOlder = false,
+                branchBusy = false,
+            )
+        }
+    }
+
+    private fun stopQueuePolling() {
+        queuePollJob?.cancel()
+        queuePollJob = null
+    }
+
+    /** 前台轮询队列：运行中/有待发项/操作不确定约 2 秒，空闲约 8 秒；切后台不发请求。 */
+    private fun startQueuePolling() {
+        if (queuePollJob?.isActive == true) return
+        queuePollJob = viewModelScope.launch {
+            while (true) {
+                val s = _state.value
+                val active = s.account != null && s.currentSessionId != null
+                if (foreground && active) refreshQueue()
+                val cur = _state.value
+                val busyish = cur.busy || cur.queue.running || cur.queue.paused || cur.queue.items.isNotEmpty() ||
+                    cur.queueWriting || !cur.queueLoaded || pendingEnqueue != null
+                delay(if (foreground && busyish) 2200L else 8000L)
+            }
+        }
+    }
+
+    /** 拉一次当前会话队列（同会话写操作会推进 queueSeq，旧读取自动作废）。 */
+    private fun refreshQueue() {
+        val s = _state.value
+        val sid = s.currentSessionId ?: return
+        val epoch = sessionEpoch
+        val seq = ++queueSeq
+        viewModelScope.launch {
+            val snap = runCatching { api.queue(sid) }.getOrNull() ?: return@launch
+            if (epoch != sessionEpoch || seq != queueSeq) return@launch
+            if (_state.value.currentSessionId != sid) return@launch
+            applyQueueSnapshot(sid, snap)
+        }
+    }
+
+    private fun applyQueueSnapshot(sid: String, snap: QueueSnapshot) {
+        val pending = pendingEnqueue
+        val accepted = pending != null && pending.sessionId == sid &&
+            snap.items.any { it.requestId == pending.requestId }
+        if (accepted && pending != null) {
+            pendingEnqueue = null
+            acceptEnqueued(pending, snap)
+        } else {
+            _state.update { cur ->
+                if (cur.currentSessionId != sid) cur
+                else cur.copy(queue = snap, queueLoaded = true)
+            }
+        }
+        if (snap.running && snap.turnId.isNotBlank()) followRunningTurn(sid, snap.turnId)
+    }
+
+    /** 入队确认后才清除仍与入队内容匹配的草稿和引用。 */
+    private fun acceptEnqueued(p: PendingEnqueue, snap: QueueSnapshot) {
+        _state.update { cur ->
+            if (cur.currentSessionId != p.sessionId) return@update cur
+            var next = cur.copy(queue = snap, queueLoaded = true, queueNotice = null, queueWriting = false)
+            if (composerDraft.trim() == p.text) {
+                composerDraft = ""
+                next = next.copy(draftClearToken = next.draftClearToken + 1)
+                val q = next.quote
+                if (p.quote != null && q != null && q.quote == p.quote.quote && sameQuoteIntent(p.quote, q)) {
+                    next = next.copy(quote = null)
+                }
+            }
+            next
+        }
+    }
+
     fun newSession() {
         if (_state.value.busy) return
+        composerDraft = ""
+        resetInterruptState()
+        resetConversationUi()
         viewModelScope.launch {
             val epoch = sessionEpoch
             runCatching { api.createSession() }
@@ -895,70 +1134,149 @@ class ChatViewModel(private val api: DeckApi) : ViewModel() {
                         it.copy(
                             sessions = listOf(session) + it.sessions,
                             currentSessionId = session.id,
+                            turnReady = false,
+                            interruptLocked = false,
+                            stoppingLabel = false,
                             messages = emptyList(),
-                            // 新会话里还没有任何成品，槽位表清空
                             finalArtifacts = emptyMap(),
                             context = ContextUsage(),
                             hasMoreHistory = false,
+                            hasNewerHistory = false,
+                            newestHistoryId = 0L,
                             loadingOlder = false,
                             olderError = null,
                             oldestHistoryId = 0L,
                         )
                     }
+                    refreshQueue()
                 }
                 .onFailure { report(it) }
         }
     }
 
+    /** 把历史页转成界面消息；若末尾是待回答问题且会话空闲，只恢复最后这一张选择卡。 */
+    private fun parseHistory(page: HistoryPage): List<UiMessage> {
+        val loaded = HistoryParser.toMessages(page.history) { mood, name ->
+            stickerUrl(name, mood)
+        }
+        return enableLatestAsk(loaded, page.history)
+    }
+
+    private fun enableLatestAsk(messages: List<UiMessage>, raw: List<HistoryItem>): List<UiMessage> {
+        val last = raw.lastOrNull() ?: return messages
+        if (last.awaitUser == null || messages.isEmpty()) return messages
+        val tail = messages.last()
+        if (tail.role != Role.ASSISTANT) return messages
+        val activated = tail.blocks.map { block ->
+            if (block is Block.Ask && block.messageId == last.id && block.chosen == null) {
+                block.copy(interactive = true)
+            } else block
+        }
+        if (activated == tail.blocks) return messages
+        return messages.dropLast(1) + tail.copy(blocks = activated)
+    }
+
+    /** 更新历史游标与消息列表（定位/回到最新共用）。 */
+    private fun applyHistoryPage(sessionId: String, page: HistoryPage, anchor: Long, switching: Boolean) {
+        val loaded = parseHistory(page)
+        syncNextId(loaded)
+        lastHistory = page.history
+        _state.update { state ->
+            state.copy(
+                messages = loaded,
+                context = if (page.context.known) page.context else if (switching) ContextUsage() else state.context,
+                currentSessionId = sessionId,
+                finalArtifacts = if (switching) emptyMap() else state.finalArtifacts,
+                hasMoreHistory = page.hasMore && page.oldestId > 0L,
+                oldestHistoryId = page.oldestId,
+                hasNewerHistory = page.hasNewer,
+                newestHistoryId = page.newestId,
+                loadingOlder = false,
+                loadingNewer = false,
+                olderError = null,
+                locatingMessageId = anchor,
+                highlightMessageId = anchor,
+            )
+        }
+        saveCache()
+    }
+
     /**
-     * 打开 / 切到一个会话，只拉最近一页。
+     * 打开 / 切到一个会话，只拉最近一页；带 [anchor] 时按消息定位（居中且包含目标）。
      *
-     * [silent] 为 true 表示「缓存已经画在屏幕上了，这只是静默换一份新的」：
-     * 不清空正文、失败也不弹错误，免得热启动先闪一下空白再跳回来。
+     * [silent] 为 true 表示缓存已画在屏幕上，只是静默换成新的。
      */
-    fun openSession(id: String, silent: Boolean = false) {
-        if (_state.value.busy) return
-        // 槽位是会话内的概念：切到另一个会话就是另一批题，上一个会话的 key 不能带过来，
-        // 否则同一题的 Q4 会把新会话里的成品误撤掉
+    fun openSession(id: String, silent: Boolean = false, anchor: Long = 0L) {
+        if (_state.value.busy) {
+            if (anchor > 0L) _state.update { it.copy(toast = "请等当前回复结束后再定位消息") }
+            return
+        }
         val switching = _state.value.currentSessionId != id
+        if (switching) {
+            composerDraft = ""
+            resetInterruptState()
+            resetConversationUi()
+        }
         val epoch = sessionEpoch
         viewModelScope.launch {
             try {
-                if (!silent) _state.update { it.copy(currentSessionId = id) }
-                // 首屏只拉最近一页，更早的等用户往上翻。老服务端不认 limit，会回全量、
-                // has_more=false，行为跟以前完全一样。
-                val page = api.history(id, limit = HISTORY_PAGE)
-                if (epoch != sessionEpoch) return@launch
-                val loaded = HistoryParser.toMessages(page.history) { mood, name ->
-                    stickerUrl(name, mood)
-                }
-                syncNextId(loaded)
-                lastHistory = page.history
-                _state.update {
+                if (!silent) _state.update {
                     it.copy(
-                        messages = loaded,
-                        context = page.context,
                         currentSessionId = id,
-                        // 换会话就重置槽位表；同一个会话的静默刷新保留，key 还指向有效卡片
-                        finalArtifacts = if (switching) emptyMap() else it.finalArtifacts,
-                        hasMoreHistory = page.hasMore && page.oldestId > 0L,
-                        oldestHistoryId = page.oldestId,
-                        loadingOlder = false,
-                        olderError = null,
+                        turnReady = false,
+                        interruptLocked = false,
+                        stoppingLabel = false,
+                        historyNotice = null,
+                        locatingMessageId = anchor,
+                        highlightMessageId = anchor,
                     )
                 }
-                saveCache()
-                // 正文里没有清单（历史只存文字），单独拉一次快照。老服务端没这个路由 →
-                // 返回空，什么都不做。
+                var failedAnchor = false
+                var page = try {
+                    api.history(
+                        id = id,
+                        limit = HISTORY_PAGE,
+                        withContext = false,
+                        anchor = anchor,
+                        wholeTurns = true,
+                    )
+                } catch (error: DeckException) {
+                    if (anchor > 0L && error.code == 404) {
+                        failedAnchor = true
+                        api.history(id = id, limit = HISTORY_PAGE, withContext = false, wholeTurns = true)
+                    } else throw error
+                }
+                if (epoch != sessionEpoch) return@launch
+                val effectiveAnchor = if (failedAnchor) 0L else anchor
+                applyHistoryPage(id, page, effectiveAnchor, switching)
+                if (failedAnchor) {
+                    _state.update {
+                        it.copy(
+                            locatingMessageId = 0L,
+                            highlightMessageId = 0L,
+                            historyNotice = "这条消息已失效，已回到最新消息",
+                        )
+                    }
+                }
+                if (effectiveAnchor > 0L) {
+                    val target = effectiveAnchor
+                    viewModelScope.launch {
+                        delay(6000)
+                        if (epoch == sessionEpoch && _state.value.highlightMessageId == target) {
+                            _state.update { it.copy(highlightMessageId = 0L) }
+                        }
+                    }
+                }
                 if (epoch != sessionEpoch) return@launch
                 applyHistoryTodo(id, api.sessionTodo(id))
                 if (epoch != sessionEpoch) return@launch
-                // 这个会话在服务器上可能还挂着一轮（重开 App、切回这个会话都会走到这儿）
-                // 刚拉过历史，服务器若已跑完就没必要再拉一遍（reloadIfCutOff = false）
-                runCatching { reattachIfRunning(reloadIfCutOff = false) }
+                refreshQueue()
+                // 定位旧消息期间不接实时流（避免把画面拉回底部/插进新气泡），回到最新再接
+                if (effectiveAnchor <= 0L) {
+                    runCatching { reattachIfRunning(reloadIfCutOff = false) }
+                }
             } catch (error: Exception) {
                 if (epoch != sessionEpoch) return@launch
-                // 静默刷新失败：缓存还在屏幕上，别因为一次刷新把会话清空
                 if (silent && _state.value.messages.isNotEmpty()) {
                     _state.update { it.copy(toast = "刷新消息失败，先显示上次的内容") }
                 } else {
@@ -969,10 +1287,7 @@ class ChatViewModel(private val api: DeckApi) : ViewModel() {
     }
 
     /**
-     * 往前翻一页（顶部按钮 / 滚到顶自动触发都走这里）。
-     *
-     * 三重闸门：正在流式不动列表（会把正在生成的那条合坏）、已经在翻不重复发、
-     * `has_more=false` 或者没有游标就彻底停。
+     * 往前翻一页（顶部按钮 / 滚到顶自动触发）。
      */
     fun loadOlder() {
         val current = _state.value
@@ -980,9 +1295,6 @@ class ChatViewModel(private val api: DeckApi) : ViewModel() {
         if (current.busy || current.loadingOlder || !current.hasMoreHistory) return
         val cursor = current.oldestHistoryId
         if (cursor <= 0L) {
-            // 没有游标：可能是老服务端（历史不带 id），也可能首屏 oldest_id 就是 0。
-            // 以前这里直接把 hasMoreHistory 关掉，用户从此再也翻不动；改成走一次全量兜底，
-            // 能拿到多少铺多少（全量之后本来也不需要再分页）。
             _state.update { it.copy(loadingOlder = true, olderError = null) }
             viewModelScope.launch { reloadAllHistory(sessionId) }
             return
@@ -996,27 +1308,19 @@ class ChatViewModel(private val api: DeckApi) : ViewModel() {
                     limit = HISTORY_PAGE,
                     before = cursor,
                     withContext = false,
+                    wholeTurns = true,
                 )
                 if (epoch != sessionEpoch) return@launch
-                val older = HistoryParser.toMessages(page.history) { mood, name ->
-                    stickerUrl(name, mood)
-                }
+                val older = parseHistory(page)
                 val base = _state.value
                 if (base.currentSessionId != sessionId) return@launch
                 val merged = HistoryParser.prependOlder(older, base.messages)
-                // 一条新消息都没贴上来 = 游标失效（服务端每次保存会话都是整条删掉重插，
-                // 消息 id 全部重排）或者服务端没按 before 截断，再翻还是同一批。
-                // 直接整段拉全量兜底，别让用户对着「闪一下就没动静」发呆。
-                //
-                // 注意不能用 merged.size 比：分页切点正好落在两页交界的一轮回复中间时，
-                // prependOlder 会把它们合并成一个气泡（1 条新消息 + 合并 = 条数不变），
-                // 那是有进展的，按条数比会误判成「没进展」，接着走全量把分页彻底关掉。
                 if (HistoryParser.freshCount(older, base.messages) == 0) {
                     reloadAllHistory(sessionId)
                     return@launch
                 }
+                lastHistory = mergeHistoryRaw(page.history, lastHistory, prepend = true)
                 _state.update { state ->
-                    // 翻页期间切了会话：这一页不属于现在这条列表，丢掉
                     if (state.currentSessionId != sessionId) return@update state
                     state.copy(
                         messages = merged,
@@ -1039,36 +1343,91 @@ class ChatViewModel(private val api: DeckApi) : ViewModel() {
         }
     }
 
-    /**
-     * 兜底：一次把这条会话的历史全拉回来。
-     *
-     * 分页是把老接口扩出来的，而服务端保存会话是「删掉全部消息、再整条重插」，
-     * 消息 id 每轮都会整体重排。用户在这个会话里说过一句话，App 手里的 `before`
-     * 游标就指向一条已经不存在（或者已经换成别的消息）的记录，翻页请求拿回来的
-     * 还是同一批消息，按 id 去重后一条不剩——表现就是顶部转一下、然后什么都不发生。
-     *
-     * 不带 limit/before 就是老的全量行为，一定拿得到完整历史，代价是慢一点。
-     * 只在「用户主动往上翻、且分页确实一条都没进展」时才走，首屏不受影响。
-     */
+    /** 往下翻一页（定位/双向翻页用）：`after=newest_id`，合并同轮接缝。 */
+    fun loadNewer() {
+        val current = _state.value
+        val sessionId = current.currentSessionId ?: return
+        if (current.busy || current.loadingNewer || !current.hasNewerHistory) return
+        val cursor = current.newestHistoryId
+        if (cursor <= 0L) return
+        _state.update { it.copy(loadingNewer = true) }
+        val epoch = sessionEpoch
+        viewModelScope.launch {
+            try {
+                val page = api.history(
+                    id = sessionId,
+                    limit = HISTORY_PAGE,
+                    withContext = false,
+                    after = cursor,
+                    wholeTurns = true,
+                )
+                if (epoch != sessionEpoch) return@launch
+                val newer = parseHistory(page)
+                val base = _state.value
+                if (base.currentSessionId != sessionId) return@launch
+                val merged = HistoryParser.appendNewer(newer, base.messages)
+                lastHistory = mergeHistoryRaw(lastHistory, page.history, prepend = false)
+                _state.update { state ->
+                    if (state.currentSessionId != sessionId) return@update state
+                    state.copy(
+                        messages = merged,
+                        hasNewerHistory = page.hasNewer,
+                        newestHistoryId = if (page.newestId > 0L) page.newestId else state.newestHistoryId,
+                        loadingNewer = false,
+                    )
+                }
+            } catch (error: Exception) {
+                if (epoch != sessionEpoch) return@launch
+                _state.update {
+                    if (it.currentSessionId != sessionId) return@update it
+                    it.copy(
+                        loadingNewer = false,
+                        toast = if (error is DeckException) error.message else "加载更新消息失败",
+                    )
+                }
+            }
+        }
+    }
+
+    /** 回到最新：清定位态重新拉最新一页，并接上当前还在跑的一轮。 */
+    fun returnToLatest() {
+        val sid = _state.value.currentSessionId ?: return
+        _state.update {
+            it.copy(locatingMessageId = 0L, highlightMessageId = 0L, historyNotice = null)
+        }
+        openSession(sid)
+    }
+
+    private fun mergeHistoryRaw(a: List<HistoryItem>, b: List<HistoryItem>, prepend: Boolean): List<HistoryItem> {
+        val seen = HashSet<Long>()
+        val out = ArrayList<HistoryItem>()
+        val first = if (prepend) a else b
+        val second = if (prepend) b else a
+        for (item in first + second) {
+            if (item.id > 0L && !seen.add(item.id)) continue
+            out.add(item)
+        }
+        return out
+    }
+
+    /** 兜底：一次把这条会话的历史全拉回来（老服务端无分页游标时用）。 */
     private suspend fun reloadAllHistory(sessionId: String) {
         val epoch = sessionEpoch
         try {
             val page = api.history(sessionId)
             if (epoch != sessionEpoch) return
-            val full = HistoryParser.toMessages(page.history) { mood, name ->
-                stickerUrl(name, mood)
-            }
+            val full = parseHistory(page)
             syncNextId(full)
             lastHistory = page.history
             _state.update { state ->
                 if (state.currentSessionId != sessionId) return@update state
-                // 新列表是旧列表的超集：前面多出来的那段就是这次补回来的旧消息，
-                // 让界面按这个偏移把滚动位置锚住，别把人甩到底部
                 val anchor = (full.size - state.messages.size).coerceAtLeast(0)
                 state.copy(
                     messages = full,
                     context = page.context,
                     hasMoreHistory = false,
+                    hasNewerHistory = page.hasNewer,
+                    newestHistoryId = page.newestId,
                     oldestHistoryId = 0L,
                     loadingOlder = false,
                     olderError = null,
@@ -1095,15 +1454,24 @@ class ChatViewModel(private val api: DeckApi) : ViewModel() {
             runCatching { api.deleteSession(id) }
                 .onSuccess {
                     if (epoch != sessionEpoch) return@onSuccess
+                    val deletingCurrent = _state.value.currentSessionId == id
+                    if (deletingCurrent) {
+                        resetInterruptState()
+                        resetConversationUi()
+                    }
                     _state.update { current ->
                         val remaining = current.sessions.filterNot { it.id == id }
                         val nextId = if (current.currentSessionId == id) remaining.firstOrNull()?.id else current.currentSessionId
                         current.copy(
                             sessions = remaining,
                             currentSessionId = nextId,
-                            messages = if (current.currentSessionId == id) emptyList() else current.messages,
-                            // 换到别的会话，游标必须一起归零，否则会把新会话的「上一页」贴在旧位置
+                            turnReady = if (deletingCurrent) false else current.turnReady,
+                            interruptLocked = if (deletingCurrent) false else current.interruptLocked,
+                            stoppingLabel = if (deletingCurrent) false else current.stoppingLabel,
+                            messages = if (deletingCurrent) emptyList() else current.messages,
                             hasMoreHistory = false,
+                            hasNewerHistory = false,
+                            newestHistoryId = 0L,
                             loadingOlder = false,
                             olderError = null,
                             oldestHistoryId = 0L,
@@ -1121,167 +1489,14 @@ class ChatViewModel(private val api: DeckApi) : ViewModel() {
         if (max >= nextId) nextId = max + 1
     }
 
-    // ---------------- 发送 ----------------
+    // ---------------- 发送 / 停止 / 插嘴 ----------------
 
-    fun send(
-        text: String,
-        images: List<String> = emptyList(),
-        files: List<UploadedFile> = emptyList(),
-        thinking: Boolean = true,
-    ) {
-        if (_state.value.busy) return
-        val message = text.trim()
-        if (message.isEmpty() && images.isEmpty() && files.isEmpty()) return
-        val useThinking = thinking && _state.value.thinking
-        // 发送时固定捕获目标会话：之后切换/新建会话不能把这条消息改投到别的会话。
-        // 只有当前还没有会话（首次发送）时才在协程里自动建一个。
-        val targetSessionId = _state.value.currentSessionId
-        val epoch = sessionEpoch
-
-        sendJob = viewModelScope.launch {
-            val sessionId = targetSessionId ?: ensureSession(epoch) ?: return@launch
-            if (epoch != sessionEpoch) return@launch
-            // 先挂前台服务再发请求：切到别的应用、锁屏都别让这条流断掉
-            ChatForeground.start(DeckApp.instance, sessionId)
-            stopping = false
-            ChatForeground.userStopped = false
-            val userId = nextId++
-            val assistantId = nextId++
-            _state.update { current ->
-                current.copy(
-                    messages = current.messages.map { old ->
-                        // 新回合开始：历史快照卡退休，免得跟这一轮的新卡上下重复。
-                        // 旧回合自己的实时卡保留（它记录的是那一轮干了什么）。
-                        if (old.todoSnapshot) {
-                            old.copy(todo = emptyList(), todoSnapshot = false, todoExpanded = null)
-                        } else {
-                            old
-                        }
-                    } + listOf(
-                        UiMessage(
-                            id = userId,
-                            role = Role.USER,
-                            blocks = listOf(Block.Text(message)),
-                            images = images,
-                            files = files,
-                        ),
-                        UiMessage(
-                            id = assistantId,
-                            role = Role.ASSISTANT,
-                            streaming = true,
-                            startedAt = System.currentTimeMillis(),
-                            waiting = true,
-                            waitingLabel = "正在思考…",
-                            waitingSince = System.currentTimeMillis(),
-                        ),
-                    ),
-                    busy = true,
-                    toast = null,
-                )
-            }
-            lastReadAt = System.currentTimeMillis()
-            var recovered = false
-            try {
-                api.streamChat(
-                    sessionId = sessionId,
-                    message = message,
-                    images = images,
-                    thinking = useThinking,
-                    files = files.map { it.id },
-                    onEvent = { event -> if (epoch == sessionEpoch) handle(event) },
-                    onTick = { lastReadAt = System.currentTimeMillis() },
-                )
-            } catch (cancel: CancellationException) {
-                throw cancel
-            } catch (error: Exception) {
-                // 登录态失效：旧账号的流异常不再写入界面
-                if (epoch != sessionEpoch) return@launch
-                if (wasStopped()) {
-                    handle(ChatEvent.Notice("已停止"))
-                    // 用户主动掐断，同样算中断：执行过程保持展开
-                    updateLastAssistant { it.copy(outcome = TurnOutcome.INTERRUPTED) }
-                } else {
-                    val takeOver = if (isRecoverableDrop(error)) {
-                        takeOverStream(sessionId, epoch)
-                    } else {
-                        TakeOverResult.UNKNOWN
-                    }
-                    if (epoch != sessionEpoch) return@launch
-                    if (takeOver == TakeOverResult.ATTACHED) {
-                        // 只是连接断了：服务器上这一轮还在跑（或者刚跑完、缓冲还在），
-                        // 把画面接回去就行。这里绝不能画「超时」，用户会以为任务挂了。
-                        recovered = true
-                    } else {
-                        val reason: String = when {
-                            // 服务器明确说没有这一轮：请求根本没送到，别让用户以为模型挂了
-                            takeOver == TakeOverResult.NEVER_ARRIVED ->
-                                "这条消息没发出去（服务器没收到这一轮），再发一次试试"
-                            error is DeckException -> error.message ?: "请求失败"
-                            else -> "这条回复断在半路了：${error.message ?: "网络波动"}"
-                        }
-                        handle(ChatEvent.Error(reason))
-                    }
-                }
-            } finally {
-                // 已经交给接管的协程收尾了，这里再 finish 一次会把刚接上的流标成结束
-                if (epoch == sessionEpoch && !recovered) finishTurn(sessionId)
-            }
-        }
+    /** 输入区草稿变化同步进来（不进 StateFlow，避免每次敲字都重算整屏）。 */
+    fun onDraftChanged(text: String) {
+        composerDraft = text
     }
 
-    /** 是「用户按了停止」而不是网络出问题吗？界面上这两种情况的提示完全不同。 */
-    private fun wasStopped(): Boolean {
-        val stopped = stopping || ChatForeground.userStopped
-        stopping = false
-        ChatForeground.userStopped = false
-        return stopped
-    }
-
-    fun stop() {
-        stopping = true
-        // 先把服务器上那一轮叫停（现在它跑在后台线程里，拔连接已经不管用了），
-        // 再掐掉本地这条流
-        val sessionId = _state.value.currentSessionId
-        if (sessionId != null) {
-            viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
-                api.requestStop(sessionId)
-            }
-        }
-        api.cancelChat()
-        ChatForeground.update("正在停止…")
-    }
-
-    /**
-     * 重发一条用户消息。
-     *
-     * 图片只有还在内存里那种（data URI）才带得上——历史记录里的图是服务器路径，
-     * 后端只认 data URL，硬塞会整条被拒，所以这里直接跳过。
-     */
-    fun resend(message: UiMessage) {
-        if (_state.value.busy) {
-            _state.update { it.copy(toast = "上一条还在回，等它说完再重发") }
-            return
-        }
-        val text = message.blocks
-            .filterIsInstance<Block.Text>()
-            .joinToString("\n\n") { it.markdown }
-            .trim()
-        val images = message.images.filter { it.startsWith("data:") }
-        if (text.isEmpty() && images.isEmpty() && message.files.isEmpty()) {
-            _state.update { it.copy(toast = "这条消息没有能重发的内容") }
-            return
-        }
-        send(text = text, images = images, files = message.files)
-    }
-
-    fun toggleThinking() {
-        _state.update { it.copy(thinking = !it.thinking) }
-    }
-
-    fun dismissToast() {
-        _state.update { it.copy(toast = null) }
-    }
-
+    /** 还没选会话时先建一个（老逻辑保留）。 */
     private suspend fun ensureSession(epoch: Int = sessionEpoch): String? {
         _state.value.currentSessionId?.let { return it }
         return runCatching { api.createSession() }
@@ -1296,37 +1511,1147 @@ class ChatViewModel(private val api: DeckApi) : ViewModel() {
             ?.id
     }
 
-    private fun finishTurn(sessionId: String) {
-        // 这一轮结束了：先把攒着的正文落盘，再放掉排队的表情包
-        flushContent()
-        flushStickers(force = true)
-        // 收尾时把还挂着的思考 / 工具标成结束：断流、报错、后台接回的回合，
-        // 否则它们会一直停在「思考中…」「运行中…」，折叠起来看着像还在跑。
-        updateLastAssistant { msg ->
-            sinkDeliverableCards(
-                msg.copy(
-                    blocks = settleBlocks(msg.blocks),
-                    streaming = false,
-                    waiting = false,
-                    // 没被 error / cut 改过的就是正常跑完
-                    outcome = if (msg.outcome == TurnOutcome.RUNNING) TurnOutcome.DONE else msg.outcome,
-                )
+    /** 重发一条用户消息（历史里的图片是服务器路径带不上，只带内存里的 data URI）。 */
+    fun resend(message: UiMessage) {
+        if (_state.value.busy) {
+            _state.update { it.copy(toast = "上一条还在回，等它说完再重发") }
+            return
+        }
+        val text = message.blocks
+            .filterIsInstance<Block.Text>()
+            .joinToString("\n\n") { it.markdown }
+            .trim()
+        val images = message.images.filter { it.startsWith("data:") }
+        val files = message.files.filter { it.id.isNotBlank() }
+        if (text.isEmpty() && images.isEmpty() && files.isEmpty()) {
+            _state.update { it.copy(toast = "这条消息没有能重发的内容") }
+            return
+        }
+        send(text = text, images = images, files = files)
+    }
+
+    fun toggleThinking() {
+        _state.update { it.copy(thinking = !it.thinking) }
+    }
+
+    /** 新消息发出前，旧的待回答问题不再可点（只有最新且空闲的那一张能恢复）。 */
+    private fun deactivateAsks() {
+        _state.update { current ->
+            if (current.messages.none { msg -> msg.blocks.any { it is Block.Ask && it.interactive } }) return@update current
+            current.copy(
+                messages = current.messages.map { msg ->
+                    if (msg.blocks.none { it is Block.Ask && it.interactive }) msg
+                    else msg.copy(
+                        blocks = msg.blocks.map { block ->
+                            if (block is Block.Ask && block.interactive) block.copy(interactive = false) else block
+                        }
+                    )
+                }
             )
         }
-        _state.update { it.copy(busy = false) }
-        // 收掉前台服务；人在别的应用里的话补一条「回复完成了」
-        ChatForeground.finished(DeckApp.instance, lastAssistantText().orEmpty())
+    }
+
+    private fun resetInterruptState() {
+        activeTurn?.let { turn ->
+            turn.closed = true
+            turn.intent?.watchdog?.cancel()
+            turn.intent = null
+        }
+        activeTurn = null
+        composerDraft = ""
+        ChatForeground.turnId = ""
+    }
+
+    /** 把当前回复的绑定情况同步到界面（只读锁、停止中、能否停止/插嘴）。 */
+    private fun syncInterruptState() {
+        val turn = activeTurn
+        val ready = turn != null && !turn.closed && turn.turnId.isNotEmpty()
+        val locked = turn != null && !turn.closed && turn.locked
+        val stoppingNow = turn != null && !turn.closed && turn.stopping
+        val busyNow = turn != null && !turn.closed
+        _state.update {
+            it.copy(
+                busy = if (busyNow) true else it.busy,
+                turnReady = ready,
+                interruptLocked = locked,
+                stoppingLabel = stoppingNow,
+            )
+        }
+    }
+
+    private fun addNotice(text: String, isError: Boolean = false) {
+        if (text.isBlank()) return
+        updateLastAssistant { msg ->
+            msg.copy(blocks = msg.blocks + Block.Notice(text, isError = isError))
+        }
+    }
+
+    private fun removeMessageIds(vararg ids: Long) {
+        val targets = ids.filter { it >= 0L }.toSet()
+        if (targets.isEmpty()) return
+        _state.update { current ->
+            current.copy(messages = current.messages.filterNot { it.id in targets })
+        }
+    }
+
+    private fun previewRef(quote: QuoteDraft?): ReplyRef? {
+        if (quote == null || quote.quote.isBlank()) return null
+        return ReplyRef(id = quote.messageId, role = quote.role, text = quote.quote)
+    }
+
+    /** 新回复一开始就挂上「用户气泡 + 助手占位气泡」，并记下 id 供补充失败时撤回。 */
+    private fun appendTurnBubbles(
+        turn: ActiveTurn,
+        message: String,
+        images: List<String>,
+        files: List<UploadedFile>,
+        quote: QuoteDraft? = null,
+    ) {
+        val userId = nextId++
+        val assistantId = nextId++
+        turn.userLocalId = userId
+        turn.assistantLocalId = assistantId
+        val now = System.currentTimeMillis()
+        _state.update { current ->
+            current.copy(
+                messages = current.messages.map { old ->
+                    if (old.todoSnapshot) {
+                        old.copy(todo = emptyList(), todoSnapshot = false, todoExpanded = null)
+                    } else {
+                        old
+                    }
+                } + listOf(
+                    UiMessage(
+                        id = userId,
+                        role = Role.USER,
+                        blocks = listOf(Block.Text(message)),
+                        images = images,
+                        files = files,
+                        reply = previewRef(quote),
+                    ),
+                    UiMessage(
+                        id = assistantId,
+                        role = Role.ASSISTANT,
+                        streaming = true,
+                        startedAt = now,
+                        waiting = true,
+                        waitingLabel = "正在思考…",
+                        waitingSince = now,
+                        turnId = turn.turnId,
+                    ),
+                ),
+                busy = true,
+                toast = null,
+            )
+        }
+        syncInterruptState()
+    }
+
+    /**
+     * 发一条消息（普通发送 / 回答选择卡 / 继续生成共用）。
+     *
+     * [keepDraft] 为真时不清空输入框草稿与引用（回答选择卡、用户点「继续」）；
+     * [plain] 为真时不附带引用字段（协议回答、继续）。
+     */
+    fun send(
+        text: String,
+        images: List<String> = emptyList(),
+        files: List<UploadedFile> = emptyList(),
+        thinking: Boolean = true,
+        keepDraft: Boolean = false,
+        keepQuote: Boolean = false,
+        plain: Boolean = false,
+    ) {
+        if (_state.value.busy) return
+        val message = text.trim()
+        if (message.isEmpty() && images.isEmpty() && files.isEmpty()) return
+        val useThinking = thinking && _state.value.thinking
+        val targetSessionId = _state.value.currentSessionId
+        val quote = if (plain) null else _state.value.quote?.takeIf {
+            targetSessionId == null || it.sessionId == targetSessionId
+        }
         val epoch = sessionEpoch
-        viewModelScope.launch {
-            runCatching { api.contextUsage(sessionId) }.onSuccess { usage ->
-                if (epoch == sessionEpoch) _state.update { it.copy(context = usage) }
+        deactivateAsks()
+
+        sendJob = viewModelScope.launch {
+            val sessionId = targetSessionId ?: ensureSession(epoch) ?: return@launch
+            if (epoch != sessionEpoch) return@launch
+            ChatForeground.start(DeckApp.instance, sessionId)
+            ChatForeground.turnId = ""
+            stopping = false
+            ChatForeground.userStopped = false
+            val turn = ActiveTurn(sessionId, epoch)
+            turn.originalText = message
+            turn.restoreDraftOnFail = !keepDraft
+            turn.keepQuote = keepQuote
+            turn.sentQuote = quote
+            activeTurn = turn
+            appendTurnBubbles(turn, message, images, files, quote)
+            runReply(
+                turn = turn,
+                sessionId = sessionId,
+                message = message,
+                images = images,
+                files = files,
+                useThinking = useThinking,
+                afterTurnId = null,
+                quote = quote,
+            )
+        }
+    }
+
+    /** 一条回复的发送/收流主流程（普通发送、「插嘴」补充共用）。 */
+    private suspend fun runReply(
+        turn: ActiveTurn,
+        sessionId: String,
+        message: String,
+        images: List<String>,
+        files: List<UploadedFile>,
+        useThinking: Boolean,
+        afterTurnId: String?,
+        quote: QuoteDraft?,
+    ) {
+        val epoch = turn.epoch
+        if (epoch != sessionEpoch || activeTurn !== turn) return
+        ChatForeground.start(DeckApp.instance, sessionId)
+        if (turn.turnId.isNotEmpty()) ChatForeground.turnId = turn.turnId
+        lastReadAt = System.currentTimeMillis()
+        val qf = quoteFields(quote, sessionId)
+        var failure: Exception? = null
+        try {
+            api.streamChat(
+                sessionId = sessionId,
+                message = message,
+                images = images,
+                thinking = useThinking,
+                files = files.map { it.id },
+                afterTurnId = afterTurnId,
+                replyTo = qf?.replyTo,
+                replyTurnId = qf?.replyTurnId,
+                replySegment = qf?.replySegment,
+                quote = qf?.quote,
+                onTurnId = { header -> onTurnHeader(turn, header, afterTurnId) },
+                onEvent = { event ->
+                    if (epoch == sessionEpoch && activeTurn === turn) handle(event)
+                },
+                onEventId = { id ->
+                    if (epoch == sessionEpoch && activeTurn === turn) {
+                        val prev = turn.lastEventId.get()
+                        if (id > prev) turn.lastEventId.set(id)
+                    }
+                },
+                onDone = { if (epoch == sessionEpoch && activeTurn === turn) turn.doneSeen = true },
+                onTick = { lastReadAt = System.currentTimeMillis() },
+            )
+        } catch (cancel: CancellationException) {
+            throw cancel
+        } catch (error: Exception) {
+            failure = error
+        }
+        if (epoch != sessionEpoch || activeTurn !== turn) return
+        if (failure != null) {
+            val handedOff = handleStreamFailure(turn, sessionId, failure, afterTurnId)
+            if (handedOff || epoch != sessionEpoch || activeTurn !== turn) return
+        }
+        finishActiveTurn(turn, sessionId, failure)
+    }
+
+    /** 把没保留的草稿在发送被拒时还给输入区。 */
+    private fun restoreDraft(turn: ActiveTurn) {
+        if (!turn.restoreDraftOnFail || turn.headerSeen || turn.originalText.isEmpty()) return
+        _state.update {
+            it.copy(draftRestoreText = turn.originalText, draftRestoreToken = it.draftRestoreToken + 1)
+        }
+    }
+
+    /** 发送成功（拿到响应头）后，只清仍与发送时一致的那份引用。 */
+    private fun clearSentQuote(sent: QuoteDraft?) {
+        if (sent == null) return
+        _state.update { cur ->
+            val q = cur.quote
+            if (q != null && q.quote == sent.quote && sameQuoteIntent(sent, q)) {
+                cur.copy(quote = null)
+            } else cur
+        }
+    }
+
+    /**
+     * 流异常时的分流。返回 true 表示已把画面交给续流（那边负责收尾）。
+     */
+    private suspend fun handleStreamFailure(
+        turn: ActiveTurn,
+        sessionId: String,
+        error: Exception,
+        afterTurnId: String?,
+    ): Boolean {
+        val epoch = turn.epoch
+        // 断流先撤销自动补充意图：解锁并保留草稿，之后只核对 live / 历史 / 队列
+        turn.intent?.let { intent ->
+            turn.intent = null
+            intent.watchdog?.cancel()
+            turn.locked = false
+            if (intent.kind == InterruptKind.INTERJECT && intent.text.isNotEmpty()) {
+                addNotice("补充未发送，已保留草稿。")
             }
-            runCatching { api.sessions() }.onSuccess { list ->
-                if (epoch == sessionEpoch) _state.update { it.copy(sessions = list) }
+            syncInterruptState()
+        }
+        if (afterTurnId != null && !turn.headerSeen) {
+            handleFollowupFailure(turn, error)
+            return false
+        }
+        // 普通发送在拿到响应头前被明确拒绝（4xx）：请求没有开始，撤回乐观气泡并还回草稿
+        if (afterTurnId == null && !turn.headerSeen && error is DeckException &&
+            error.code in 400..499 && error.code != 401
+        ) {
+            turn.streamError = true
+            removeMessageIds(turn.userLocalId, turn.assistantLocalId)
+            restoreDraft(turn)
+            turn.closed = true
+            activeTurn = null
+            ChatForeground.turnId = ""
+            ChatForeground.stop(DeckApp.instance)
+            syncInterruptState()
+            _state.update {
+                it.copy(
+                    busy = false,
+                    turnReady = false,
+                    interruptLocked = false,
+                    stoppingLabel = false,
+                    toast = error.message ?: "发送失败",
+                )
+            }
+            if (error.code == 409) {
+                refreshQueue()
+                viewModelScope.launch { reconcileHistory(sessionId) }
+            }
+            return false
+        }
+        if (wasStopped()) {
+            handle(ChatEvent.Notice("已停止"))
+            updateLastAssistant { it.copy(outcome = TurnOutcome.INTERRUPTED) }
+            return false
+        }
+        val takeOver = if (isRecoverableDrop(error)) {
+            takeOverStream(sessionId, epoch, turn)
+        } else {
+            TakeOverResult.UNKNOWN
+        }
+        if (epoch != sessionEpoch) return true
+        if (takeOver == TakeOverResult.ATTACHED) return true
+        turn.streamError = true
+        val reason: String = when {
+            takeOver == TakeOverResult.NEVER_ARRIVED ->
+                "这条消息没发出去（服务器没收到这一轮），再发一次试试"
+            error is DeckException -> error.message ?: "请求失败"
+            else -> "这条回复断在半路了：${error.message ?: "网络波动"}"
+        }
+        if (!turn.headerSeen) restoreDraft(turn)
+        handle(ChatEvent.Error(reason))
+        return false
+    }
+
+    /** 收到 `POST /api/chat` 成功的响应头：绑定本轮编号。 */
+    private fun onTurnHeader(turn: ActiveTurn, header: String, afterTurnId: String?) {
+        if (activeTurn !== turn || turn.closed) return
+        val id = header.trim()
+        if (afterTurnId != null) {
+            if (!validFollowupTurnId(id, afterTurnId)) return
+            turn.turnId = id
+            turn.stopping = false
+            turn.locked = false
+            turn.headerSeen = true
+            ChatForeground.turnId = id
+            if (!turn.keepQuote) clearSentQuote(turn.sentQuote)
+            composerDraft = ""
+            _state.update { it.copy(draftClearToken = it.draftClearToken + 1) }
+            syncInterruptState()
+            return
+        }
+        turn.headerSeen = true
+        turn.turnId = id
+        turn.stopping = false
+        turn.locked = false
+        if (id.isNotEmpty()) ChatForeground.turnId = id
+        if (id.isNotEmpty()) {
+            _state.update { cur ->
+                cur.copy(
+                    messages = cur.messages.map { msg ->
+                        if (msg.id == turn.assistantLocalId && msg.turnId.isEmpty()) msg.copy(turnId = id) else msg
+                    }
+                )
             }
         }
-        viewModelScope.launch { /* 让最后一条正文的 WebView 有机会完成渲染 */ }
+        if (!turn.keepQuote) clearSentQuote(turn.sentQuote)
+        syncInterruptState()
     }
+
+    /** 补充请求失败（还没拿到有效新编号）。409/404 撤气泡并刷新；其它按结果未知处理。 */
+    private fun handleFollowupFailure(turn: ActiveTurn, error: Exception) {
+        turn.intent?.watchdog?.cancel()
+        turn.intent = null
+        turn.stopping = false
+        turn.locked = false
+        turn.streamError = true
+        val conflict = error is DeckException && (error.code == 409 || error.code == 404)
+        if (conflict) {
+            removeMessageIds(turn.userLocalId, turn.assistantLocalId)
+            turn.refreshAfter = true
+            val fallback = if (error is DeckException && error.code == 404) {
+                "会话不存在或已失效，补充未发送，请核对会话"
+            } else {
+                "上一轮状态已变，补充未发送，请核对会话"
+            }
+            val message = (error as? DeckException)?.message?.takeIf { it.isNotBlank() } ?: fallback
+            _state.update { it.copy(toast = message) }
+        } else if (error is DeckException && error.code == 401) {
+            removeMessageIds(turn.userLocalId, turn.assistantLocalId)
+        } else {
+            removeMessageIds(turn.userLocalId)
+            val detail = if (error is DeckException) error.message ?: "请求失败" else error.message ?: "网络异常"
+            val assistantId = turn.assistantLocalId
+            _state.update { current ->
+                current.copy(
+                    messages = current.messages.map { msg ->
+                        if (msg.id == assistantId) {
+                            msg.copy(
+                                streaming = false,
+                                waiting = false,
+                                outcome = TurnOutcome.FAILED,
+                                blocks = listOf(
+                                    Block.Notice(
+                                        "补充发送结果未知：$detail。请先核对会话，草稿已保留。",
+                                        isError = true,
+                                    )
+                                ),
+                            )
+                        } else msg
+                    }
+                )
+            }
+            turn.refreshAfter = true
+        }
+        syncInterruptState()
+    }
+
+    /** 点「停止」（草稿为空时）：只发停止请求，等 stopped 回执收尾。 */
+    fun stop() {
+        beginInterrupt(InterruptKind.STOP, "")
+    }
+
+    /** 点「插嘴」：记录草稿/引用与目标轮次，确认保存后自动追加一次补充。 */
+    fun interject(text: String) {
+        val message = text.trim()
+        if (message.isEmpty()) {
+            stop()
+            return
+        }
+        beginInterrupt(InterruptKind.INTERJECT, message)
+    }
+
+    private fun beginInterrupt(kind: InterruptKind, text: String) {
+        val turn = activeTurn ?: return
+        val current = _state.value
+        if (!current.busy || turn.closed || turn.sessionId != current.currentSessionId) return
+        if (turn.turnId.isEmpty()) return
+        if (turn.intent != null || turn.stopping) return
+        if (kind == InterruptKind.INTERJECT && text.isBlank()) return
+        val quote = current.quote?.takeIf { it.sessionId == turn.sessionId }
+        val epoch = sessionEpoch
+        val intent = InterruptIntent(kind, text, turn.turnId, turn.sessionId, epoch, quote)
+        turn.intent = intent
+        turn.stopping = true
+        turn.locked = true
+        if (kind == InterruptKind.INTERJECT) composerDraft = text
+        ChatForeground.update("正在停止…")
+        syncInterruptState()
+
+        val ack = viewModelScope.async {
+            runCatching {
+                withTimeoutOrNull(STOP_REQUEST_TIMEOUT_MS) {
+                    api.requestStop(turn.sessionId, intent.targetTurnId)
+                } ?: StopResult(false, "")
+            }.getOrDefault(StopResult(false, ""))
+        }
+        intent.ack = ack
+
+        viewModelScope.launch {
+            val result = ack.await()
+            if (epoch != sessionEpoch || activeTurn !== turn) return@launch
+            intent.accepted = result.ok
+            intent.reason = result.reason.trim()
+            if (turn.intent !== intent) {
+                if (!result.ok) {
+                    turn.stopping = false
+                    turn.locked = false
+                    syncInterruptState()
+                }
+                return@launch
+            }
+            if (!result.ok) {
+                turn.intent = null
+                turn.stopping = false
+                turn.locked = false
+                val notice = when {
+                    intent.reason.isNotBlank() -> intent.reason
+                    kind == InterruptKind.INTERJECT -> "未确认停止，补充已留在输入框。"
+                    else -> "未确认停止，请核对回复状态。"
+                }
+                addNotice(notice)
+                syncInterruptState()
+                return@launch
+            }
+            ChatForeground.update("停止中…")
+            intent.watchdog = viewModelScope.launch {
+                delay(INTERRUPT_ACCEPT_WAIT_MS)
+                if (epoch != sessionEpoch || activeTurn !== turn || turn.intent !== intent) return@launch
+                turn.intent = null
+                turn.locked = false
+                addNotice(
+                    if (kind == InterruptKind.INTERJECT) "还在等待停止，补充已留在输入框。"
+                    else "正在等待当前操作结束…"
+                )
+                syncInterruptState()
+            }
+        }
+    }
+
+    /** 一轮收尾：保留已显示正文、清掉加载动画、收起过程区；结果决定状态与是否追加补充。 */
+    private suspend fun finishActiveTurn(turn: ActiveTurn, sessionId: String, failure: Throwable?) {
+        if (!turn.finished.compareAndSet(false, true)) return
+        val epoch = turn.epoch
+        if (epoch != sessionEpoch || activeTurn !== turn) return
+        val clean = failure == null && turn.doneSeen && !turn.streamError
+        val outcome = when {
+            failure != null -> TurnOutcome.FAILED
+            turn.stopped != null -> TurnOutcome.INTERRUPTED
+            else -> TurnOutcome.DONE
+        }
+        settleTurnUi(turn.assistantLocalId, outcome)
+        var followupText: String? = null
+        var followupQuote: QuoteDraft? = null
+        var notice: String? = null
+        var needsReconcile = turn.needsReconcile || turn.refreshAfter ||
+            (turn.stopped != null && !turn.stopped!!.saved)
+        val intent = turn.intent
+        if (intent != null) {
+            turn.intent = null
+            val result = if (intent.accepted != null) StopResult(intent.accepted == true, intent.reason)
+            else runCatching { intent.ack?.await() }.getOrNull() ?: StopResult(false, "")
+            intent.accepted = result.ok
+            val stopped = turn.stopped
+            val ok = canFollowup(
+                FollowupCheck(
+                    kind = intent.kind,
+                    accepted = result.ok,
+                    consumed = intent.consumed.get(),
+                    targetMatchesTurn = intent.targetTurnId == turn.turnId && turn.turnId.isNotEmpty(),
+                    stoppedTurnMatches = stopped != null &&
+                        stoppedMatchesTurn(stopped, turn.turnId) &&
+                        stopped.turnId == intent.targetTurnId,
+                    saved = stopped?.saved == true,
+                    doneSeen = turn.doneSeen,
+                    cleanStream = clean,
+                    sameAccountSession = intent.accountEpoch == sessionEpoch &&
+                        intent.sessionId == sessionId &&
+                        _state.value.currentSessionId == sessionId,
+                    draftUnchanged = composerDraft.trim() == intent.text &&
+                        sameQuoteIntent(intent.quote, _state.value.quote?.takeIf { it.sessionId == sessionId }),
+                )
+            )
+            if (ok && intent.kind == InterruptKind.INTERJECT && intent.consumed.compareAndSet(false, true)) {
+                followupText = intent.text
+                followupQuote = intent.quote
+            } else {
+                intent.watchdog?.cancel()
+                if (intent.kind == InterruptKind.INTERJECT && intent.text.isNotEmpty()) {
+                    notice = result.reason.ifBlank { "补充未发送，已保留草稿。" }
+                } else if (result.reason.isNotBlank() && !result.ok) {
+                    notice = result.reason
+                } else if (stopped == null && failure == null) {
+                    notice = "未确认停止，请核对回复状态。"
+                }
+                if (intent.kind == InterruptKind.INTERJECT) needsReconcile = true
+            }
+        }
+        notice?.let {
+            addNotice(it)
+            turn.tailNotices.add(it)
+        }
+        if (followupText != null) {
+            dispatchFollowup(sessionId, epoch, turn.turnId, followupText, followupQuote)
+            return
+        }
+        activeTurn = null
+        ChatForeground.turnId = ""
+        endTurnUi(sessionId)
+        refreshQueue()
+        // 一轮结束（含只点停止）：核对最新历史、队列与 live，下一轮或重连靠它对齐
+        val keepNotices = turn.tailNotices.toList()
+        // 被停止的轮次：保留本地气泡（半句、未回执工具卡与「已停止」提示），历史只用来补编号
+        val preserveTurnId = if (turn.stopped != null) turn.turnId else ""
+        viewModelScope.launch {
+            reconcileHistory(
+                sessionId,
+                thenReattach = false,
+                keepNotices = keepNotices,
+                preserveTurnId = preserveTurnId,
+            )
+        }
+    }
+
+    private fun dispatchFollowup(
+        sessionId: String,
+        epoch: Int,
+        afterTurnId: String,
+        text: String,
+        quote: QuoteDraft?,
+    ) {
+        if (epoch != sessionEpoch || _state.value.currentSessionId != sessionId) return
+        val next = ActiveTurn(sessionId, epoch)
+        next.followup = true
+        next.stopping = true
+        next.locked = true
+        next.originalText = text
+        next.restoreDraftOnFail = false
+        next.keepQuote = false
+        next.sentQuote = quote
+        activeTurn = next
+        ChatForeground.start(DeckApp.instance, sessionId)
+        appendTurnBubbles(next, text, emptyList(), emptyList(), quote)
+        val thinking = _state.value.thinking
+        sendJob = viewModelScope.launch {
+            runReply(
+                turn = next,
+                sessionId = sessionId,
+                message = text,
+                images = emptyList(),
+                files = emptyList(),
+                useThinking = thinking,
+                afterTurnId = afterTurnId,
+                quote = quote,
+            )
+        }
+    }
+
+    /** 是「用户按了停止」而不是网络出问题吗（旧通知栏兜底）。 */
+    private fun wasStopped(): Boolean {
+        val stopped = stopping || ChatForeground.userStopped
+        stopping = false
+        ChatForeground.userStopped = false
+        return stopped
+    }
+
+    // ---------------- 稍后发送队列 ----------------
+
+    /** 有纯文字草稿时点「稍后发送」：只入队，不打断当前轮；超时不自动重发。 */
+    fun enqueueLater(text: String) {
+        val current = _state.value
+        val turn = activeTurn ?: return
+        val sid = current.currentSessionId ?: return
+        val message = text.trim()
+        if (!current.busy || turn.closed || turn.turnId.isEmpty() || turn.locked ||
+            turn.stopping || message.isEmpty()
+        ) return
+        if (current.queueWriting) return
+        val quote = current.quote?.takeIf { it.sessionId == sid }
+        val epoch = sessionEpoch
+        val previous = pendingEnqueue
+        val pending = if (previous != null && previous.sessionId == sid && previous.turnId == turn.turnId &&
+            previous.text == message && sameQuoteIntent(previous.quote, quote)
+        ) previous
+        else {
+            val requestId = newRequestId()
+            val body = JSONObject()
+                .put("request_id", requestId)
+                .put("turn_id", turn.turnId)
+                .put("message", message)
+                .put("thinking", current.thinking)
+            val qf = quoteFields(quote, sid)
+            if (qf != null) {
+                if (qf.replyTo != null) body.put("reply_to", qf.replyTo)
+                if (!qf.replyTurnId.isNullOrBlank()) {
+                    body.put("reply_turn_id", qf.replyTurnId)
+                    if (qf.replySegment != null) body.put("reply_segment", qf.replySegment)
+                }
+                if (!qf.quote.isNullOrBlank()) body.put("quote", qf.quote)
+            }
+            PendingEnqueue(sid, turn.turnId, requestId, message, quote, body.toString())
+        }
+        pendingEnqueue = pending
+        _state.update { it.copy(queueWriting = true, queueNotice = null) }
+        // 推进队列读取序号：入队写操作之后，旧的轮询读取结果回来会被丢弃
+        queueSeq += 1
+        viewModelScope.launch {
+            try {
+                val snap = api.enqueueQueue(sid, pending.body)
+                if (epoch != sessionEpoch) return@launch
+                if (_state.value.currentSessionId != sid) return@launch
+                if (pendingEnqueue?.requestId == pending.requestId) pendingEnqueue = null
+                acceptEnqueued(pending, snap)
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (error: Exception) {
+                if (epoch != sessionEpoch || _state.value.currentSessionId != sid) return@launch
+                val code = (error as? DeckException)?.code ?: 0
+                val detail = (error as? DeckException)?.message ?: ""
+                if (code in 400..499) {
+                    // 明确拒绝：同编号同请求也无效，清掉待确认，按服务端说明展示
+                    pendingEnqueue = null
+                    _state.update {
+                        it.copy(queueNotice = detail.ifBlank { "队列操作失败，请核对后重试" })
+                    }
+                    if (code == 409) refreshQueue()
+                } else {
+                    // 超时 / 5xx / 断网：结果未确认，保留同一请求号，等用户确认重试或队列快照核对
+                    _state.update {
+                        it.copy(queueNotice = "未确认是否已入队，请先核对队列和历史消息")
+                    }
+                    refreshQueue()
+                }
+            } finally {
+                if (epoch == sessionEpoch && _state.value.currentSessionId == sid) {
+                    _state.update { it.copy(queueWriting = false) }
+                }
+            }
+        }
+    }
+
+    /** 仅修改待发正文（带用户核对过的版本号；冲突刷新核对）。 */
+    fun editQueueItem(itemId: Long, version: Long, text: String) {
+        val message = text.trim()
+        if (message.isEmpty()) {
+            _state.update { it.copy(toast = "待发消息不能为空") }
+            return
+        }
+        queueWrite { sid -> api.editQueueItem(sid, itemId, message, version) }
+    }
+
+    fun deleteQueueItem(itemId: Long, version: Long) {
+        queueWrite { sid -> api.deleteQueueItem(sid, itemId, version) }
+    }
+
+    /** 恢复暂停的队列：只提交队首 id + 版本，由服务端核对后发送。 */
+    fun resumeQueue() {
+        val q = _state.value.queue
+        val head = q.items.firstOrNull() ?: return
+        if (!q.paused || q.running || _state.value.busy || _state.value.queueWriting) return
+        queueWrite { sid -> api.resumeQueue(sid, head.id, head.version) }
+    }
+
+    private fun queueWrite(action: suspend (String) -> QueueSnapshot) {
+        val current = _state.value
+        val sid = current.currentSessionId ?: return
+        if (current.queueWriting) return
+        val epoch = sessionEpoch
+        queueSeq += 1
+        _state.update { it.copy(queueWriting = true, queueNotice = null) }
+        viewModelScope.launch {
+            try {
+                val snap = action(sid)
+                if (epoch != sessionEpoch || _state.value.currentSessionId != sid) return@launch
+                val pending = pendingEnqueue
+                val accepted = pending != null && pending.sessionId == sid &&
+                    snap.items.any { it.requestId == pending.requestId }
+                if (accepted && pending != null) {
+                    pendingEnqueue = null
+                    acceptEnqueued(pending, snap)
+                } else {
+                    _state.update { it.copy(queue = snap, queueLoaded = true, queueNotice = null) }
+                }
+                if (snap.running && snap.turnId.isNotBlank()) followRunningTurn(sid, snap.turnId)
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (error: Exception) {
+                if (epoch != sessionEpoch || _state.value.currentSessionId != sid) return@launch
+                val code = (error as? DeckException)?.code ?: 0
+                val detail = (error as? DeckException)?.message.orEmpty()
+                val notice = when {
+                    code == 409 -> detail.ifBlank { "队列已变化，请刷新后再试" }
+                    code in 400..499 -> detail.ifBlank { "队列操作失败，请核对后重试" }
+                    else -> "操作结果未确认，请核对队列"
+                }
+                _state.update { it.copy(queueNotice = notice) }
+                if (code == 409 || code == 404 || code >= 500 || code == 0) refreshQueue()
+            } finally {
+                if (epoch == sessionEpoch && _state.value.currentSessionId == sid) {
+                    _state.update { it.copy(queueWriting = false) }
+                }
+            }
+        }
+    }
+
+    // ---------------- 引用、分支、搜索、记忆来源 ----------------
+
+    /** 点某条消息/某段正文的引用入口：校验并生成输入区引用预览。 */
+    fun quoteSegment(uiMessageId: Long, segment: Int, selected: String? = null) {
+        val current = _state.value
+        val sid = current.currentSessionId ?: return
+        if (current.busy && (current.stoppingLabel || current.interruptLocked)) return
+        val message = current.messages.firstOrNull { it.id == uiMessageId } ?: return
+        val source: String
+        val role = if (message.role == Role.USER) "user" else "assistant"
+        val messageId: Long
+        val turnId: String
+        val seg: Int?
+        if (message.role == Role.USER) {
+            source = message.blocks.filterIsInstance<Block.Text>().joinToString("\n\n") { it.markdown }
+            messageId = message.serverId
+            turnId = ""
+            seg = null
+        } else {
+            val blocks = message.blocks.filter { block ->
+                when (block) {
+                    is Block.Text -> segment < 0 || block.segment == segment
+                    is Block.Ask -> segment < 0 || block.segment == segment
+                    else -> false
+                }
+            }
+            if (blocks.isEmpty()) {
+                _state.update { it.copy(toast = "这条消息没有可引用的文字") }
+                return
+            }
+            val textBlocks = blocks.filterIsInstance<Block.Text>()
+            val ask = blocks.filterIsInstance<Block.Ask>().firstOrNull()
+            source = if (ask != null) ask.question else textBlocks.joinToString("\n") { it.markdown }
+            messageId = blocks.mapNotNull { block ->
+                when (block) {
+                    is Block.Text -> block.messageId.takeIf { it > 0L }
+                    is Block.Ask -> block.messageId.takeIf { it > 0L }
+                    else -> null
+                }
+            }.firstOrNull() ?: 0L
+            turnId = message.turnId
+            seg = blocks.mapNotNull { block ->
+                when (block) {
+                    is Block.Text -> block.segment.takeIf { it >= 0 }
+                    is Block.Ask -> block.segment.takeIf { it >= 0 }
+                    else -> null
+                }
+            }.firstOrNull()
+        }
+        val built = buildQuote(
+            sessionId = sid,
+            role = role,
+            messageId = messageId,
+            turnId = turnId,
+            segment = seg,
+            source = source,
+            selected = selected,
+        )
+        if (built.draft == null) {
+            _state.update { it.copy(toast = built.error ?: "无法引用这条消息") }
+            return
+        }
+        _state.update { it.copy(quote = built.draft, toast = null) }
+    }
+
+    /** 引用某段原文（带选区弹窗确认后传入所选文字；null 表示整段）。 */
+    fun quotePlainTextOf(uiMessageId: Long, segment: Int): String {
+        val message = _state.value.messages.firstOrNull { it.id == uiMessageId } ?: return ""
+        return if (message.role == Role.USER) {
+            quotePlainText(message.blocks.filterIsInstance<Block.Text>().joinToString("\n\n") { it.markdown })
+        } else {
+            val blocks = message.blocks.filter { block ->
+                when (block) {
+                    is Block.Text -> segment < 0 || block.segment == segment
+                    is Block.Ask -> segment < 0 || block.segment == segment
+                    else -> false
+                }
+            }
+            val ask = blocks.filterIsInstance<Block.Ask>().firstOrNull()
+            if (ask != null) ask.question
+            else quotePlainText(blocks.filterIsInstance<Block.Text>().joinToString("\n") { it.markdown })
+        }
+    }
+
+    fun clearQuote() {
+        _state.update { it.copy(quote = null) }
+    }
+
+    fun dismissToast() {
+        _state.update { it.copy(toast = null) }
+    }
+
+    fun dismissHistoryNotice() {
+        _state.update { it.copy(historyNotice = null) }
+    }
+
+    /** 点用户气泡里的引用：定位原消息（当前页内直接高亮；不在当前页按 anchor 拉取）。 */
+    fun locateReply(replyId: Long) {
+        if (replyId <= 0L) {
+            _state.update { it.copy(toast = "引用原文已失效") }
+            return
+        }
+        val sid = _state.value.currentSessionId ?: return
+        val localIndex = _state.value.messages.indexOfFirst { message ->
+            message.serverId == replyId || message.blocks.any { block ->
+                (block is Block.Text && block.messageId == replyId) ||
+                    (block is Block.Ask && block.messageId == replyId)
+            }
+        }
+        if (localIndex >= 0) {
+            _state.update { it.copy(highlightMessageId = replyId, locatingMessageId = replyId) }
+            return
+        }
+        openSession(sid, anchor = replyId)
+    }
+
+    /** 从这里开分支：成功刷新会话列表并进入新会话；已切走时不强制跳转。 */
+    fun createBranch(messageId: Long) {
+        if (messageId <= 0L) {
+            _state.update { it.copy(toast = "这条消息还未保存，不能建分支") }
+            return
+        }
+        if (_state.value.busy) {
+            _state.update { it.copy(toast = "请等当前回复结束后再创建分支。") }
+            return
+        }
+        if (branching) return
+        val sid = _state.value.currentSessionId ?: return
+        val epoch = sessionEpoch
+        branching = true
+        _state.update { it.copy(branchBusy = true) }
+        viewModelScope.launch {
+            var createdId: String? = null
+            try {
+                val branch = api.branch(sid, messageId)
+                createdId = branch.id
+            } catch (error: DeckException) {
+                if (epoch != sessionEpoch) return@launch
+                if (error.code == 404) {
+                    _state.update { it.copy(toast = "原消息已失效") }
+                } else {
+                    _state.update { it.copy(toast = "未能确认创建结果，请先查看会话列表") }
+                }
+                refreshSessions()
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (error: Exception) {
+                if (epoch != sessionEpoch) return@launch
+                _state.update { it.copy(toast = "未能确认创建结果，请先查看会话列表") }
+                refreshSessions()
+            } finally {
+                branching = false
+                if (epoch == sessionEpoch) _state.update { it.copy(branchBusy = false) }
+            }
+            val newId = createdId ?: return@launch
+            if (epoch != sessionEpoch) return@launch
+            refreshSessions()
+            if (_state.value.currentSessionId == sid && !_state.value.busy) {
+                openSession(newId)
+            } else {
+                _state.update { it.copy(toast = "分支已创建，可在会话列表中打开") }
+            }
+        }
+    }
+
+    /** 全局搜索：词只进请求体；换词清零并丢弃旧响应。 */
+    fun search(query: String, append: Boolean = false) {
+        val q = query.trim()
+        val current = _state.value.search
+        if (q.isEmpty()) {
+            searchSeq += 1
+            _state.update { it.copy(search = SearchUiState(generation = searchSeq)) }
+            return
+        }
+        if (codePointLength(q) > 100) {
+            searchSeq += 1
+            _state.update {
+                it.copy(
+                    search = SearchUiState(
+                        query = q,
+                        error = "搜索文字最多 100 字。",
+                        generation = searchSeq,
+                        loaded = true,
+                    )
+                )
+            }
+            return
+        }
+        if (append && (current.loading || !current.hasMore || current.query != q)) return
+        val gen = if (append) current.generation else {
+            searchSeq += 1
+            searchSeq
+        }
+        if (append) {
+            _state.update { it.copy(search = it.search.copy(loading = true, error = null)) }
+        } else {
+            _state.update {
+                it.copy(search = SearchUiState(query = q, loading = true, generation = gen))
+            }
+        }
+        val offset = if (append) current.results.size else 0
+        val epoch = sessionEpoch
+        viewModelScope.launch {
+            try {
+                val result = api.search(q, limit = 20, offset = offset)
+                if (epoch != sessionEpoch) return@launch
+                val cur = _state.value.search
+                if (cur.generation != gen || cur.query != q) return@launch
+                _state.update {
+                    it.copy(
+                        search = cur.copy(
+                            results = if (append) cur.results + result.items else result.items,
+                            hasMore = result.hasMore,
+                            loading = false,
+                            error = null,
+                            loaded = true,
+                        )
+                    )
+                }
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (error: Exception) {
+                if (epoch != sessionEpoch) return@launch
+                val cur = _state.value.search
+                if (cur.generation != gen || cur.query != q) return@launch
+                _state.update {
+                    it.copy(
+                        search = cur.copy(
+                            loading = false,
+                            loaded = true,
+                            error = (error as? DeckException)?.message ?: "未能加载搜索结果。",
+                        )
+                    )
+                }
+            }
+        }
+    }
+
+    fun clearSearch() {
+        searchSeq += 1
+        _state.update { it.copy(search = SearchUiState(generation = searchSeq)) }
+    }
+
+    /** 打开「本次带入的记忆」面板。 */
+    fun openTrace(messageId: Long, total: Int) {
+        val sid = _state.value.currentSessionId ?: return
+        if (messageId <= 0L) return
+        val gen = ++traceSeq
+        val epoch = sessionEpoch
+        _state.update { it.copy(trace = MemoryTraceUi(messageId = messageId, total = total, loading = true)) }
+        viewModelScope.launch {
+            try {
+                val trace = api.answerMemories(sid, messageId)
+                if (epoch != sessionEpoch || gen != traceSeq) return@launch
+                _state.update { cur ->
+                    if (cur.trace?.messageId != messageId) cur
+                    else cur.copy(
+                        trace = MemoryTraceUi(
+                            messageId = messageId,
+                            total = total,
+                            loading = false,
+                            items = trace.items,
+                            scope = trace.scope,
+                        )
+                    )
+                }
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (error: Exception) {
+                if (epoch != sessionEpoch || gen != traceSeq) return@launch
+                if ((error as? DeckException)?.code == 401) return@launch
+                _state.update { cur ->
+                    if (cur.trace?.messageId != messageId) cur
+                    else cur.copy(
+                        trace = cur.trace?.copy(
+                            loading = false,
+                            error = if ((error as? DeckException)?.code == 404) "当前没有可查看的记忆"
+                            else (error as? DeckException)?.message ?: "这些记忆暂时不可用，请稍后重试。",
+                        )
+                    )
+                }
+            }
+        }
+    }
+
+    fun closeTrace() {
+        traceSeq += 1
+        _state.update { it.copy(trace = null) }
+    }
+
+    /** 纠正一条来源记忆：成功重新请求该回答的来源再展示；412 关闭面板。 */
+    fun editTraceItem(source: String, id: Long, text: String) {
+        val cur = _state.value
+        val trace = cur.trace ?: return
+        val sid = cur.currentSessionId ?: return
+        if (trace.loading || trace.saving) return
+        if (source != "memory" && source != "growth") return
+        if (trace.scope.isBlank()) return
+        val message = text.trim()
+        val limit = if (source == "growth" && trace.items.any { it.source == source && it.id == id && it.kind == "diary" }) 600 else 160
+        val count = codePointLength(message)
+        if (count < 1 || count > limit) {
+            _state.update { it.copy(trace = trace.copy(message = "请输入 1 到 $limit 字。")) }
+            return
+        }
+        val scope = trace.scope
+        val messageId = trace.messageId
+        val epoch = sessionEpoch
+        val gen = traceSeq
+        _state.update { it.copy(trace = trace.copy(saving = true, message = null)) }
+        viewModelScope.launch {
+            try {
+                api.editAnswerMemory(source, id, message, scope)
+                if (epoch != sessionEpoch) return@launch
+                val fresh = api.answerMemories(sid, messageId)
+                if (epoch != sessionEpoch || gen != traceSeq) return@launch
+                _state.update { state ->
+                    val t = state.trace ?: return@update state
+                    if (t.messageId != messageId) return@update state
+                    state.copy(
+                        trace = t.copy(
+                            items = fresh.items,
+                            scope = fresh.scope.ifEmpty { t.scope },
+                            saving = false,
+                            message = null,
+                            error = null,
+                        )
+                    )
+                }
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (error: Exception) {
+                if (epoch != sessionEpoch || gen != traceSeq) return@launch
+                val code = (error as? DeckException)?.code ?: 0
+                val detail = (error as? DeckException)?.message.orEmpty()
+                when (code) {
+                    412 -> {
+                        traceSeq += 1
+                        _state.update {
+                            it.copy(trace = null, toast = "登录会话已变化，请重新打开记忆面板")
+                        }
+                    }
+                    400, 422 -> _state.update { state ->
+                        val t = state.trace ?: return@update state
+                        state.copy(trace = t.copy(saving = false, message = detail.ifBlank { "请修正内容后重试。" }))
+                    }
+                    404, 409 -> {
+                        // 可用条目已变化：刷新可用条目，不重放旧内容
+                        val fresh = runCatching { api.answerMemories(sid, messageId) }.getOrNull()
+                        _state.update { state ->
+                            val t = state.trace ?: return@update state
+                            state.copy(
+                                trace = if (fresh != null) t.copy(
+                                    items = fresh.items,
+                                    scope = fresh.scope.ifEmpty { t.scope },
+                                    saving = false,
+                                    message = detail.ifBlank { "记忆已变化，已刷新可用条目。" },
+                                ) else t.copy(saving = false, message = "这条记忆已不可用，请重新打开面板。")
+                            )
+                        }
+                    }
+                    else -> _state.update { state ->
+                        val t = state.trace ?: return@update state
+                        state.copy(trace = t.copy(saving = false, message = detail.ifBlank { "未能保存，请稍后重试。" }))
+                    }
+                }
+            }
+        }
+    }
+
+    /** 正文里的表情/产物标记：判断「有没有可见文字」时先去掉它们。 */
+    private val SEGMENT_MARK = Regex("""\[sticker:[^\]]*]|\[\[artifact:[0-9a-fA-F]{8,32}\|[^\]\n]*]]""")
 
     /** 流式正文先攒 60ms 再合并成一次更新，别让每个 token 都触发一次整段重排。 */
     private val pendingContent = StringBuilder()
@@ -1341,23 +2666,189 @@ class ChatViewModel(private val api: DeckApi) : ViewModel() {
         }
     }
 
+    /** 正文里有没有「可见文字」（去掉表情/产物标记后仍非空）。 */
+    private fun hasVisibleText(markdown: String): Boolean {
+        val plain = SEGMENT_MARK.replace(markdown, "")
+        return plain.isNotBlank()
+    }
+
+    /**
+     * 把攒着的正文合并进当前助手气泡。
+     *
+     * 同一轮里只有一段可见正文时不新起段；`answer_break` 或「已有正文后的 tool_start」
+     * 会先把 [ActiveTurn.splitPending] 置真，下一段正文到达时才在原气泡里新增一段。
+     * 工具卡/产物/思考夹在中间也不拆段：仍往本轮当前段的那块正文后面追加。
+     */
     private fun flushContent() {
         if (pendingContent.isEmpty()) return
         val text = pendingContent.toString()
         pendingContent.setLength(0)
+        val turn = activeTurn
+        val canTurn = turn != null && !turn.closed
+        var newSegment = -1
         updateLastAssistant { msg ->
             val blocks = settleThinking(msg.blocks).toMutableList()
-            val last = blocks.lastOrNull()
-            if (last is Block.Text) {
-                blocks[blocks.size - 1] = last.copy(markdown = last.markdown + text)
+            val lastTextIdx = blocks.indexOfLast { it is Block.Text }
+            val lastVisibleIdx = blocks.indexOfLast { it is Block.Text || it is Block.Ask }
+            val lastText = blocks.getOrNull(lastTextIdx) as? Block.Text
+            val split = canTurn && turn!!.splitPending
+            val continueSame = lastText != null && lastVisibleIdx == lastTextIdx && !split &&
+                (!canTurn || lastText.segment == turn!!.segment || lastText.segment < 0)
+            if (continueSame && lastText != null) {
+                var seg = lastText.segment
+                if (canTurn && seg < 0) {
+                    seg = nextSegment(blocks)
+                    turn!!.segment = seg
+                    newSegment = seg
+                }
+                blocks[lastTextIdx] = lastText.copy(
+                    markdown = lastText.markdown + text,
+                    segment = seg,
+                )
             } else {
-                blocks.add(Block.Text(text))
+                val seg = if (canTurn) {
+                    val s = nextSegment(blocks)
+                    turn!!.segment = s
+                    turn.splitPending = false
+                    newSegment = s
+                    s
+                } else -1
+                blocks.add(Block.Text(text, messageId = 0L, segment = seg))
             }
             msg.copy(blocks = blocks)
         }
+        if (newSegment >= 0) bindQuoteForSegment(turn, newSegment)
         // 通知栏上跟着显示正在写的内容，切在别的应用里也能瞄一眼
         ChatForeground.update("正在写：" + tailText(text))
         flushStickers()
+    }
+
+    /** 当前气泡里下一个可用段号（跳过只有表情/产物标记的空段，按已有最大段号 +1）。 */
+    private fun nextSegment(blocks: List<Block>): Int {
+        val max = blocks.maxOfOrNull { block ->
+            when (block) {
+                is Block.Text -> block.segment
+                is Block.Ask -> block.segment
+                else -> -1
+            }
+        } ?: -1
+        return max + 1
+    }
+
+    /** 新段落出现时，如果输入区正引用这轮的这个段，记下来（等消息编号落库再补编号）。 */
+    private fun bindQuoteForSegment(turn: ActiveTurn?, segment: Int) {
+        if (turn == null || segment < 0) return
+        // 暂时还没有消息编号：只确保引用草稿冻结了轮次/段号（由 quoteSegment 完成）
+    }
+
+    /** 从内容块里提取「可见回答段」的段号顺序（按首次出现；含 await_user 问题）。 */
+    private fun visibleSegments(blocks: List<Block>): List<Int>? {
+        val out = LinkedHashSet<Int>()
+        for (block in blocks) {
+            val isVisible: Boolean
+            val seg: Int
+            when (block) {
+                is Block.Text -> {
+                    isVisible = hasVisibleText(block.markdown)
+                    seg = block.segment
+                }
+                is Block.Ask -> {
+                    isVisible = true
+                    seg = block.segment
+                }
+                else -> continue
+            }
+            if (!isVisible) continue
+            if (seg < 0) return null
+            out.add(seg)
+        }
+        return out.toList()
+    }
+
+    /** 把本轮 [segments] → [ids] 的绑定写到气泡里的正文/问题块上。 */
+    private fun applySegmentIds(message: UiMessage, segments: List<Int>, ids: List<Long>, memoryCount: Int, turnId: String): UiMessage {
+        val mapping = segments.zip(ids).toMap()
+        val blocks = message.blocks.map { block ->
+            when (block) {
+                is Block.Text -> mapping[block.segment]?.let { block.copy(messageId = it) } ?: block
+                is Block.Ask -> mapping[block.segment]?.let { block.copy(messageId = it) } ?: block
+                else -> block
+            }
+        }
+        val lastId = ids.lastOrNull() ?: message.serverId
+        return message.copy(
+            blocks = blocks,
+            serverId = lastId,
+            turnId = message.turnId.ifBlank { turnId },
+            memoryCount = memoryCount,
+            memoryMessageId = if (memoryCount > 0) lastId else 0L,
+        )
+    }
+
+    /**
+     * 处理一轮消息编号通知（实时 `message_ids` 或 live 状态里的同一份字段）。
+     *
+     * 只有段数、顺序核对无误且 `assistant_ids` 末项等于 `assistant_id` 才绑定；
+     * 对不上（或漏收事件）时先记下来，等这一轮结束/停下后用历史核对。
+     */
+    private fun bindTurnIds(turn: ActiveTurn, userId: Long?, assistantId: Long?, assistantIds: List<Long>, memoryCount: Int, eventTurnId: String) {
+        if (turn.closed) return
+        if (eventTurnId.isNotBlank() && turn.turnId.isNotBlank() && eventTurnId != turn.turnId) return
+        val effectiveTurnId = eventTurnId.ifBlank { turn.turnId }
+        if (userId != null && userId > 0L && userId != turn.userServerId) {
+            turn.userServerId = userId
+            val local = turn.userLocalId
+            if (local > 0L) {
+                _state.update { cur ->
+                    cur.copy(messages = cur.messages.map { msg ->
+                        if (msg.id == local && msg.role == Role.USER) msg.copy(serverId = userId) else msg
+                    })
+                }
+            }
+        }
+        val ids = assistantIds.filter { it > 0L }
+        val lastId = assistantId?.takeIf { it > 0L }
+        val msg = _state.value.messages.firstOrNull { it.id == turn.assistantLocalId && it.role == Role.ASSISTANT } ?: return
+        val segments = visibleSegments(msg.blocks)
+        val canBind = when {
+            ids.isNotEmpty() -> segments != null && lastId != null && segments.size == ids.size && ids.last() == lastId
+            lastId != null -> segments != null && segments.size == 1
+            else -> false
+        }
+        if (!canBind) {
+            // 有编号却对不上段数/末项（或漏收过事件）：先记下，本轮结束后用历史核对
+            if (ids.isNotEmpty() || lastId != null) turn.needsReconcile = true
+            return
+        }
+        val bindIds = if (ids.isNotEmpty()) ids else listOf(lastId!!)
+        val bindSegs = segments!!
+        val newCount = if (lastId != null) memoryCount.coerceAtLeast(0) else memoryCount.coerceAtLeast(0)
+        if (bindSegs.isNotEmpty()) {
+            _state.update { cur ->
+                val msgs = cur.messages.toMutableList()
+                val index = msgs.indexOfFirst { it.id == turn.assistantLocalId }
+                if (index < 0) return@update cur
+                msgs[index] = applySegmentIds(msgs[index], bindSegs, bindIds, newCount, effectiveTurnId)
+                cur.copy(messages = msgs)
+            }
+            turn.assistantServerId = bindIds.last()
+            // 输入区里正引用这轮的草稿段：补上编号（只改跳转目标，保留轮次/段号）
+            if (effectiveTurnId.isNotBlank()) {
+                _state.update { cur ->
+                    val q = cur.quote ?: return@update cur
+                    var next = q
+                    for ((seg, id) in bindSegs.zip(bindIds)) {
+                        next = bindQuoteToSaved(next, effectiveTurnId, seg, id) ?: next
+                    }
+                    if (next === q) cur else cur.copy(quote = next)
+                }
+            }
+        }
+    }
+
+    private fun applyLiveBinding(turn: ActiveTurn, live: LiveState) {
+        if (live.turnId.isBlank()) return
+        bindTurnIds(turn, live.userId, live.assistantId, live.assistantIds, live.memoryCount, live.turnId)
     }
 
     /** 通知栏只放得下几十个字，取正文尾巴，换行压成空格。 */
@@ -1439,6 +2930,13 @@ class ChatViewModel(private val api: DeckApi) : ViewModel() {
     fun pickAsk(messageId: Long, blockIndex: Int, option: String) {
         val text = option.trim()
         if (text.isEmpty()) return
+        if (_state.value.busy) {
+            _state.update { it.copy(toast = "请等当前回复结束后再回答") }
+            return
+        }
+        val target = _state.value.messages.firstOrNull { it.id == messageId } ?: return
+        val block = target.blocks.getOrNull(blockIndex) as? Block.Ask ?: return
+        if (!block.interactive || block.chosen != null) return
         _state.update { current ->
             current.copy(
                 messages = current.messages.map { message ->
@@ -1446,11 +2944,13 @@ class ChatViewModel(private val api: DeckApi) : ViewModel() {
                         message
                     } else {
                         message.copy(
-                            blocks = message.blocks.mapIndexed { index, block ->
-                                if (index == blockIndex && block is Block.Ask && block.chosen == null) {
-                                    block.copy(chosen = text)
+                            blocks = message.blocks.mapIndexed { index, b ->
+                                if (index == blockIndex && b is Block.Ask && b.chosen == null) {
+                                    b.copy(chosen = text, interactive = false)
+                                } else if (b is Block.Ask) {
+                                    b.copy(interactive = false)
                                 } else {
-                                    block
+                                    b
                                 }
                             },
                         )
@@ -1458,7 +2958,8 @@ class ChatViewModel(private val api: DeckApi) : ViewModel() {
                 },
             )
         }
-        send("我选择：$text")
+        // 保留输入框原草稿与引用；回答选择卡不带引用/附件
+        send("我选择：$text", keepDraft = true, keepQuote = true, plain = true)
     }
 
     /** 把最新一条助手消息的「等待首 token」占位状态更新一下。 */
@@ -1474,7 +2975,29 @@ class ChatViewModel(private val api: DeckApi) : ViewModel() {
 
     // ---------------- 事件归并 ----------------
 
+    /** 记录分段标记：只有当前段里已经有可见正文时才生效，连续标记只算一次。 */
+    private fun markSegmentBreak(turn: ActiveTurn) {
+        val msg = _state.value.messages.lastOrNull { it.id == turn.assistantLocalId } ?: return
+        val segs = visibleSegments(msg.blocks) ?: return
+        if (turn.segment >= 0 && segs.contains(turn.segment)) {
+            turn.splitPending = true
+        }
+    }
+
+    /** 取消当前尚未完成的停止/插嘴意图（断流、报错、轮次不符等），解锁并保留草稿。 */
+    private fun cancelInterruptIntent(turn: ActiveTurn, notice: String?) {
+        val intent = turn.intent ?: return
+        turn.intent = null
+        intent.watchdog?.cancel()
+        turn.locked = false
+        if (intent.kind == InterruptKind.INTERJECT && intent.text.isNotEmpty() && notice != null) {
+            addNotice(notice)
+        }
+        syncInterruptState()
+    }
+
     private fun handle(event: ChatEvent) {
+        val turn = activeTurn
         // 和网页端 handleEvent() 一样：除 sticker 外，任何事件都先撤掉「思考中」占位；
         // 表情包不算，因为模型常先甩一张图再去跑十几秒的工具。
         if (event !is ChatEvent.Sticker) clearWaiting()
@@ -1498,9 +3021,28 @@ class ChatViewModel(private val api: DeckApi) : ViewModel() {
                 appendContentChunk(event.text)
             }
 
+            is ChatEvent.MessageIds -> {
+                if (turn != null && !turn.closed) {
+                    bindTurnIds(
+                        turn = turn,
+                        userId = event.userId,
+                        assistantId = event.assistantId,
+                        assistantIds = event.assistantIds,
+                        memoryCount = event.memoryCount,
+                        eventTurnId = event.turnId,
+                    )
+                }
+            }
+
+            ChatEvent.AnswerBreak -> {
+                if (turn != null && !turn.closed) markSegmentBreak(turn)
+            }
+
             is ChatEvent.ToolPending -> setWaiting("正在准备 ${event.name}…")
 
             is ChatEvent.ToolStart -> {
+                // 已有正文后再开始工具：下一次可见正文另起一段（含 delegate_fish / send_sticker）
+                if (turn != null && !turn.closed) markSegmentBreak(turn)
                 // send_sticker 不用画工具卡片：紧接着的 sticker 事件就是它的样子。
                 // 网页端 handleEvent 里也有这一句，不然每条表情包会多一张空卡片。
                 if (event.name == "send_sticker") return
@@ -1542,13 +3084,23 @@ class ChatViewModel(private val api: DeckApi) : ViewModel() {
             is ChatEvent.Todo -> applyTodo(event.items)
 
             is ChatEvent.AwaitUser -> updateLastAssistant { msg ->
-                msg.copy(
-                    blocks = settleThinking(msg.blocks) + Block.Ask(
+                val blocks = settleThinking(msg.blocks).toMutableList()
+                val seg = nextSegment(blocks)
+                if (turn != null && !turn.closed) {
+                    turn.segment = seg
+                    turn.splitPending = false
+                }
+                blocks.add(
+                    Block.Ask(
                         question = event.question.ifBlank { "要我怎么做？" },
                         options = event.options,
                         allowCustom = event.allowCustom,
-                    ),
+                        interactive = true,
+                        messageId = 0L,
+                        segment = seg,
+                    )
                 )
+                msg.copy(blocks = blocks)
             }
 
             is ChatEvent.Artifact -> {
@@ -1577,15 +3129,18 @@ class ChatViewModel(private val api: DeckApi) : ViewModel() {
                 sinkDeliverableCards(msg.copy(answerIndex = index))
             }
 
-            is ChatEvent.Cut -> updateLastAssistant { msg ->
-                msg.copy(
-                    outcome = TurnOutcome.INTERRUPTED,
-                    blocks = msg.blocks + Block.Notice(
-                        text = "回复被中断：${event.reason.ifEmpty { "网络中断" }}",
-                        // 截断/断流都能靠「继续」接着讲，和网页端 noticeBubble(..., true) 一致
-                        canContinue = true,
+            is ChatEvent.Cut -> {
+                if (turn != null && !turn.closed) turn.streamError = true
+                updateLastAssistant { msg ->
+                    msg.copy(
+                        outcome = TurnOutcome.INTERRUPTED,
+                        blocks = msg.blocks + Block.Notice(
+                            text = "回复被中断：${event.reason.ifEmpty { "网络中断" }}",
+                            // 截断/断流都能靠「继续」接着讲，和网页端 noticeBubble(..., true) 一致
+                            canContinue = true,
+                        )
                     )
-                )
+                }
             }
 
             is ChatEvent.Compressed -> updateLastAssistant { msg ->
@@ -1607,17 +3162,39 @@ class ChatViewModel(private val api: DeckApi) : ViewModel() {
                 _state.update { it.copy(context = usage) }
             }
 
-            is ChatEvent.Error -> updateLastAssistant { msg ->
-                msg.copy(
-                    // 出错的回合，执行过程保持展开，方便看卡在哪一步
-                    outcome = TurnOutcome.FAILED,
-                    blocks = msg.blocks + Block.Notice(
-                        text = "喵呜…出错了：${event.message}",
-                        isError = true,
-                        // 报错后大多能靠「继续」重试一次，网页端 errorBubble(turn, msg, true)
-                        canContinue = true,
+            is ChatEvent.Stopped -> {
+                val t = turn ?: return
+                if (t.closed) return
+                // 只认属于本轮的回执（编号不符的迟到帧忽略）
+                if (t.turnId.isNotEmpty() && !stoppedMatchesTurn(event, t.turnId)) return
+                t.stopped = event
+                if (!t.stoppedNoticeShown) {
+                    t.stoppedNoticeShown = true
+                    val text = if (event.saved) "已停止" else "已停止，但未确认完整保存"
+                    t.tailNotices.add(text)
+                    addNotice(text)
+                }
+                if (!event.saved) t.needsReconcile = true
+                syncInterruptState()
+            }
+
+            is ChatEvent.Error -> {
+                if (turn != null && !turn.closed) {
+                    turn.streamError = true
+                    cancelInterruptIntent(turn, "补充未发送，已保留草稿。")
+                }
+                updateLastAssistant { msg ->
+                    msg.copy(
+                        // 出错的回合，执行过程保持展开，方便看卡在哪一步
+                        outcome = TurnOutcome.FAILED,
+                        blocks = msg.blocks + Block.Notice(
+                            text = "喵呜…出错了：${event.message}",
+                            isError = true,
+                            // 报错后大多能靠「继续」重试一次，网页端 errorBubble(turn, msg, true)
+                            canContinue = true,
+                        )
                     )
-                )
+                }
             }
 
             is ChatEvent.Unknown -> Unit
@@ -1634,13 +3211,26 @@ class ChatViewModel(private val api: DeckApi) : ViewModel() {
      */
     fun onAppResume() {
         ChatForeground.inForeground = true
+        foreground = true
         if (_state.value.account == null) return
+        startQueuePolling()
+        // 退后台时隐藏了记忆来源面板：回前台重新请求（不保留旧内容）
+        val pendingTrace = hiddenTrace
+        hiddenTrace = null
+        if (pendingTrace != null && _state.value.trace == null) {
+            openTrace(pendingTrace.first, pendingTrace.second)
+        }
 
         val sessionId = _state.value.currentSessionId
+        val turn = activeTurn
         if (_state.value.busy) {
-            if (sessionId != null && streamLooksDead(System.currentTimeMillis(), lastReadAt)) {
+            // 本地流半死（心跳断超过半分钟）就掐掉本地连接，让它走统一接管流程；否则继续等
+            if (turn != null && turn.turnId.isNotEmpty() && sessionId != null &&
+                streamLooksDead(System.currentTimeMillis(), lastReadAt)
+            ) {
                 api.cancelChat()
             }
+            refreshQueue()
             return
         }
         viewModelScope.launch {
@@ -1652,6 +3242,7 @@ class ChatViewModel(private val api: DeckApi) : ViewModel() {
                 }
             }
             if (epoch != sessionEpoch) return@launch
+            refreshQueue()
             // 切回来先看看服务器上是不是还挂着一轮（App 被杀掉、或者流断在别处时）
             runCatching { reattachIfRunning(reloadIfCutOff = true) }
             if (epoch != sessionEpoch) return@launch
@@ -1663,70 +3254,98 @@ class ChatViewModel(private val api: DeckApi) : ViewModel() {
         }
     }
 
-    /** 切到后台：跑完要不要弹「回复完成了」，就看这个标记。 */
+    /** 切到后台：停止队列轮询、隐藏记忆来源内容；跑完要不要弹「回复完成了」看这个标记。 */
     fun onAppBackground() {
         ChatForeground.inForeground = false
+        foreground = false
+        stopQueuePolling()
+        _state.value.trace?.let { trace ->
+            hiddenTrace = trace.messageId to trace.total
+            traceSeq += 1
+            _state.update { it.copy(trace = null) }
+        }
     }
 
     /**
      * 服务器上这个会话还在跑的话，把画面接回去。
      *
-     * 生成早就跟连接解耦了，App 被杀掉重开、或者中途断网，这一轮其实还在写；
-     * 从 0 重放一遍事件最省事——本地什么都没有时它就是完整的一轮，
-     * 有半截气泡的话先撤掉重放，也不会重复。
-     *
+     * [onlyRunning] 为真时只接仍在运行的轮次（对账后调用，不重放刚结束留在缓冲里的整轮）。
      * [reloadIfCutOff]：服务器已经不在跑、但本地还留着半截/报错气泡时，重拉历史补全。
-     * 刚拉过历史的 [openSession] 传 false，免得白跑一次。
      */
-    private suspend fun reattachIfRunning(reloadIfCutOff: Boolean = true): Boolean {
+    private suspend fun reattachIfRunning(
+        reloadIfCutOff: Boolean = true,
+        onlyRunning: Boolean = false,
+    ): Boolean {
         val sessionId = _state.value.currentSessionId ?: return false
         val epoch = sessionEpoch
+        if (_state.value.locatingMessageId > 0L) return false
         val live = runCatching { api.liveState(sessionId) }.getOrNull() ?: return false
-        if (epoch != sessionEpoch) return false
-        val last = _state.value.messages.lastOrNull()
-        // 还在跑要接；跑完了但缓冲还在、而本地连这一轮的回复都没有（历史里只剩那句提问，
-        // 说明落库发生在我们拉历史之后），也得靠重放补上，否则屏幕上就停在自己的问题上
-        if (live.running || (live.chunks > 0 && last?.role == Role.USER)) {
-            attachLive(sessionId)
+        if (epoch != sessionEpoch || _state.value.currentSessionId != sessionId) return false
+        if (activeTurn != null && !activeTurn!!.closed) return false
+        if (live.running) {
+            attachLive(sessionId, live)
+            return true
+        }
+        if (!onlyRunning && live.chunks > 0) {
+            attachLive(sessionId, live)
+            return true
+        }
+        if (live.turnId.isNotBlank() && liveNeedsReconcile(sessionId, live)) {
+            reconcileHistory(sessionId, thenReattach = false)
             return true
         }
         if (!reloadIfCutOff) return false
         // 断线期间这一轮已经跑完了：本地还停在「断在半路了」的红字上，重拉历史补上结果
+        val last = _state.value.messages.lastOrNull()
         return if (last != null && last.role == Role.ASSISTANT && isCutOff(last)) {
-            reloadHistory(sessionId) == ReloadResult.REPLACED
+            reconcileHistory(sessionId, thenReattach = false)
+            true
         } else {
             false
         }
     }
 
+    /** 本地列表里是否已经有服务端这个轮次的完整落库结果。 */
+    private fun liveNeedsReconcile(sessionId: String, live: LiveState): Boolean {
+        if (live.turnId.isBlank()) return false
+        val msgs = _state.value.messages
+        if (msgs.isEmpty()) return true
+        val bound = msgs.any { msg ->
+            msg.role == Role.ASSISTANT && msg.turnId == live.turnId && !isCutOff(msg) &&
+                msg.blocks.any { b ->
+                    (b is Block.Text && b.messageId > 0L) || (b is Block.Ask && b.messageId > 0L)
+                }
+        }
+        return !bound
+    }
+
     /**
-     * 连接断了之后，试着把画面接回服务器上那一轮。
-     *
-     * 服务端把生成从 HTTP 连接上摘下来了（`deck/web/live.py` 里跑在后台线程，连接只是
-     * 订阅者），所以断线只是少一个订阅者，任务照跑。这里先问 `/api/chat/live`：
-     * 还在跑、或者刚跑完缓冲还在，就从 0 重放整轮；缓冲也过期了，就重拉历史用落库的
-     * 结果补上。只有「连在不在跑都问不到」才交给原来的报错逻辑。
+     * 断流后试着接回服务器上的那一轮：还在跑/缓冲还在就续读同一轮（或从 0 重放），
+     * 缓冲过期就重拉历史补齐。只查不到 live 才交给报错逻辑。
      */
-    private suspend fun takeOverStream(sessionId: String, epoch: Int = sessionEpoch): TakeOverResult {
-        // 网络刚切回来、或者连接还在半死状态时，第一次问很可能直接失败——
-        // 这时报「超时」最冤：服务器上任务还在跑。所以退两步再问，别急着判死。
+    private suspend fun takeOverStream(sessionId: String, epoch: Int, turn: ActiveTurn): TakeOverResult {
         repeat(TAKEOVER_ATTEMPTS) { attempt ->
             if (epoch != sessionEpoch) return TakeOverResult.UNKNOWN
             val live = runCatching { api.liveState(sessionId) }.getOrNull()
             if (epoch != sessionEpoch) return TakeOverResult.UNKNOWN
             if (live != null) {
-                return when (planRecovery(true, live.running, live.chunks)) {
-                    StreamRecovery.REPLAY -> {
-                        attachLive(sessionId)
-                        TakeOverResult.ATTACHED
+                if (live.running || live.chunks > 0) {
+                    if (live.turnId.isNotBlank() && turn.turnId.isNotBlank() && live.turnId != turn.turnId) {
+                        // 已经换到新轮：关掉旧轮，重新对账后从 0 接新轮
+                        abandonTurnForReconcile(turn)
+                        reconcileHistory(sessionId, thenReattach = true)
+                        return TakeOverResult.ATTACHED
                     }
-                    StreamRecovery.RELOAD_HISTORY -> when (reloadHistory(sessionId)) {
-                        ReloadResult.REPLACED -> TakeOverResult.ATTACHED
-                        // 服务器上没有这一轮：请求根本没送到（比如刚发出去就断网）
-                        ReloadResult.NO_MATCH -> TakeOverResult.NEVER_ARRIVED
-                        ReloadResult.FAILED -> TakeOverResult.UNKNOWN
-                    }
-                    StreamRecovery.GIVE_UP -> TakeOverResult.UNKNOWN
+                    attachLive(sessionId, live, reuse = turn)
+                    return TakeOverResult.ATTACHED
+                }
+                // 服务端没有保留这一轮了：重拉历史，拿落库结果补上
+                abandonTurnForReconcile(turn)
+                return when (reloadHistory(sessionId)) {
+                    ReloadResult.REPLACED -> TakeOverResult.ATTACHED
+                    // 服务器上没有这一轮：请求根本没送到（比如刚发出去就断网）
+                    ReloadResult.NO_MATCH -> TakeOverResult.NEVER_ARRIVED
+                    ReloadResult.FAILED -> TakeOverResult.UNKNOWN
                 }
             }
             if (attempt < TAKEOVER_ATTEMPTS - 1) {
@@ -1738,146 +3357,573 @@ class ChatViewModel(private val api: DeckApi) : ViewModel() {
         return TakeOverResult.UNKNOWN
     }
 
-    /**
-     * 把画面接回服务器上正在跑（或刚跑完、还在缓冲期）的那一轮。
-     *
-     * 一律从 0 重放：缓冲区里存的是整轮事件，本地那张气泡先撤掉再重建，
-     * 既不重复也不用维护「收到第几条」的游标——切后台、被冻结、换网之后，
-     * 那个游标本来就不可信。
-     */
-    private fun attachLive(sessionId: String) {
-        if (attaching) return
-        attaching = true
-        resetAttachBubble()
-        ChatForeground.start(DeckApp.instance, sessionId)
-        stopping = false
-        ChatForeground.userStopped = false
-        sendJob = viewModelScope.launch {
-            val epoch = sessionEpoch
-            var attempt = 0
-            try {
-                while (true) {
-                    try {
-                        lastReadAt = System.currentTimeMillis()
-                        api.streamLive(
-                            sessionId = sessionId,
-                            since = 0,
-                            onEvent = { event -> if (epoch == sessionEpoch) handle(event) },
-                            onTick = { lastReadAt = System.currentTimeMillis() },
-                        )
-                        return@launch
-                    } catch (cancel: CancellationException) {
-                        throw cancel
-                    } catch (error: Exception) {
-                        if (epoch != sessionEpoch) return@launch
-                        if (wasStopped()) {
-                            handle(ChatEvent.Notice("已停止"))
-                            // 用户主动掐断，同样算中断：执行过程保持展开
-                            updateLastAssistant { it.copy(outcome = TurnOutcome.INTERRUPTED) }
-                            return@launch
-                        }
-                        attempt++
-                        if (!isRecoverableDrop(error) || attempt > MAX_REATTACH) {
-                            val reason = if (error is DeckException) {
-                                error.message ?: "没接上"
-                            } else {
-                                "接回后台的回复失败：${error.message ?: "网络波动"}"
-                            }
-                            handle(ChatEvent.Error(reason))
-                            return@launch
-                        }
-                        // 网络抖一下：等等再重放一次，别急着把这一轮画成失败
-                        delay(REATTACH_DELAY_MS * attempt)
-                        // 等这一会儿里用户可能按了停止：别再重连了
-                        if (wasStopped()) {
-                            handle(ChatEvent.Notice("已停止"))
-                            updateLastAssistant { it.copy(outcome = TurnOutcome.INTERRUPTED) }
-                            return@launch
-                        }
-                        val live = runCatching { api.liveState(sessionId) }.getOrNull()
-                        if (epoch != sessionEpoch) return@launch
-                        if (live != null && !live.running && live.chunks == 0) {
-                            reloadHistory(sessionId)
-                            return@launch
-                        }
-                        resetAttachBubble()
-                    }
-                }
-            } finally {
-                attaching = false
-                if (epoch == sessionEpoch) finishTurn(sessionId)
-            }
+    /** 放弃当前轮（交给对账/新轮接管），清掉它的意图与界面锁定。 */
+    private fun abandonTurnForReconcile(turn: ActiveTurn) {
+        turn.intent?.watchdog?.cancel()
+        turn.intent = null
+        turn.closed = true
+        turn.stopping = false
+        turn.locked = false
+        if (activeTurn === turn) activeTurn = null
+        ChatForeground.turnId = ""
+        _state.update {
+            it.copy(
+                busy = false,
+                turnReady = false,
+                interruptLocked = false,
+                stoppingLabel = false,
+            )
         }
     }
 
     /**
-     * 重放前把本地那张半截气泡清干净，重建一张「正在接回…」。
+     * 把画面接回服务器上的这一轮（运行中或刚结束仍在缓冲期）。
      *
-     * 重放会把这一轮从头画一遍，旧气泡留着就会一格一格重复。
-     * 只撤「没说完」的那种：App 在回合中途被杀、历史里还没有这一轮时，
-     * 最后一条是上一轮的完整回复，撤掉就把上一轮弄丢了。
+     * - 同一轮（已有本地进度）从 `lastEventId + 1` 续读；没有进度从 0 重放并清空临时内容；
+     * - 新轮单独建气泡，从 0 接流；重放前先移除确认属于本轮、已部分保存的助手气泡；
+     * - 历史缺本轮用户消息或 `user_id` 暂为 null 时，先再拉一次最新历史。
      */
-    private fun resetAttachBubble() {
+    private fun attachLive(sessionId: String, live: LiveState, reuse: ActiveTurn? = null) {
+        if (attaching) return
+        val epoch = sessionEpoch
+        if (epoch != sessionEpoch || _state.value.currentSessionId != sessionId) return
+        if (_state.value.locatingMessageId > 0L) return
+        attaching = true
+        ChatForeground.start(DeckApp.instance, sessionId)
+        sendJob = viewModelScope.launch {
+            var owned = true
+            var turnRef: ActiveTurn? = null
+            try {
+                var currentLive = live
+                // 新轮正在运行但历史里缺本轮用户消息 / user_id 暂为 null：先再拉一次最新历史
+                if (currentLive.running && currentLive.turnId.isNotBlank() && needsHistoryBeforeAttach(sessionId, currentLive, reuse)) {
+                    val page = runCatching {
+                        api.history(sessionId, limit = HISTORY_PAGE, withContext = false, wholeTurns = true)
+                    }.getOrNull()
+                    if (epoch != sessionEpoch || _state.value.currentSessionId != sessionId) return@launch
+                    if (page != null && activeTurn == null) applyQuietHistory(sessionId, page)
+                    val fresh = runCatching { api.liveState(sessionId) }.getOrNull()
+                    if (epoch != sessionEpoch || _state.value.currentSessionId != sessionId) return@launch
+                    if (fresh != null) currentLive = fresh
+                    if (!currentLive.running && currentLive.chunks == 0) {
+                        owned = false
+                        attaching = false
+                        reconcileHistory(sessionId, thenReattach = true)
+                        return@launch
+                    }
+                }
+
+                val existing = when {
+                    reuse != null && !reuse.closed && reuse.sessionId == sessionId &&
+                        reuse.turnId == currentLive.turnId -> reuse
+                    activeTurn != null && !activeTurn!!.closed &&
+                        activeTurn!!.sessionId == sessionId && activeTurn!!.turnId == currentLive.turnId -> activeTurn!!
+                    else -> null
+                }
+                val turn: ActiveTurn
+                var since: Int
+                if (existing != null) {
+                    turn = existing
+                    if (turn.turnId.isBlank() && currentLive.turnId.isNotBlank()) turn.turnId = currentLive.turnId
+                    since = resumeSince(turn.lastEventId.get())
+                    if (since == 0) resetTurnContent(turn)
+                } else {
+                    activeTurn?.let { old -> if (!old.closed) abandonTurnForReconcile(old) }
+                    turn = ActiveTurn(sessionId, epoch)
+                    turn.turnId = currentLive.turnId
+                    since = 0
+                    prepareBubbleForLive(sessionId, currentLive, turn)
+                    activeTurn = turn
+                }
+                turnRef = turn
+                turn.stopped = null
+                turn.doneSeen = false
+                turn.streamError = false
+                turn.splitPending = false
+                turn.stopping = currentLive.cancelled && currentLive.running
+                turn.locked = false
+                if (currentLive.turnId.isNotBlank()) ChatForeground.turnId = currentLive.turnId
+                stopping = false
+                ChatForeground.userStopped = false
+                _state.update {
+                    it.copy(
+                        busy = true,
+                        turnReady = turn.turnId.isNotBlank(),
+                        interruptLocked = false,
+                        stoppingLabel = turn.stopping,
+                    )
+                }
+                syncInterruptState()
+                if (since > 0) applyLiveBinding(turn, currentLive)
+                val expectedTurn = currentLive.turnId
+                val baseLive = currentLive
+                var retries = 0
+                while (true) {
+                    if (epoch != sessionEpoch || activeTurn !== turn || turn.closed) return@launch
+                    val from = if (retries == 0) since else resumeSince(turn.lastEventId.get())
+                    lastReadAt = System.currentTimeMillis()
+                    var failure: Exception? = null
+                    try {
+                        api.streamLive(
+                            sessionId = sessionId,
+                            since = from,
+                            expectedTurnId = expectedTurn,
+                            onEvent = { event ->
+                                if (epoch == sessionEpoch && activeTurn === turn) handle(event)
+                            },
+                            onEventId = { id ->
+                                if (epoch == sessionEpoch && activeTurn === turn) {
+                                    val prev = turn.lastEventId.get()
+                                    if (id > prev) turn.lastEventId.set(id)
+                                }
+                            },
+                            onDone = {
+                                if (epoch == sessionEpoch && activeTurn === turn) turn.doneSeen = true
+                            },
+                            onTick = { lastReadAt = System.currentTimeMillis() },
+                        )
+                    } catch (cancel: CancellationException) {
+                        throw cancel
+                    } catch (error: Exception) {
+                        failure = error
+                    }
+                    if (epoch != sessionEpoch || activeTurn !== turn) return@launch
+                    if (failure == null) {
+                        // 事件里一直没带编号：用 live 的编号补一次
+                        if (turn.assistantServerId <= 0L) applyLiveBinding(turn, baseLive)
+                        if (!turn.doneSeen) {
+                            // 缺少 [DONE]：取消自动补充，按未确认保存处理
+                            cancelInterruptIntent(turn, "补充未发送，已保留草稿。")
+                            turn.streamError = true
+                            turn.needsReconcile = true
+                        }
+                        finishActiveTurn(turn, sessionId, null)
+                        return@launch
+                    }
+                    val e = failure
+                    val code = (e as? DeckException)?.code ?: 0
+                    if (e is TurnMismatchException || code == 404 || code == 409) {
+                        // 换轮 / 续流失效：取消自动补充，重新核对历史；有新轮再另起气泡接流
+                        cancelInterruptIntent(turn, "补充未发送，已保留草稿。")
+                        abandonTurnForReconcile(turn)
+                        owned = false
+                        attaching = false
+                        reconcileHistory(sessionId, thenReattach = true)
+                        return@launch
+                    }
+                    if (isRecoverableDrop(e) && retries < MAX_REATTACH) {
+                        retries++
+                        cancelInterruptIntent(turn, "补充未发送，已保留草稿。")
+                        delay(REATTACH_DELAY_MS * retries)
+                        if (epoch != sessionEpoch || activeTurn !== turn) return@launch
+                        val fresh = runCatching { api.liveState(sessionId) }.getOrNull()
+                        if (epoch != sessionEpoch) return@launch
+                        if (fresh == null) continue
+                        if (fresh.running && fresh.turnId == expectedTurn) {
+                            if (fresh.cancelled && !turn.stopping) {
+                                turn.stopping = true
+                                syncInterruptState()
+                            }
+                            continue
+                        }
+                        // 轮次已变或已结束：交给对账与新轮接管
+                        abandonTurnForReconcile(turn)
+                        owned = false
+                        attaching = false
+                        reconcileHistory(sessionId, thenReattach = true)
+                        return@launch
+                    }
+                    // 彻底失败
+                    cancelInterruptIntent(turn, "补充未发送，已保留草稿。")
+                    turn.streamError = true
+                    turn.needsReconcile = true
+                    val reason = if (e is DeckException) {
+                        e.message ?: "请求失败"
+                    } else {
+                        "接回后台的回复失败：${e.message ?: "网络波动"}"
+                    }
+                    handle(ChatEvent.Error(reason))
+                    finishActiveTurn(turn, sessionId, e)
+                    return@launch
+                }
+            } finally {
+                if (owned) {
+                    attaching = false
+                    val turn = turnRef
+                    if (epoch == sessionEpoch && turn != null && activeTurn === turn &&
+                        !turn.finished.get() && !turn.closed
+                    ) {
+                        finishActiveTurn(turn, sessionId, null)
+                    }
+                }
+            }
+        }
+    }
+
+    /** 接流前是否需要再拉一次历史：新轮运行、历史缺本轮用户消息或 user_id 暂为 null。 */
+    private fun needsHistoryBeforeAttach(sessionId: String, live: LiveState, reuse: ActiveTurn?): Boolean {
+        if (reuse != null && !reuse.closed && reuse.sessionId == sessionId && reuse.turnId == live.turnId) return false
+        val cur = activeTurn
+        if (cur != null && !cur.closed && cur.sessionId == sessionId && cur.turnId == live.turnId) return false
+        if (live.turnId.isBlank() || !live.running) return false
+        if (live.userId == null) return true
+        return _state.value.messages.none { it.role == Role.USER && it.serverId == live.userId }
+    }
+
+    /** 悄悄用最新历史换掉列表（接流前的补拉；不改变忙碌/定位状态）。 */
+    private fun applyQuietHistory(sessionId: String, page: HistoryPage) {
+        if (_state.value.currentSessionId != sessionId) return
+        val loaded = parseHistory(page)
+        syncNextId(loaded)
+        lastHistory = page.history
+        _state.update { state ->
+            if (state.currentSessionId != sessionId) state
+            else state.copy(
+                messages = loaded,
+                context = if (page.context.known) page.context else state.context,
+                hasMoreHistory = page.hasMore && page.oldestId > 0L,
+                oldestHistoryId = page.oldestId,
+                hasNewerHistory = page.hasNewer,
+                newestHistoryId = page.newestId,
+            )
+        }
+        saveCache()
+    }
+
+    /** 清空本轮气泡里的临时内容，准备从 0 重放。 */
+    private fun resetTurnContent(turn: ActiveTurn) {
+        turn.segment = -1
+        turn.splitPending = false
+        turn.stopped = null
+        turn.stoppedNoticeShown = false
+        turn.doneSeen = false
+        turn.streamError = false
+        turn.assistantServerId = 0L
+        turn.lastEventId.set(-1)
+        updateMessage(turn.assistantLocalId) { msg ->
+            msg.copy(
+                blocks = emptyList(),
+                streaming = true,
+                waiting = true,
+                waitingLabel = "正在接回后台的回复…",
+                waitingSince = System.currentTimeMillis(),
+                outcome = TurnOutcome.RUNNING,
+                memoryCount = 0,
+                memoryMessageId = 0L,
+            )
+        }
+    }
+
+    /**
+     * 为新接的一轮准备气泡：移除确认属于本轮、已部分保存的助手气泡（重放会按编号和轮次重建），
+     * 绑定或补建本轮用户气泡，再在原位放一张新的助手气泡。
+     */
+    private fun prepareBubbleForLive(sessionId: String, live: LiveState, turn: ActiveTurn) {
         val now = System.currentTimeMillis()
-        val placeholderId = nextId++
+        val assistantId = nextId++
+        val uidCandidate = nextId++
+        var userLocal = -1L
+        var userServer = live.userId ?: -1L
         _state.update { current ->
             val list = current.messages.toMutableList()
-            val last = list.lastOrNull()
-            if (last != null && last.role == Role.ASSISTANT && isCutOff(last)) {
-                list.removeAt(list.size - 1)
+            val hadTurnAssistant = if (live.turnId.isNotBlank()) {
+                list.removeAll { it.role == Role.ASSISTANT && it.turnId == live.turnId }
+            } else false
+            if (!hadTurnAssistant) {
+                val last = list.lastOrNull()
+                if (last != null && last.role == Role.ASSISTANT && last.turnId.isEmpty() && isCutOff(last)) {
+                    list.removeAt(list.size - 1)
+                }
+            }
+            // 旧的待回答问题不再可点
+            for (i in list.indices) {
+                val m = list[i]
+                if (m.blocks.any { it is Block.Ask && it.interactive }) {
+                    list[i] = m.copy(blocks = m.blocks.map { b ->
+                        if (b is Block.Ask && b.interactive) b.copy(interactive = false) else b
+                    })
+                }
+            }
+            // 找本轮用户消息：先按 serverId，再退回最后一条用户消息
+            var userIndex = if (userServer > 0L) {
+                list.indexOfFirst { it.role == Role.USER && it.serverId == userServer }
+            } else -1
+            if (userIndex < 0 && userServer <= 0L) {
+                val lastUser = list.indexOfLast { it.role == Role.USER }
+                if (lastUser >= 0 && list.drop(lastUser + 1).none { it.role == Role.ASSISTANT }) {
+                    userIndex = lastUser
+                }
+            }
+            if (userIndex >= 0) {
+                val u = list[userIndex]
+                userLocal = u.id
+                if (userServer > 0L && u.serverId != userServer) {
+                    list[userIndex] = u.copy(serverId = userServer)
+                } else if (u.serverId > 0L) {
+                    userServer = u.serverId
+                }
+            } else if (live.message.isNotBlank()) {
+                userLocal = uidCandidate
+                userServer = if (userServer > 0L) userServer else -1L
+                list.add(
+                    UiMessage(
+                        id = uidCandidate,
+                        role = Role.USER,
+                        blocks = listOf(Block.Text(live.message)),
+                        serverId = if (userServer > 0L) userServer else 0L,
+                        reply = live.reply,
+                    )
+                )
             }
             list.add(
                 UiMessage(
-                    id = placeholderId,
+                    id = assistantId,
                     role = Role.ASSISTANT,
                     streaming = true,
                     startedAt = now,
                     waiting = true,
-                    waitingLabel = "正在接回后台的回复…",
+                    waitingLabel = if (live.cancelled) "正在停止…" else "正在接回后台的回复…",
                     waitingSince = now,
-                ),
+                    turnId = live.turnId,
+                )
             )
             current.copy(messages = list, busy = true)
+        }
+        turn.assistantLocalId = assistantId
+        turn.userLocalId = userLocal
+        turn.userServerId = if (userServer > 0L) userServer else -1L
+        syncNextId(_state.value.messages)
+    }
+
+    /**
+     * 用服务端落库的历史补齐/校准当前会话（一轮结束、断线、回前台、定位失败等）。
+     *
+     * 正在运行/流式接收中只记下待对账，不覆盖界面；定位旧消息期间不动列表。
+     */
+    private suspend fun reconcileHistory(
+        sessionId: String,
+        thenReattach: Boolean = true,
+        keepNotices: List<String> = emptyList(),
+        preserveTurnId: String = "",
+    ) {
+        if (sessionEpoch < 0) return
+        val epoch = sessionEpoch
+        if (_state.value.currentSessionId != sessionId) return
+        val cur = activeTurn
+        if (cur != null && !cur.closed) {
+            cur.needsReconcile = true
+            return
+        }
+        if (_state.value.locatingMessageId > 0L) return
+        val page = runCatching {
+            api.history(sessionId, limit = HISTORY_PAGE, withContext = false, wholeTurns = true)
+        }.getOrNull() ?: return
+        if (epoch != sessionEpoch || _state.value.currentSessionId != sessionId) return
+        val running = activeTurn
+        if (running != null && !running.closed) {
+            running.needsReconcile = true
+            return
+        }
+        if (_state.value.locatingMessageId > 0L) return
+        val loaded = parseHistory(page)
+        val merged = if (preserveTurnId.isNotBlank()) {
+            preserveStoppedBubble(loaded, keepNotices, preserveTurnId)
+        } else {
+            withTailNotices(loaded, keepNotices)
+        }
+        syncNextId(merged)
+        lastHistory = page.history
+        _state.update { state ->
+            if (state.currentSessionId != sessionId) state
+            else state.copy(
+                messages = merged,
+                context = if (page.context.known) page.context else state.context,
+                hasMoreHistory = page.hasMore && page.oldestId > 0L,
+                oldestHistoryId = page.oldestId,
+                hasNewerHistory = page.hasNewer,
+                newestHistoryId = page.newestId,
+                loadingOlder = false,
+                loadingNewer = false,
+                olderError = null,
+                busy = false,
+                turnReady = false,
+                interruptLocked = false,
+                stoppingLabel = false,
+            )
+        }
+        saveCache()
+        if (thenReattach && epoch == sessionEpoch && _state.value.currentSessionId == sessionId) {
+            runCatching { reattachIfRunning(reloadIfCutOff = false, onlyRunning = true) }
+        }
+    }
+
+    /** 历史重拉后把本轮本地提示补回最后一条助手消息（避免刚显示的「已停止」被刷掉）。 */
+    private fun withTailNotices(messages: List<UiMessage>, notices: List<String>): List<UiMessage> {
+        val extra = notices.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+        if (extra.isEmpty()) return messages
+        val last = messages.lastOrNull()
+        if (last != null && last.role == Role.ASSISTANT) {
+            val existing = last.blocks.filterIsInstance<Block.Notice>().map { it.text }.toSet()
+            val add = extra.filterNot { it in existing }
+            if (add.isEmpty()) return messages
+            return messages.dropLast(1) + last.copy(blocks = last.blocks + add.map { Block.Notice(it) })
+        }
+        // 首字前就停下的轮次历史里只有提问：只挂一条提示气泡，不补造正文
+        return messages + UiMessage(
+            id = messages.maxOfOrNull { it.id }?.plus(1L) ?: 1L,
+            role = Role.ASSISTANT,
+            blocks = extra.map { Block.Notice(it) },
+            outcome = TurnOutcome.INTERRUPTED,
+        )
+    }
+
+    /**
+     * 停止后的核对：历史里属于本轮的半句只用来补编号与记忆数，
+     * 本地气泡保留（含未回执的工具卡与「已停止」提示），避免一刷新就把半句/工具卡刷没。
+     */
+    private fun preserveStoppedBubble(
+        loaded: List<UiMessage>,
+        notices: List<String>,
+        turnId: String,
+    ): List<UiMessage> {
+        val live = _state.value.messages.lastOrNull { it.role == Role.ASSISTANT && it.turnId == turnId }
+            ?: return withTailNotices(loaded, notices)
+        val last = loaded.lastOrNull()
+        val histSame = last != null && last.role == Role.ASSISTANT && last.turnId == turnId
+        if (last != null && last.role == Role.ASSISTANT && !histSame) {
+            // 历史末尾不是本轮（极少见）：不保留旧气泡，免得错序或重复
+            return withTailNotices(loaded, notices)
+        }
+        val prefix = if (histSame) loaded.dropLast(1) else loaded
+        val histBubble = if (histSame) last else null
+        val mergedBubble = mergeStoppedBubble(live, histBubble, notices)
+            .let { it.copy(id = (prefix.maxOfOrNull { m -> m.id } ?: 0L) + 1L) }
+        return prefix + mergedBubble
+    }
+
+    /** 把历史里本轮的段编号/记忆数补到本地被停止的气泡上，并补回本地提示。 */
+    private fun mergeStoppedBubble(live: UiMessage, hist: UiMessage?, notices: List<String>): UiMessage {
+        val histIds: Map<Int, Long> = buildMap {
+            hist?.blocks?.forEach { block ->
+                val seg = when (block) {
+                    is Block.Text -> block.segment
+                    is Block.Ask -> block.segment
+                    else -> -1
+                }
+                val id = when (block) {
+                    is Block.Text -> block.messageId
+                    is Block.Ask -> block.messageId
+                    else -> 0L
+                }
+                if (seg >= 0 && id > 0L && (block !is Block.Text || hasVisibleText(block.markdown))) {
+                    put(seg, id)
+                }
+            }
+        }
+        var blocks = live.blocks
+        if (histIds.isNotEmpty()) {
+            blocks = blocks.map { block ->
+                when (block) {
+                    is Block.Text -> histIds[block.segment]?.let { block.copy(messageId = it) } ?: block
+                    is Block.Ask -> histIds[block.segment]?.let { block.copy(messageId = it) } ?: block
+                    else -> block
+                }
+            }
+        }
+        val existing = blocks.filterIsInstance<Block.Notice>().map { it.text }.toSet()
+        val extra = notices.map { it.trim() }.filter { it.isNotEmpty() && it !in existing }.distinct()
+        val serverId = hist?.serverId?.takeIf { it > 0L } ?: live.serverId
+        val memoryCount = hist?.memoryCount ?: live.memoryCount
+        val memoryMessageId = when {
+            memoryCount <= 0 -> 0L
+            hist != null && hist.memoryMessageId > 0L -> hist.memoryMessageId
+            serverId > 0L -> serverId
+            else -> live.memoryMessageId
+        }
+        return live.copy(
+            blocks = blocks + extra.map { Block.Notice(it) },
+            serverId = serverId,
+            turnId = live.turnId.ifBlank { hist?.turnId.orEmpty() },
+            memoryCount = memoryCount,
+            memoryMessageId = memoryMessageId,
+        )
+    }
+
+    /**
+     * 队列/其它端看到的运行轮次：与本地不一致时按轮次换流/接流。
+     * 本地已有流在跑同一轮就直接复用；本地还在等响应头也不抢。
+     */
+    private fun followRunningTurn(sessionId: String, runningTurnId: String) {
+        if (runningTurnId.isBlank()) return
+        val cur = _state.value
+        if (cur.currentSessionId != sessionId) return
+        if (cur.locatingMessageId > 0L) return
+        val local = activeTurn
+        if (local != null && !local.closed && local.sessionId == sessionId) {
+            if (local.turnId == runningTurnId) return
+            if (local.turnId.isEmpty()) return
+            if (local.turnId != runningTurnId) {
+                // 同一会话已经换到下一轮：断开旧流本地读取，留给接管流程对账并接新轮
+                if (!attaching) api.cancelChat()
+            }
+            return
+        }
+        if (attaching) return
+        viewModelScope.launch {
+            val epoch = sessionEpoch
+            val live = runCatching { api.liveState(sessionId) }.getOrNull() ?: return@launch
+            if (epoch != sessionEpoch || _state.value.currentSessionId != sessionId) return@launch
+            if (_state.value.locatingMessageId > 0L) return@launch
+            val nowTurn = activeTurn
+            if (nowTurn != null && !nowTurn.closed) return@launch
+            if (live.running && live.turnId.isNotBlank()) {
+                attachLive(sessionId, live)
+            } else if (live.turnId.isNotBlank()) {
+                // 队列说在跑，但 live 已经结束：可能刚跑完，核对历史补齐
+                reconcileHistory(sessionId, thenReattach = true)
+            }
         }
     }
 
     /**
-     * 用服务端落库的历史悄悄换掉本地这份。
+     * 用服务端落库的历史悄悄换掉本地这份（断线期间这一轮已经跑完时用）。
      *
-     * 只在「这一轮已经跑完但本地没收到」时用：本地那张半截气泡里缺了后半段，
-     * 历史里是完整结果，重拉最准。
-     *
-     * 换之前必须先确认历史里真有这一轮：拿本地最后一句提问去对历史里最后一句提问。
-     * 对不上说明消息压根没送到服务器（刚发出去就断网），这时替换会把用户刚打的那句话
-     * 和气泡一起弄丢——比报错还糟。
+     * 换之前确认历史里真有这一轮：拿本地最后一句提问去对历史里最后一句提问；
+     * 对不上说明消息压根没送到服务器，不能把用户刚发的那句话弄丢。
      */
     private suspend fun reloadHistory(sessionId: String): ReloadResult {
         val epoch = sessionEpoch
-        val page = runCatching { api.history(sessionId, limit = HISTORY_PAGE) }.getOrNull()
-            ?: return ReloadResult.FAILED
-        if (epoch != sessionEpoch) return ReloadResult.FAILED
-        val loaded = HistoryParser.toMessages(page.history) { mood, name -> stickerUrl(name, mood) }
-        if (loaded.isEmpty()) return ReloadResult.FAILED
-        // 历史最后必须是助手回复，否则这一轮根本没落库
-        if (loaded.lastOrNull()?.role != Role.ASSISTANT) return ReloadResult.NO_MATCH
         val localPrompt = _state.value.messages.lastOrNull { it.role == Role.USER }?.promptText()
+        val page = runCatching {
+            api.history(sessionId, limit = HISTORY_PAGE, withContext = false, wholeTurns = true)
+        }.getOrNull() ?: return ReloadResult.FAILED
+        if (epoch != sessionEpoch) return ReloadResult.FAILED
+        if (_state.value.currentSessionId != sessionId) return ReloadResult.FAILED
+        val loaded = parseHistory(page)
+        if (loaded.isEmpty()) return ReloadResult.FAILED
+        // 历史最后必须是助手回复（含 await_user 的可见问题），否则这一轮根本没落库
+        if (loaded.lastOrNull()?.role != Role.ASSISTANT) return ReloadResult.NO_MATCH
         val serverPrompt = loaded.lastOrNull { it.role == Role.USER }?.promptText()
         if (localPrompt.isNullOrBlank() || localPrompt != serverPrompt) return ReloadResult.NO_MATCH
         syncNextId(loaded)
         lastHistory = page.history
         _state.update {
-            it.copy(
+            if (it.currentSessionId != sessionId) it
+            else it.copy(
                 messages = loaded,
-                context = page.context,
+                context = if (page.context.known) page.context else it.context,
                 currentSessionId = sessionId,
                 hasMoreHistory = page.hasMore && page.oldestId > 0L,
                 oldestHistoryId = page.oldestId,
+                hasNewerHistory = page.hasNewer,
+                newestHistoryId = page.newestId,
                 busy = false,
+                turnReady = false,
+                interruptLocked = false,
+                stoppingLabel = false,
             )
         }
         saveCache()
-        val todo = api.sessionTodo(sessionId)
-        if (epoch == sessionEpoch) applyHistoryTodo(sessionId, todo)
         return ReloadResult.REPLACED
     }
 
@@ -1894,10 +3940,60 @@ class ChatViewModel(private val api: DeckApi) : ViewModel() {
         return last.isError || last.canContinue
     }
 
-    /** 点了提示条下面的「继续」：照常发一条「继续」，让模型接着上一轮说下去。 */
+    /** 点了提示条下面的「继续」：照常发一条纯文字「继续」，不带引用/附件，也不清另写的草稿。 */
     fun continueGeneration() {
         if (_state.value.busy) return
-        send("继续")
+        send("继续", keepDraft = true, plain = true)
+    }
+
+    /** 只对指定本地 id 的消息做变换（收尾/编号绑定都只动本轮气泡，不误伤上一轮）。 */
+    private fun updateMessage(localId: Long, transform: (UiMessage) -> UiMessage) {
+        if (localId <= 0L) return
+        _state.update { current ->
+            val list = current.messages.toMutableList()
+            val index = list.indexOfFirst { it.id == localId }
+            if (index < 0) return@update current
+            list[index] = transform(list[index])
+            current.copy(messages = list)
+        }
+    }
+
+    /** 收尾本轮界面：落盘正文/表情，把未收尾的思考/工具标结束，停掉加载动画。 */
+    private fun settleTurnUi(assistantId: Long, outcome: TurnOutcome) {
+        flushContent()
+        flushStickers(force = true)
+        updateMessage(assistantId) { msg ->
+            sinkDeliverableCards(
+                msg.copy(
+                    blocks = settleBlocks(msg.blocks),
+                    streaming = false,
+                    waiting = false,
+                    outcome = outcome,
+                )
+            )
+        }
+    }
+
+    /** 结束本轮状态：解除忙碌/按钮状态，收掉前台服务，刷新上下文与会话列表。 */
+    private fun endTurnUi(sessionId: String) {
+        _state.update {
+            it.copy(
+                busy = false,
+                turnReady = false,
+                interruptLocked = false,
+                stoppingLabel = false,
+            )
+        }
+        ChatForeground.finished(DeckApp.instance, lastAssistantText().orEmpty())
+        val epoch = sessionEpoch
+        viewModelScope.launch {
+            runCatching { api.contextUsage(sessionId) }.onSuccess { usage ->
+                if (epoch == sessionEpoch) _state.update { it.copy(context = usage) }
+            }
+            runCatching { api.sessions() }.onSuccess { list ->
+                if (epoch == sessionEpoch) _state.update { it.copy(sessions = list) }
+            }
+        }
     }
 
     private fun settleThinking(blocks: List<Block>): List<Block> =

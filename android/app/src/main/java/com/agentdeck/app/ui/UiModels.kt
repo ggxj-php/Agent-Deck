@@ -3,9 +3,11 @@ package com.agentdeck.app.ui
 import androidx.compose.runtime.Immutable
 
 import com.agentdeck.app.data.Account
+import com.agentdeck.app.data.ReplyRef
 import com.agentdeck.app.data.Captcha
 import com.agentdeck.app.data.ContextUsage
 import com.agentdeck.app.data.Persona
+import com.agentdeck.app.data.QueueSnapshot
 import com.agentdeck.app.data.SessionSummary
 import com.agentdeck.app.data.TodoItem
 import com.agentdeck.app.data.UpdateInfo
@@ -14,7 +16,15 @@ import com.agentdeck.app.data.UploadedFile
 /** 一条助手消息里的内容块，顺序就是流式输出的顺序。 */
 @Immutable
 sealed interface Block {
-    data class Text(val markdown: String) : Block
+    /**
+     * 助手正文的一段。[messageId] 是这一段保存后的服务端消息编号（未保存为 0），
+     * [segment] 是本轮内从 0 起的段号（旧历史缺段号时为 -1）。
+     */
+    data class Text(
+        val markdown: String,
+        val messageId: Long = 0L,
+        val segment: Int = -1,
+    ) : Block
 
     data class Tool(
         val name: String,
@@ -76,6 +86,10 @@ sealed interface Block {
         val options: List<String>,
         val allowCustom: Boolean = true,
         val chosen: String? = null,
+        /** 只有最新历史且会话空闲时才为 true；旧页/旧问题只展示文字。 */
+        val interactive: Boolean = true,
+        val messageId: Long = 0L,
+        val segment: Int = -1,
     ) : Block
 }
 
@@ -175,6 +189,15 @@ data class UiMessage(
      * 只是让实时事件知道该把它撤掉，避免上下各一张。
      */
     val todoSnapshot: Boolean = false,
+    /** 实时助手气泡绑定的轮次号（`X-Turn-Id` / 历史 `turn_id`）。 */
+    val turnId: String = "",
+    /** 服务端消息编号：用户气泡由 `message_ids.user_id` 绑定；历史里即数据库 id。 */
+    val serverId: Long = 0L,
+    /** 本轮最后一段回答的带入记忆数（只在最后一段显示一次）。 */
+    val memoryCount: Int = 0,
+    val memoryMessageId: Long = 0L,
+    /** 用户消息记录的被引用原文（点它定位）。 */
+    val reply: ReplyRef? = null,
 )
 
 data class ChatUiState(
@@ -219,6 +242,14 @@ data class ChatUiState(
     val historyResetAnchor: Int = 0,
     val context: ContextUsage = ContextUsage(),
     val busy: Boolean = false,
+    /** 当前回复已绑定轮次编号（`X-Turn-Id`），此时才开放停止/插嘴。 */
+    val turnReady: Boolean = false,
+    /** 已点停止/插嘴，或补充请求等待新轮编号：输入区暂时只读。 */
+    val interruptLocked: Boolean = false,
+    /** 显示「停止中」并禁用主按钮（点下停止/插嘴后持续到本轮结束）。 */
+    val stoppingLabel: Boolean = false,
+    /** 每自增一次，输入区按补充确认清空草稿（草稿以输入区本地文字为准）。 */
+    val draftClearToken: Int = 0,
     val thinking: Boolean = true,
     val authMode: AuthMode = AuthMode.LOGIN,
     val captcha: Captcha? = null,
@@ -237,4 +268,29 @@ data class ChatUiState(
     val forgotMasked: List<String> = emptyList(),
     val loginError: String? = null,
     val toast: String? = null,
+    /** 输入区当前引用预览；发送/插嘴成功后清除。 */
+    val quote: QuoteDraft? = null,
+    /** 输入区草稿恢复（发送在拿到响应头前失败时把文字还回去）。 */
+    val draftRestoreToken: Int = 0,
+    val draftRestoreText: String = "",
+    /** 正在创建分支（防重复点击）。 */
+    val branchBusy: Boolean = false,
+    /** 当前会话待发送队列快照。 */
+    val queue: QueueSnapshot = QueueSnapshot(),
+    val queueLoaded: Boolean = false,
+    val queueNotice: String? = null,
+    val queueWriting: Boolean = false,
+    /** 向下翻页（定位/双向翻页）。 */
+    val hasNewerHistory: Boolean = false,
+    val newestHistoryId: Long = 0L,
+    val loadingNewer: Boolean = false,
+    /** 搜索定位目标：>0 时列表不自动跟随到底部。 */
+    val locatingMessageId: Long = 0L,
+    val highlightMessageId: Long = 0L,
+    /** 历史定位失败提示（原消息已失效/搜索目标失效）。 */
+    val historyNotice: String? = null,
+    /** 搜索面板状态。 */
+    val search: SearchUiState = SearchUiState(),
+    /** 回答带入的记忆来源面板（null=未打开）。 */
+    val trace: MemoryTraceUi? = null,
 )

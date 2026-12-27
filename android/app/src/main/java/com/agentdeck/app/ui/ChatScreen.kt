@@ -47,7 +47,9 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.Memory
@@ -56,6 +58,8 @@ import androidx.compose.material.icons.rounded.Movie
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.KeyboardArrowUp
 import androidx.compose.material.icons.rounded.Menu
+import androidx.compose.material.icons.rounded.ReportProblem
+import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DrawerValue
@@ -100,6 +104,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
 import com.agentdeck.app.BuildConfig
+import com.agentdeck.app.data.AnswerMemoryItem
 import com.agentdeck.app.data.SessionSummary
 import com.agentdeck.app.ui.components.Composer
 import com.agentdeck.app.ui.components.DownloadCenterScreen
@@ -136,13 +141,14 @@ fun ChatScreen(state: ChatUiState, viewModel: ChatViewModel) {
     var showIssues by remember { mutableStateOf(false) }
     var showSkills by remember { mutableStateOf(false) }
     var showTakeover by remember { mutableStateOf(false) }
+    var showSearch by remember { mutableStateOf(false) }
     var confirmExit by remember { mutableStateOf(false) }
     val activity = LocalContext.current as? android.app.Activity
 
     // 返回键：抽屉开着先收抽屉；否则问一句再退出（和网页端 close 确认一个意思）
     androidx.activity.compose.BackHandler(
         enabled = !showDownloads && !showVideos && !showMemory && !showCosmos && !showShoal &&
-            !showIssues && !showSkills && !showTakeover,
+            !showIssues && !showSkills && !showTakeover && !showSearch,
     ) {
         if (drawerState.isOpen) {
             scope.launch { drawerState.close() }
@@ -247,6 +253,28 @@ fun ChatScreen(state: ChatUiState, viewModel: ChatViewModel) {
         return
     }
 
+    if (showSearch) {
+        SearchScreen(
+            state = state,
+            palette = palette,
+            onBack = { showSearch = false },
+            onQuery = { q -> viewModel.search(q) },
+            onLoadMore = { viewModel.search(state.search.query, append = true) },
+            onOpenHit = { hit ->
+                val mid = hit.messageId
+                if (hit.role == "title" && mid == null) {
+                    viewModel.openSession(hit.sessionId)
+                } else if (mid != null && mid > 0L) {
+                    viewModel.openSession(hit.sessionId, anchor = mid)
+                } else {
+                    viewModel.openSession(hit.sessionId)
+                }
+                showSearch = false
+            },
+        )
+        return
+    }
+
     LaunchedEffect(state.toast) {
         state.toast?.let { message ->
             snackbar.showSnackbar(message)
@@ -321,6 +349,10 @@ fun ChatScreen(state: ChatUiState, viewModel: ChatViewModel) {
                         scope.launch { drawerState.close() }
                         showBindEmail = true
                     },
+                    onOpenSearch = {
+                        scope.launch { drawerState.close() }
+                        showSearch = true
+                    },
                 )
             }
         },
@@ -351,10 +383,28 @@ fun ChatScreen(state: ChatUiState, viewModel: ChatViewModel) {
                     key(state.currentSessionId) {
                         Composer(
                             busy = state.busy,
+                            turnReady = state.turnReady,
+                            stopping = state.stoppingLabel,
+                            locked = state.interruptLocked,
                             persona = state.persona,
                             palette = palette,
+                            quote = state.quote,
+                            queue = state.queue,
+                            queueLoaded = state.queueLoaded,
+                            queueNotice = state.queueNotice,
+                            queueWriting = state.queueWriting,
+                            draftClearToken = state.draftClearToken,
+                            draftRestoreToken = state.draftRestoreToken,
+                            draftRestoreText = state.draftRestoreText,
+                            onDraftChanged = viewModel::onDraftChanged,
                             onSend = { text, images, files -> viewModel.send(text, images, files) },
                             onStop = viewModel::stop,
+                            onInterject = viewModel::interject,
+                            onEnqueue = viewModel::enqueueLater,
+                            onClearQuote = viewModel::clearQuote,
+                            onEditQueue = { id, ver, text -> viewModel.editQueueItem(id, ver, text) },
+                            onDeleteQueue = { id, ver -> viewModel.deleteQueueItem(id, ver) },
+                            onResumeQueue = viewModel::resumeQueue,
                         )
                     }
                 }
@@ -370,8 +420,26 @@ fun ChatScreen(state: ChatUiState, viewModel: ChatViewModel) {
                 onResend = viewModel::resend,
                 onTodoToggle = viewModel::toggleTodo,
                 onLoadOlder = viewModel::loadOlder,
+                onLoadNewer = viewModel::loadNewer,
+                onReturnToLatest = viewModel::returnToLatest,
+                onDismissHistoryNotice = viewModel::dismissHistoryNotice,
+                onQuoteSegment = { uiId, seg -> viewModel.quoteSegment(uiId, seg) },
+                onQuoteSelected = { uiId, seg, text -> viewModel.quoteSegment(uiId, seg, text) },
+                onQuotePlainText = { uiId, seg -> viewModel.quotePlainTextOf(uiId, seg) },
+                onBranch = { messageId -> viewModel.createBranch(messageId) },
+                onLocateReply = viewModel::locateReply,
+                onOpenTrace = viewModel::openTrace,
             )
         }
+    }
+
+    state.trace?.let { trace ->
+        MemoryTraceDialog(
+            trace = trace,
+            palette = palette,
+            onDismiss = viewModel::closeTrace,
+            onSave = { source, id, text -> viewModel.editTraceItem(source, id, text) },
+        )
     }
 
     pendingDelete?.let { session ->
@@ -1100,11 +1168,24 @@ private fun MessageList(
     onResend: (UiMessage) -> Unit,
     onTodoToggle: (Long) -> Unit,
     onLoadOlder: () -> Unit,
+    onLoadNewer: () -> Unit,
+    onReturnToLatest: () -> Unit,
+    onDismissHistoryNotice: () -> Unit,
+    onQuoteSegment: (Long, Int) -> Unit,
+    onQuoteSelected: (Long, Int, String) -> Unit,
+    onQuotePlainText: (Long, Int) -> String,
+    onBranch: (Long) -> Unit,
+    onLocateReply: (Long) -> Unit,
+    onOpenTrace: (Long, Int) -> Unit,
 ) {
     val listState = rememberLazyListState()
     val scope = rememberCoroutineScope()
     val latestMessages by rememberUpdatedState(state.messages)
     val streaming by rememberUpdatedState(state.busy)
+    val latestState by rememberUpdatedState(state)
+    val locating by rememberUpdatedState(state.locatingMessageId > 0L)
+    var menuTarget by remember { mutableStateOf<Pair<Long, Int>?>(null) }
+    var selectTarget by remember { mutableStateOf<Pair<Long, Int>?>(null) }
 
     // 是否贴着底部：最后一条完整露出、且离底不超过 120px 才算「跟随中」
     fun pinned(): Boolean {
@@ -1116,7 +1197,7 @@ private fun MessageList(
 
     val showJump by remember {
         derivedStateOf {
-            latestMessages.isNotEmpty() && !pinned()
+            latestMessages.isNotEmpty() && (!pinned() || locating)
         }
     }
 
@@ -1128,7 +1209,7 @@ private fun MessageList(
     }
 
     // 自动跟随：生成期间默认贴着底部；用户拖动就停，不抢。
-    // 以前用 pinned() 当前置条件，内容一长就被判成「没贴底」从而再也不滚，所以改成开关模型。
+    // 定位到某条历史消息期间绝不自动跟随，免得队列刷新 / 实时流把人拉回底部。
     var following by remember { mutableStateOf(true) }
     // 最近一次手指落屏的时间。自动跟随要躲开这个时刻：
     // scrollToItem 和点击同一帧发生的话，Compose 会把这次 tap 当成为滚动让路直接取消，
@@ -1142,7 +1223,25 @@ private fun MessageList(
         following = true
     }
     LaunchedEffect(state.busy) {
-        if (state.busy) following = true
+        if (state.busy && state.locatingMessageId <= 0L) following = true
+    }
+    LaunchedEffect(state.locatingMessageId) {
+        if (state.locatingMessageId > 0L) following = false
+    }
+
+    // 定位目标：把包含该消息编号的那条消息滚进视野，再由段壳展开/高亮/居中。
+    LaunchedEffect(state.locatingMessageId, state.messages) {
+        val target = state.locatingMessageId
+        if (target <= 0L) return@LaunchedEffect
+        val index = state.messages.indexOfFirst { message ->
+            message.serverId == target || message.blocks.any { block ->
+                (block is Block.Text && block.messageId == target) ||
+                    (block is Block.Ask && block.messageId == target)
+            }
+        }
+        if (index >= 0) {
+            runCatching { listState.scrollToItem(index) }
+        }
     }
 
     // 打开会话 / 新消息到达：直接贴到最新一条，不用用户自己滑。
@@ -1152,7 +1251,7 @@ private fun MessageList(
     // 条数变了但最后一条没变，这时候绝不能把人拽到底部去。
     LaunchedEffect(state.currentSessionId, latestMessages.lastOrNull()?.id) {
         val messages = latestMessages
-        if (following && messages.isNotEmpty()) {
+        if (following && !locating && messages.isNotEmpty()) {
             listState.scrollToItem(messages.lastIndex, scrollOffset = 1_000_000)
         }
     }
@@ -1183,7 +1282,6 @@ private fun MessageList(
 
     // 长任务跑完那一刻，用户可能正停在顶部等着翻页（刚才被 busy 挡了）。
     // 任务一结束补一次，不用他再滑一下。
-    val latestState by rememberUpdatedState(state)
     LaunchedEffect(state.busy) {
         if (state.busy) return@LaunchedEffect
         if (latestState.hasMoreHistory && !following && listState.firstVisibleItemIndex == 0) {
@@ -1253,9 +1351,27 @@ private fun MessageList(
                     onContinue = onContinue,
                     onResend = onResend,
                     onTodoToggle = onTodoToggle,
+                    onOpenMessageMenu = { uiId, seg -> menuTarget = uiId to seg },
+                    onLocateReply = onLocateReply,
+                    onOpenTrace = onOpenTrace,
+                    revealMessageId = state.highlightMessageId,
+                    highlightMessageId = state.highlightMessageId,
                 )
             }
             item { Spacer(Modifier.height(8.dp)) }
+        }
+
+        // 定位到历史消息期间，滑到底部自动向后补页（双向翻页）
+        LaunchedEffect(listState, locating, state.hasNewerHistory, state.loadingNewer, state.busy) {
+            snapshotFlow {
+                val info = listState.layoutInfo
+                (info.visibleItemsInfo.lastOrNull()?.index ?: -1) to info.totalItemsCount
+            }.collect { (lastIndex, total) ->
+                if (!locating) return@collect
+                val cur = latestState
+                if (!cur.hasNewerHistory || cur.loadingNewer || cur.busy) return@collect
+                if (total > 0 && lastIndex >= total - 2 && !listState.isScrollInProgress) onLoadNewer()
+            }
         }
 
         // 翻旧页的入口浮在顶部，不占列表。
@@ -1277,6 +1393,53 @@ private fun MessageList(
             )
         }
 
+        // 历史定位失败提示（原消息失效 / 搜索目标失效）：保留列表，点一下关掉
+        state.historyNotice?.let { notice ->
+            Surface(
+                onClick = onDismissHistoryNotice,
+                shape = RoundedCornerShape(999.dp),
+                color = palette.bubble,
+                shadowElevation = 6.dp,
+                border = androidx.compose.foundation.BorderStroke(1.dp, palette.line),
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .padding(top = 46.dp, start = 16.dp, end = 16.dp),
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
+                ) {
+                    Icon(
+                        Icons.Rounded.ReportProblem,
+                        contentDescription = null,
+                        tint = palette.pinkDeep,
+                        modifier = Modifier.size(14.dp),
+                    )
+                    Spacer(Modifier.width(6.dp))
+                    Text(
+                        text = notice,
+                        fontSize = 12.sp,
+                        color = palette.ink,
+                        modifier = Modifier.weight(1f, fill = false),
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    Text("知道了", fontSize = 11.5.sp, color = palette.accent)
+                }
+            }
+        }
+
+        // 定位在历史中间时，底部还能继续往后翻；有新消息页就给入口
+        if (state.hasNewerHistory || state.loadingNewer) {
+            NewerTip(
+                loading = state.loadingNewer,
+                palette = palette,
+                onClick = onLoadNewer,
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .padding(bottom = 14.dp),
+            )
+        }
+
         // 和网页端右下角那个「↓」一样：翻上去了就冒出来，点一下回到最新
         AnimatedVisibility(
             visible = showJump,
@@ -1288,6 +1451,7 @@ private fun MessageList(
         ) {
             Surface(
                 onClick = {
+                    onReturnToLatest()
                     following = true
                     scope.launch {
                         val messages = latestMessages
@@ -1305,13 +1469,53 @@ private fun MessageList(
                 Box(contentAlignment = Alignment.Center) {
                     Icon(
                         Icons.Rounded.KeyboardArrowDown,
-                        contentDescription = "回到底部",
+                        contentDescription = "回到最新",
                         tint = palette.accent,
                         modifier = Modifier.size(20.dp),
                     )
                 }
             }
         }
+    }
+
+    menuTarget?.let { (uiId, seg) ->
+        val message = state.messages.firstOrNull { it.id == uiId }
+        if (message != null) {
+            MessageActionDialog(
+                message = message,
+                segment = seg,
+                palette = palette,
+                branchBusy = state.branchBusy,
+                onDismiss = { menuTarget = null },
+                onQuoteThis = {
+                    menuTarget = null
+                    onQuoteSegment(uiId, seg)
+                },
+                onSelectText = {
+                    menuTarget = null
+                    selectTarget = uiId to seg
+                },
+                onBranch = { id ->
+                    menuTarget = null
+                    onBranch(id)
+                },
+                onResend = { msg ->
+                    menuTarget = null
+                    onResend(msg)
+                },
+            )
+        }
+    }
+    selectTarget?.let { (uiId, seg) ->
+        QuoteSelectDialog(
+            initial = remember(selectTarget) { onQuotePlainText(uiId, seg) },
+            palette = palette,
+            onDismiss = { selectTarget = null },
+            onConfirm = { text ->
+                selectTarget = null
+                onQuoteSelected(uiId, seg, text)
+            },
+        )
     }
 }
 
@@ -1450,6 +1654,7 @@ private fun DrawerContent(
     onCheckUpdate: () -> Unit,
     onOpenAccount: () -> Unit,
     onBindEmail: () -> Unit,
+    onOpenSearch: () -> Unit,
 ) {
     val clipboard = androidx.compose.ui.platform.LocalClipboardManager.current
     val context = LocalContext.current
@@ -1529,6 +1734,33 @@ private fun DrawerContent(
         ) {
             DrawerQuickButton("我的视频", Icons.Rounded.Movie, palette, onOpenVideos, Modifier.weight(1f))
             DrawerQuickButton("我的记忆", Icons.Rounded.Memory, palette, onOpenMemory, Modifier.weight(1f))
+        }
+
+        Spacer(Modifier.height(8.dp))
+        Surface(
+            onClick = onOpenSearch,
+            shape = RoundedCornerShape(10.dp),
+            color = palette.softFill,
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.padding(horizontal = 10.dp, vertical = 9.dp),
+            ) {
+                Icon(
+                    Icons.Rounded.Search,
+                    contentDescription = null,
+                    modifier = Modifier.size(15.dp),
+                    tint = palette.inkSoft,
+                )
+                Spacer(Modifier.width(6.dp))
+                Text(
+                    text = "搜索全部会话",
+                    fontSize = 12.5.sp,
+                    color = palette.inkSoft,
+                    modifier = Modifier.weight(1f),
+                )
+            }
         }
 
         // 没绑定邮箱时显示绑定入口；绑定后隐藏
@@ -1916,4 +2148,674 @@ private fun formatTime(epochSeconds: Double): String {
     return runCatching {
         SimpleDateFormat("MM-dd HH:mm", Locale.getDefault()).format(Date((epochSeconds * 1000).toLong()))
     }.getOrDefault("")
+}
+
+@Composable
+private fun NewerTip(
+    loading: Boolean,
+    palette: com.agentdeck.app.ui.theme.DeckPalette,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val enabled = !loading
+    Surface(
+        color = palette.bubble,
+        shape = RoundedCornerShape(999.dp),
+        border = androidx.compose.foundation.BorderStroke(1.dp, palette.line),
+        shadowElevation = 4.dp,
+        modifier = modifier.then(
+            if (enabled) Modifier.clickable(onClick = onClick) else Modifier,
+        ),
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            if (loading) {
+                CircularProgressIndicator(
+                    modifier = Modifier.size(12.dp),
+                    strokeWidth = 1.5.dp,
+                    color = palette.accent,
+                )
+                Spacer(Modifier.width(6.dp))
+                Text("正在加载更新的消息…", fontSize = 11.5.sp, color = palette.inkSoft)
+            } else {
+                Icon(
+                    Icons.Rounded.KeyboardArrowDown,
+                    contentDescription = null,
+                    tint = palette.inkSoft,
+                    modifier = Modifier.size(14.dp),
+                )
+                Spacer(Modifier.width(4.dp))
+                Text("加载更新的消息", fontSize = 11.5.sp, color = palette.inkSoft)
+            }
+        }
+    }
+}
+
+/** 操作菜单 / 「从这里开分支」要用到的那条消息编号。 */
+private fun menuTargetMessageId(message: UiMessage, segment: Int): Long {
+    if (message.role == Role.USER) return message.serverId
+    val blocks = message.blocks.filter { it is Block.Text || it is Block.Ask }
+    val hit = blocks.firstOrNull { block ->
+        when (block) {
+            is Block.Text -> block.segment == segment
+            is Block.Ask -> block.segment == segment
+            else -> false
+        }
+    }
+    val direct = when (hit) {
+        is Block.Text -> hit.messageId
+        is Block.Ask -> hit.messageId
+        else -> 0L
+    }
+    if (direct > 0L) return direct
+    // 没给段号（或旧数据没有段号）时退回最后一个带编号的段
+    return blocks.asReversed().mapNotNull { block ->
+        when (block) {
+            is Block.Text -> block.messageId.takeIf { it > 0L }
+            is Block.Ask -> block.messageId.takeIf { it > 0L }
+            else -> null
+        }
+    }.firstOrNull() ?: message.serverId
+}
+
+@Composable
+private fun MessageActionRow(
+    text: String,
+    palette: com.agentdeck.app.ui.theme.DeckPalette,
+    enabled: Boolean,
+    onClick: () -> Unit,
+) {
+    Surface(
+        onClick = onClick,
+        enabled = enabled,
+        color = Color.Transparent,
+        shape = RoundedCornerShape(8.dp),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Text(
+            text = text,
+            fontSize = 14.sp,
+            color = if (enabled) palette.ink else palette.inkSoft.copy(alpha = 0.5f),
+            modifier = Modifier.padding(horizontal = 6.dp, vertical = 11.dp),
+        )
+    }
+}
+
+/** 气泡底部「引用」/ 长按正文打开的消息操作菜单。 */
+@Composable
+private fun MessageActionDialog(
+    message: UiMessage,
+    segment: Int,
+    palette: com.agentdeck.app.ui.theme.DeckPalette,
+    branchBusy: Boolean,
+    onDismiss: () -> Unit,
+    onQuoteThis: () -> Unit,
+    onSelectText: () -> Unit,
+    onBranch: (Long) -> Unit,
+    onResend: (UiMessage) -> Unit,
+) {
+    val targetId = remember(message.id, message.blocks, segment) { menuTargetMessageId(message, segment) }
+    val canQuote = if (message.role == Role.USER) {
+        message.blocks.any { it is Block.Text && it.markdown.isNotBlank() }
+    } else {
+        message.blocks.any { block ->
+            when (block) {
+                is Block.Text -> block.markdown.isNotBlank() && (segment < 0 || block.segment == segment)
+                is Block.Ask -> block.question.isNotBlank() && (segment < 0 || block.segment == segment)
+                else -> false
+            }
+        }
+    }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = palette.bubble,
+        title = {
+            Text(
+                text = if (message.role == Role.USER) "我的消息" else "这条回复",
+                fontSize = 15.sp,
+                color = palette.ink,
+            )
+        },
+        text = {
+            Column {
+                if (canQuote) {
+                    MessageActionRow("引用这段话", palette, enabled = true, onClick = onQuoteThis)
+                    MessageActionRow("选取文字引用…", palette, enabled = true, onClick = onSelectText)
+                }
+                if (targetId > 0L) {
+                    MessageActionRow(
+                        text = if (branchBusy) "正在创建分支…" else "从这里开分支",
+                        palette = palette,
+                        enabled = !branchBusy,
+                        onClick = { onBranch(targetId) },
+                    )
+                }
+                if (message.role == Role.USER) {
+                    MessageActionRow("重新发送", palette, enabled = true, onClick = { onResend(message) })
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) { Text("取消", color = palette.inkSoft) }
+        },
+    )
+}
+
+/** 没有系统选区 API 时：把该段纯文本摊在输入框里，删到只剩原文中的连续片段再引用。 */
+@Composable
+private fun QuoteSelectDialog(
+    initial: String,
+    palette: com.agentdeck.app.ui.theme.DeckPalette,
+    onDismiss: () -> Unit,
+    onConfirm: (String) -> Unit,
+) {
+    var text by remember(initial) { mutableStateOf(initial) }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = palette.bubble,
+        title = { Text("选取要引用的文字", fontSize = 15.sp, color = palette.ink) },
+        text = {
+            Column {
+                Text(
+                    "删掉不要的部分，只保留原文中连续的一段（最多 2000 字）。",
+                    fontSize = 11.5.sp,
+                    color = palette.inkSoft,
+                )
+                Spacer(Modifier.height(8.dp))
+                OutlinedTextField(
+                    value = text,
+                    onValueChange = { text = it },
+                    textStyle = androidx.compose.ui.text.TextStyle(fontSize = 13.sp, color = palette.ink),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 120.dp, max = 240.dp),
+                )
+            }
+        },
+        confirmButton = {
+            TextButton(
+                onClick = { onConfirm(text) },
+                enabled = text.isNotBlank(),
+            ) { Text("引用所选", color = palette.accent) }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("取消", color = palette.inkSoft) }
+        },
+    )
+}
+
+/* ---------------- 搜索全部会话 ---------------- */
+
+@Composable
+private fun SearchScreen(
+    state: ChatUiState,
+    palette: com.agentdeck.app.ui.theme.DeckPalette,
+    onBack: () -> Unit,
+    onQuery: (String) -> Unit,
+    onLoadMore: () -> Unit,
+    onOpenHit: (com.agentdeck.app.data.SearchHit) -> Unit,
+) {
+    val search = state.search
+    var q by remember { mutableStateOf(search.query) }
+    LaunchedEffect(q) {
+        if (q == search.query && search.loaded) return@LaunchedEffect
+        delay(250)
+        onQuery(q)
+    }
+    androidx.activity.compose.BackHandler { onBack() }
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(palette.bg)
+            .statusBarsPadding()
+            .imePadding(),
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 8.dp, vertical = 8.dp),
+        ) {
+            IconButton(onClick = onBack) {
+                Icon(
+                    Icons.Rounded.ArrowBack,
+                    contentDescription = "返回",
+                    tint = palette.ink,
+                )
+            }
+            Text(
+                "搜索全部会话",
+                fontSize = 16.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = palette.ink,
+            )
+        }
+        OutlinedTextField(
+            value = q,
+            onValueChange = { q = it.take(200) },
+            singleLine = true,
+            placeholder = { Text("输入关键词（忽略大小写）", fontSize = 13.sp, color = palette.inkSoft) },
+            leadingIcon = {
+                Icon(
+                    Icons.Rounded.Search,
+                    contentDescription = null,
+                    tint = palette.inkSoft,
+                    modifier = Modifier.size(18.dp),
+                )
+            },
+            textStyle = androidx.compose.ui.text.TextStyle(fontSize = 14.sp, color = palette.ink),
+            shape = RoundedCornerShape(12.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp),
+        )
+        Spacer(Modifier.height(8.dp))
+        search.error?.let { error ->
+            Text(
+                text = error,
+                fontSize = 12.sp,
+                color = MaterialTheme.colorScheme.error,
+                modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
+            )
+        }
+        when {
+            search.loading && search.results.isEmpty() -> Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
+            ) {
+                CircularProgressIndicator(
+                    modifier = Modifier.size(14.dp),
+                    strokeWidth = 1.5.dp,
+                    color = palette.accent,
+                )
+                Spacer(Modifier.width(8.dp))
+                Text("正在搜索…", fontSize = 12.sp, color = palette.inkSoft)
+            }
+            search.loaded && search.results.isEmpty() && search.error == null && search.query.isNotBlank() -> Text(
+                text = "没有找到相关消息",
+                fontSize = 12.5.sp,
+                color = palette.inkSoft,
+                modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
+            )
+        }
+        LazyColumn(
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth(),
+            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            items(search.results.size) { index ->
+                val hit = search.results[index]
+                Surface(
+                    onClick = { onOpenHit(hit) },
+                    shape = RoundedCornerShape(10.dp),
+                    color = palette.bubble,
+                    border = androidx.compose.foundation.BorderStroke(1.dp, palette.line),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column(modifier = Modifier.padding(10.dp)) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text(
+                                text = hit.title.ifBlank { "未命名会话" },
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = palette.ink,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f),
+                            )
+                            Text(
+                                text = when (hit.role) {
+                                    "title" -> "标题"
+                                    "user" -> "我"
+                                    else -> "助手"
+                                },
+                                fontSize = 10.5.sp,
+                                color = palette.accent,
+                            )
+                        }
+                        if (hit.snippet.isNotBlank()) {
+                            Text(
+                                text = hit.snippet,
+                                fontSize = 12.sp,
+                                lineHeight = 17.sp,
+                                color = palette.inkSoft,
+                                maxLines = 3,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.padding(top = 4.dp),
+                            )
+                        }
+                    }
+                }
+            }
+        }
+        if (search.results.isNotEmpty() || search.loading) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(vertical = 10.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                when {
+                    search.loading -> Row(verticalAlignment = Alignment.CenterVertically) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(14.dp),
+                            strokeWidth = 1.5.dp,
+                            color = palette.accent,
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Text("正在加载…", fontSize = 11.5.sp, color = palette.inkSoft)
+                    }
+                    search.hasMore -> Surface(
+                        onClick = onLoadMore,
+                        shape = RoundedCornerShape(999.dp),
+                        color = palette.bubble,
+                        border = androidx.compose.foundation.BorderStroke(1.dp, palette.line),
+                    ) {
+                        Text(
+                            text = "加载更多",
+                            fontSize = 12.sp,
+                            color = palette.accent,
+                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 7.dp),
+                        )
+                    }
+                    else -> Text("已显示全部结果", fontSize = 11.sp, color = palette.inkSoft)
+                }
+            }
+        }
+    }
+}
+
+/* ---------------- 查看并纠正本轮带入的记忆 ---------------- */
+
+private fun memorySourceLabel(source: String): String = when (source) {
+    "memory" -> "记忆"
+    "growth" -> "成长日记"
+    else -> source.ifBlank { "来源" }
+}
+
+private fun memoryKindLabel(kind: String): String = when (kind) {
+    "profile" -> "画像"
+    "diary" -> "日记"
+    else -> kind
+}
+
+@Composable
+private fun MemoryTraceRow(
+    item: AnswerMemoryItem,
+    palette: com.agentdeck.app.ui.theme.DeckPalette,
+    onEdit: () -> Unit,
+) {
+    val editable = item.source == "memory" || item.source == "growth"
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(palette.softFill, RoundedCornerShape(10.dp))
+            .padding(10.dp),
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                text = memorySourceLabel(item.source),
+                fontSize = 10.5.sp,
+                color = palette.accent,
+                modifier = Modifier
+                    .background(palette.activeFill, RoundedCornerShape(999.dp))
+                    .padding(horizontal = 6.dp, vertical = 2.dp),
+            )
+            if (item.kind.isNotBlank()) {
+                Spacer(Modifier.width(6.dp))
+                Text(memoryKindLabel(item.kind), fontSize = 10.5.sp, color = palette.inkSoft)
+            }
+            if (item.basis == "inferred") {
+                Spacer(Modifier.width(6.dp))
+                Text(
+                    text = "推断，未确认",
+                    fontSize = 10.sp,
+                    color = palette.pinkDeep,
+                    modifier = Modifier
+                        .background(palette.pinkMist, RoundedCornerShape(999.dp))
+                        .padding(horizontal = 6.dp, vertical = 2.dp),
+                )
+            }
+            Spacer(Modifier.weight(1f))
+            if (editable) {
+                Text(
+                    text = "修正",
+                    fontSize = 11.sp,
+                    color = palette.accent,
+                    modifier = Modifier
+                        .clickable(onClick = onEdit)
+                        .padding(horizontal = 4.dp, vertical = 2.dp),
+                )
+            }
+        }
+        if (item.day.isNotBlank()) {
+            Text(
+                text = item.day,
+                fontSize = 10.5.sp,
+                color = palette.inkSoft,
+                modifier = Modifier.padding(top = 3.dp),
+            )
+        }
+        Text(
+            text = item.text,
+            fontSize = 12.5.sp,
+            lineHeight = 18.sp,
+            color = palette.ink,
+            modifier = Modifier.padding(top = 4.dp),
+        )
+    }
+}
+
+@Composable
+private fun MemoryTraceDialog(
+    trace: MemoryTraceUi,
+    palette: com.agentdeck.app.ui.theme.DeckPalette,
+    onDismiss: () -> Unit,
+    onSave: (String, Long, String) -> Unit,
+) {
+    var editing by remember(trace.messageId) { mutableStateOf<AnswerMemoryItem?>(null) }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = palette.bubble,
+        title = {
+            Column {
+                Text(
+                    text = "本次带入了 ${trace.total} 条记忆",
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = palette.ink,
+                )
+                if (!trace.loading && trace.items.isNotEmpty() && trace.missing > 0) {
+                    Text(
+                        text = "当时带入 ${trace.total} 条，现可查看 ${trace.items.size} 条",
+                        fontSize = 11.sp,
+                        color = palette.inkSoft,
+                        modifier = Modifier.padding(top = 2.dp),
+                    )
+                }
+            }
+        },
+        text = {
+            Column(
+                modifier = Modifier
+                    .heightIn(max = 420.dp)
+                    .verticalScroll(rememberScrollState()),
+            ) {
+                when {
+                    trace.loading -> Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.padding(vertical = 8.dp),
+                    ) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(14.dp),
+                            strokeWidth = 1.5.dp,
+                            color = palette.accent,
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Text("正在查看本轮带入的记忆…", fontSize = 12.sp, color = palette.inkSoft)
+                    }
+                    trace.error != null && trace.items.isEmpty() -> Column {
+                        Text(
+                            text = trace.error,
+                            fontSize = 12.5.sp,
+                            lineHeight = 18.sp,
+                            color = palette.ink,
+                        )
+                        if (trace.error != "当前没有可查看的记忆") {
+                            Text(
+                                text = "当时带入了 ${trace.total} 条",
+                                fontSize = 11.sp,
+                                color = palette.inkSoft,
+                                modifier = Modifier.padding(top = 6.dp),
+                            )
+                        }
+                    }
+                    trace.items.isEmpty() -> Column {
+                        Text(
+                            text = "当前没有可查看的记忆",
+                            fontSize = 12.5.sp,
+                            color = palette.ink,
+                        )
+                        Text(
+                            text = "当时带入了 ${trace.total} 条",
+                            fontSize = 11.sp,
+                            color = palette.inkSoft,
+                            modifier = Modifier.padding(top = 6.dp),
+                        )
+                    }
+                    else -> Column {
+                        trace.items.forEach { item ->
+                            MemoryTraceRow(
+                                item = item,
+                                palette = palette,
+                                onEdit = { editing = item },
+                            )
+                            Spacer(Modifier.height(8.dp))
+                        }
+                        if (trace.error != null) {
+                            Text(
+                                text = trace.error,
+                                fontSize = 11.5.sp,
+                                color = MaterialTheme.colorScheme.error,
+                            )
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) { Text("关闭", color = palette.accent) }
+        },
+    )
+    editing?.let { item ->
+        MemoryTraceEditDialog(
+            item = item,
+            trace = trace,
+            palette = palette,
+            onDismiss = { editing = null },
+            onSave = { text -> onSave(item.source, item.id, text) },
+        )
+    }
+}
+
+@Composable
+private fun MemoryTraceEditDialog(
+    item: AnswerMemoryItem,
+    trace: MemoryTraceUi,
+    palette: com.agentdeck.app.ui.theme.DeckPalette,
+    onDismiss: () -> Unit,
+    onSave: (String) -> Unit,
+) {
+    val editable = item.source == "memory" || item.source == "growth"
+    val limit = if (item.source == "growth" && item.kind == "diary") 600 else 160
+    var value by remember(item.source, item.id, item.text) { mutableStateOf(item.text) }
+    var submitted by remember(item.source, item.id) { mutableStateOf(false) }
+    val canSave = editable && trace.scope.isNotBlank() && !trace.saving && value.trim().isNotEmpty()
+    LaunchedEffect(trace.saving, trace.message, trace.items) {
+        if (submitted && !trace.saving && trace.message == null) onDismiss()
+    }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = palette.bubble,
+        title = { Text("修正这条记忆", fontSize = 15.sp, color = palette.ink) },
+        text = {
+            Column {
+                Text(
+                    text = memorySourceLabel(item.source) + if (item.kind.isNotBlank()) " · ${memoryKindLabel(item.kind)}" else "",
+                    fontSize = 11.sp,
+                    color = palette.accent,
+                )
+                if (!editable) {
+                    Text(
+                        text = "这条来源不能在这里修改。",
+                        fontSize = 11.5.sp,
+                        color = palette.inkSoft,
+                        modifier = Modifier.padding(top = 4.dp),
+                    )
+                }
+                if (trace.scope.isBlank()) {
+                    Text(
+                        text = "当前作用域已失效，请关闭后重新打开记忆面板。",
+                        fontSize = 11.5.sp,
+                        color = MaterialTheme.colorScheme.error,
+                        modifier = Modifier.padding(top = 4.dp),
+                    )
+                }
+                Spacer(Modifier.height(6.dp))
+                OutlinedTextField(
+                    value = value,
+                    onValueChange = { value = it; submitted = false },
+                    enabled = editable && !trace.saving,
+                    textStyle = androidx.compose.ui.text.TextStyle(fontSize = 13.sp, color = palette.ink),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 100.dp, max = 220.dp),
+                )
+                Text(
+                    text = "${codePointLength(value.trim())} / $limit 字",
+                    fontSize = 10.5.sp,
+                    color = palette.inkSoft,
+                    modifier = Modifier.padding(top = 4.dp),
+                )
+                trace.message?.let { message ->
+                    Text(
+                        text = message,
+                        fontSize = 11.5.sp,
+                        color = MaterialTheme.colorScheme.error,
+                        modifier = Modifier.padding(top = 4.dp),
+                    )
+                }
+                if (trace.saving) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.padding(top = 6.dp),
+                    ) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(12.dp),
+                            strokeWidth = 1.5.dp,
+                            color = palette.accent,
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Text("正在保存…", fontSize = 11.sp, color = palette.inkSoft)
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(
+                onClick = {
+                    submitted = true
+                    onSave(value.trim())
+                },
+                enabled = canSave,
+            ) { Text(if (trace.saving) "保存中…" else "保存", color = if (canSave) palette.accent else palette.inkSoft) }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("取消", color = palette.inkSoft) }
+        },
+    )
 }

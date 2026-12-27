@@ -100,10 +100,27 @@ class HistoryPagingTest {
 
     /**
      * 一次回复在库里可能拆成多条 assistant（工具调用会拆条）。分页切点刚好落在拆分处时，
-     * 一页内各自都合不起来；贴页时要合回去，否则屏幕上裂成两个同样的气泡。
+     * 一页内各自都合不起来；贴页时要按同一 turn_id 合回去，否则屏幕上裂成两个同样的气泡。
      */
     @Test
     fun assistantSplitAtPageBoundaryIsMergedBack() {
+        val existing = HistoryParser.toMessages(
+            listOf(HistoryItem("assistant", "后半段", 301, turnId = "t1", segment = 1)),
+            noStickers,
+        )
+        val older = HistoryParser.toMessages(
+            listOf(HistoryItem("assistant", "前半段", 300, turnId = "t1", segment = 0)),
+            noStickers,
+        )
+        val merged = HistoryParser.prependOlder(older, existing)
+        assertEquals(1, merged.size)
+        val texts = merged.single().blocks.filterIsInstance<Block.Text>().map { it.markdown }
+        assertEquals(listOf("前半段", "后半段"), texts)
+    }
+
+    /** 缺 turn_id 的旧记录逐条显示：即使相邻助手消息也不跨条合并，各自保留自己的编号。 */
+    @Test
+    fun legacyAssistantWithoutTurnIdIsNotMerged() {
         val existing = HistoryParser.toMessages(
             listOf(HistoryItem("assistant", "后半段", 301)),
             noStickers,
@@ -113,9 +130,30 @@ class HistoryPagingTest {
             noStickers,
         )
         val merged = HistoryParser.prependOlder(older, existing)
-        assertEquals(1, merged.size)
-        val texts = merged.single().blocks.filterIsInstance<Block.Text>().map { it.markdown }
-        assertEquals(listOf("前半段", "后半段"), texts)
+        assertEquals(2, merged.size)
+        assertEquals(listOf(300L, 301L), merged.map { it.id })
+    }
+
+    /** 同一页里相邻且 turn_id 相同的助手项归为一组；只有 turn_id 没有 segment 也归组并沿用已有 id。 */
+    @Test
+    fun sameTurnAdjacentItemsGroupEvenWithoutSegment() {
+        val messages = HistoryParser.toMessages(
+            listOf(
+                HistoryItem("user", "问题", 100),
+                HistoryItem("assistant", "第一段", 101, turnId = "t9"),
+                HistoryItem("assistant", "第二段", 102, turnId = "t9"),
+                HistoryItem("assistant", "第三段", 103, turnId = "t9", segment = 1),
+            ),
+            noStickers,
+        )
+        assertEquals(2, messages.size)
+        val assistant = messages.last()
+        val texts = assistant.blocks.filterIsInstance<Block.Text>()
+        assertEquals(listOf("第一段", "第二段", "第三段"), texts.map { it.markdown })
+        // 缺 segment 时不补 0（保持 -1，由可见段按出现顺序编号）；有 segment 的保留 1
+        assertEquals(listOf(-1, -1, 1), texts.map { it.segment })
+        assertEquals(listOf(101L, 102L, 103L), texts.map { it.messageId })
+        assertEquals(103L, assistant.serverId)
     }
 
     @Test
@@ -135,11 +173,11 @@ class HistoryPagingTest {
     @Test
     fun mergeAtBoundaryStillCountsAsProgress() {
         val existing = HistoryParser.toMessages(
-            listOf(HistoryItem("assistant", "后半段", 301)),
+            listOf(HistoryItem("assistant", "后半段", 301, turnId = "t1", segment = 1)),
             noStickers,
         )
         val older = HistoryParser.toMessages(
-            listOf(HistoryItem("assistant", "前半段", 300)),
+            listOf(HistoryItem("assistant", "前半段", 300, turnId = "t1", segment = 0)),
             noStickers,
         )
         val merged = HistoryParser.prependOlder(older, existing)

@@ -10,9 +10,18 @@ import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.ui.draw.alpha
 import kotlinx.coroutines.delay
 
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.awaitLongPressOrCancellation
+import androidx.compose.foundation.relocation.BringIntoViewRequester
+import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Checklist
+import androidx.compose.material.icons.rounded.FormatQuote
+import androidx.compose.material.icons.rounded.KeyboardArrowDown
+import androidx.compose.material.icons.rounded.Memory
 import androidx.compose.runtime.LaunchedEffect
 
 
@@ -82,6 +91,7 @@ import com.agentdeck.app.ui.resolveTodoExpanded
 import com.agentdeck.app.ui.todoTitle
 import com.agentdeck.app.ui.UiMessage
 import com.agentdeck.app.ui.HistoryParser
+import com.agentdeck.app.ui.quotePlainText
 import com.agentdeck.app.ui.ShoalCard
 import com.agentdeck.app.ui.StickerPart
 import com.agentdeck.app.ui.splitStickerMarksKeepingInline
@@ -101,6 +111,76 @@ fun resolveUrl(baseUrl: String, raw: String): String =
     }
 
 /** 一条消息：用户是右侧渐变气泡，助手是左侧头像 + 白底气泡，尺寸和网页端对齐。 */
+/** 消息里一段可见回答：段号、保存后的消息编号、纯文本。 */
+internal data class VisibleSegment(
+    val segment: Int,
+    val messageId: Long,
+    val plain: String,
+    val isAsk: Boolean = false,
+)
+
+/** 一条消息里所有可引用的可见段（按出现顺序；表情/产物标记不算正文）。 */
+internal fun visibleSegmentsOf(message: UiMessage): List<VisibleSegment> {
+    if (message.role == Role.USER) {
+        val plain = quotePlainText(
+            message.blocks.filterIsInstance<Block.Text>().joinToString("\n\n") { it.markdown }
+        )
+        if (plain.isBlank()) return emptyList()
+        return listOf(VisibleSegment(segment = -1, messageId = message.serverId, plain = plain, isAsk = false))
+    }
+    val out = LinkedHashMap<Int, VisibleSegment>()
+    var seed = -100000
+    for (block in message.blocks) {
+        when (block) {
+            is Block.Text -> {
+                val plain = quotePlainText(block.markdown)
+                if (plain.isBlank()) continue
+                val key = if (block.segment >= 0) block.segment else seed--
+                val existing = out[key]
+                if (existing == null) {
+                    out[key] = VisibleSegment(
+                        segment = if (block.segment >= 0) block.segment else -1,
+                        messageId = block.messageId.takeIf { it > 0L } ?: 0L,
+                        plain = plain,
+                        isAsk = false,
+                    )
+                } else {
+                    out[key] = existing.copy(
+                        messageId = if (existing.messageId > 0L) existing.messageId else block.messageId.takeIf { it > 0L } ?: 0L,
+                        plain = existing.plain + "\n" + plain,
+                    )
+                }
+            }
+            is Block.Ask -> {
+                val question = block.question.trim()
+                if (question.isEmpty()) continue
+                val key = if (block.segment >= 0) block.segment else seed--
+                if (!out.containsKey(key)) {
+                    out[key] = VisibleSegment(
+                        segment = if (block.segment >= 0) block.segment else -1,
+                        messageId = block.messageId.takeIf { it > 0L } ?: 0L,
+                        plain = question,
+                        isAsk = true,
+                    )
+                }
+            }
+            else -> Unit
+        }
+    }
+    return out.values.toList()
+}
+
+/** 判断长按（不消费触摸，点按/选区/链接照常工作）。 */
+private fun Modifier.segmentLongPress(key: Any?, enabled: Boolean, onLongPress: () -> Unit): Modifier =
+    if (!enabled) this else this.pointerInput(key) {
+        awaitEachGesture {
+            val down = awaitFirstDown(requireUnconsumed = false)
+            val longPress = awaitLongPressOrCancellation(down.id)
+            if (longPress != null) onLongPress()
+        }
+    }
+
+/** 一条消息：用户是右侧渐变气泡，助手是左侧头像 + 白底气泡，尺寸和网页端对齐。 */
 @Composable
 fun MessageItem(
     message: UiMessage,
@@ -115,9 +195,26 @@ fun MessageItem(
     onResend: (UiMessage) -> Unit = {},
     /** 点任务清单的标题栏：展开 / 收起（按消息 id 记，由 ViewModel 存用户的选择）。 */
     onTodoToggle: (Long) -> Unit = {},
+    /** 底部「引用」入口 / 长按正文：打开这条消息（某一段）的操作菜单。 */
+    onOpenMessageMenu: (Long, Int) -> Unit = { _, _ -> },
+    /** 点用户气泡里的 reply：按编号定位原文。 */
+    onLocateReply: (Long) -> Unit = {},
+    /** 点记忆提示：查看本轮带入的来源。 */
+    onOpenTrace: (Long, Int) -> Unit = { _, _ -> },
+    /** 需要展开并滚到高亮的目标消息编号（搜索定位 / 引用定位）。 */
+    revealMessageId: Long = 0L,
+    highlightMessageId: Long = 0L,
 ) {
     when (message.role) {
-        Role.USER -> UserMessage(message, baseUrl, palette, onPreview, onResend)
+        Role.USER -> UserMessage(
+            message = message,
+            baseUrl = baseUrl,
+            palette = palette,
+            onPreview = onPreview,
+            onResend = onResend,
+            onOpenMessageMenu = onOpenMessageMenu,
+            onLocateReply = onLocateReply,
+        )
         Role.ASSISTANT -> AssistantMessage(
             message = message,
             baseUrl = baseUrl,
@@ -127,6 +224,10 @@ fun MessageItem(
             onAskPick = onAskPick,
             onContinue = onContinue,
             onTodoToggle = onTodoToggle,
+            onOpenMessageMenu = onOpenMessageMenu,
+            onOpenTrace = onOpenTrace,
+            revealMessageId = revealMessageId,
+            highlightMessageId = highlightMessageId,
         )
     }
 }
@@ -138,6 +239,8 @@ private fun UserMessage(
     palette: DeckPalette,
     onPreview: (String) -> Unit,
     onResend: (UiMessage) -> Unit,
+    onOpenMessageMenu: (Long, Int) -> Unit,
+    onLocateReply: (Long) -> Unit,
 ) {
     val text = (message.blocks.filterIsInstance<Block.Text>().firstOrNull()?.markdown).orEmpty()
     Column(
@@ -159,8 +262,44 @@ private fun UserMessage(
                         Brush.linearGradient(listOf(palette.accent, palette.userBubbleEnd)),
                         RoundedCornerShape(topStart = 16.dp, topEnd = 5.dp, bottomEnd = 16.dp, bottomStart = 16.dp),
                     )
+                    .segmentLongPress(
+                        key = message.id,
+                        enabled = message.serverId > 0L || text.isNotBlank(),
+                    ) { onOpenMessageMenu(message.id, -1) }
                     .padding(horizontal = 13.dp, vertical = 10.dp),
             ) {
+                // 发出时引用了哪句（原文失效也保留预览，点它由 ViewModel 提示无法定位）
+                message.reply?.let { reply ->
+                    Surface(
+                        onClick = { onLocateReply(reply.id) },
+                        color = Color.White.copy(alpha = 0.18f),
+                        shape = RoundedCornerShape(8.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(bottom = 6.dp),
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.Top,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
+                        ) {
+                            Icon(
+                                Icons.Rounded.FormatQuote,
+                                contentDescription = null,
+                                modifier = Modifier.size(13.dp),
+                                tint = Color.White.copy(alpha = 0.85f),
+                            )
+                            Spacer(Modifier.width(4.dp))
+                            Text(
+                                text = "引用" + (if (reply.role == "user") "我" else "助手") + "：" + reply.text,
+                                fontSize = 11.5.sp,
+                                lineHeight = 16.sp,
+                                color = Color.White.copy(alpha = 0.92f),
+                                maxLines = 2,
+                                overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                }
                 message.images.forEach { raw ->
                     val url = resolveUrl(baseUrl, raw)
                     // 刚发出去的图片是 data URI，Coil 解不了，先自己解成 Bitmap
@@ -205,7 +344,13 @@ private fun UserMessage(
         }
         // 没文字的消息（纯图 / 纯文件）没得复制，重发也只在有内容时给
         if (text.isNotBlank() || message.images.isNotEmpty() || message.files.isNotEmpty()) {
-            UserActionRow(message, text, palette, onResend)
+            UserActionRow(
+                message = message,
+                plain = text,
+                palette = palette,
+                onResend = onResend,
+                onOpenMenu = { onOpenMessageMenu(message.id, -1) },
+            )
         }
     }
 }
@@ -217,6 +362,7 @@ private fun UserActionRow(
     plain: String,
     palette: DeckPalette,
     onResend: (UiMessage) -> Unit,
+    onOpenMenu: () -> Unit,
 ) {
     val clipboard = androidx.compose.ui.platform.LocalClipboardManager.current
     var copied by remember(message.id) { mutableStateOf(false) }
@@ -229,6 +375,8 @@ private fun UserActionRow(
             .padding(top = 2.dp),
     ) {
         if (plain.isNotBlank()) {
+            QuoteChip(palette = palette, enabled = true, onClick = onOpenMenu)
+            Spacer(Modifier.width(6.dp))
             Surface(
                 onClick = {
                     clipboard.setText(androidx.compose.ui.text.AnnotatedString(plain))
@@ -630,6 +778,58 @@ private fun TodoBullet(status: TodoStatus, palette: DeckPalette) {
  * 状态用 [rememberSaveable] 存：切后台被系统回收、Activity 重建回来，
  * 展开过的组不会莫名其妙弹回默认值。
  */
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun SegmentShell(
+    uiMessageId: Long,
+    blockMessageId: Long,
+    segment: Int,
+    palette: DeckPalette,
+    revealMessageId: Long,
+    highlightMessageId: Long,
+    key: Any,
+    onOpenMessageMenu: (Long, Int) -> Unit,
+    content: @Composable () -> Unit,
+) {
+    val highlighted = blockMessageId > 0L && blockMessageId == highlightMessageId
+    val bring = remember(key) { BringIntoViewRequester() }
+    LaunchedEffect(revealMessageId, blockMessageId) {
+        if (blockMessageId > 0L && blockMessageId == revealMessageId) {
+            delay(80)
+            runCatching { bring.bringIntoView() }
+        }
+    }
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .then(
+                if (highlighted) {
+                    Modifier.background(palette.activeFill, RoundedCornerShape(8.dp))
+                } else {
+                    Modifier
+                }
+            )
+            .bringIntoViewRequester(bring)
+            .segmentLongPress(key = key, enabled = blockMessageId > 0L || uiMessageId > 0L) {
+                onOpenMessageMenu(uiMessageId, segment)
+            },
+    ) {
+        content()
+    }
+}
+
+private fun Block.segmentMessageId(): Long = when (this) {
+    is Block.Text -> messageId
+    is Block.Ask -> messageId
+    else -> 0L
+}
+
+private fun Block.segmentNumber(): Int = when (this) {
+    is Block.Text -> segment
+    is Block.Ask -> segment
+    else -> -1
+}
+
 @Composable
 private fun ProcessGroup(
     items: List<TurnBlock>,
@@ -640,6 +840,10 @@ private fun ProcessGroup(
     palette: DeckPalette,
     baseUrl: String,
     onPreview: (String) -> Unit,
+    uiMessageId: Long,
+    revealMessageId: Long,
+    highlightMessageId: Long,
+    onOpenMessageMenu: (Long, Int) -> Unit,
 ) {
     var expanded by rememberSaveable { mutableStateOf(false) }
     val summary = processSummary(running, outcome, toolCount, artifactCount)
@@ -647,6 +851,12 @@ private fun ProcessGroup(
         targetValue = if (expanded) 180f else 0f,
         label = "traceArrow",
     )
+    // 定位到折叠在过程里的某条消息（早段正文 / 引用）：先展开，再滚到并高亮
+    LaunchedEffect(revealMessageId) {
+        if (revealMessageId > 0L && items.any { it.block.segmentMessageId() == revealMessageId }) {
+            expanded = true
+        }
+    }
 
     // 不用 Material3 Surface：它内部会 clip(shape) 生成图层，而这个组在长任务里能有上万像素高，
     // 一超过阈值，组里靠后的卡片就点不动了（同气泡那处注释）。这里直接按形状画背景和边框。
@@ -703,14 +913,25 @@ private fun ProcessGroup(
                             is Block.Thinking -> ThinkingCard(block, palette, running = running)
                             is Block.Tool -> ToolCard(block, palette, running = running)
                             is Block.Artifact -> ArtifactBlock(block, baseUrl, palette, onPreview)
-                            is Block.Text -> MarkdownWithStickers(
-                                markdown = block.markdown,
+                            is Block.Text -> SegmentShell(
+                                uiMessageId = uiMessageId,
+                                blockMessageId = block.messageId,
+                                segment = block.segment,
                                 palette = palette,
-                                baseUrl = baseUrl,
-                                onPreview = onPreview,
-                                // 流式期间不套选择容器：内容一直在变，选区清不掉会把点击吃掉
-                                selectable = !running,
-                            )
+                                revealMessageId = revealMessageId,
+                                highlightMessageId = highlightMessageId,
+                                key = "p:${item.index}:${block.messageId}:${block.segment}",
+                                onOpenMessageMenu = onOpenMessageMenu,
+                            ) {
+                                MarkdownWithStickers(
+                                    markdown = block.markdown,
+                                    palette = palette,
+                                    baseUrl = baseUrl,
+                                    onPreview = onPreview,
+                                    // 流式期间不套选择容器：内容一直在变，选区清不掉会把点击吃掉
+                                    selectable = !running,
+                                )
+                            }
 
                             is Block.Sticker -> if (block.url.isNotBlank()) {
                                 StickerImage(block.url, onPreview)
@@ -736,6 +957,10 @@ private fun AssistantMessage(
     onAskPick: (Long, Int, String) -> Unit,
     onContinue: () -> Unit,
     onTodoToggle: (Long) -> Unit,
+    onOpenMessageMenu: (Long, Int) -> Unit,
+    onOpenTrace: (Long, Int) -> Unit,
+    revealMessageId: Long,
+    highlightMessageId: Long,
 ) {
     val bubbleShape = RoundedCornerShape(
         topStart = 5.dp,
@@ -743,6 +968,7 @@ private fun AssistantMessage(
         bottomEnd = 16.dp,
         bottomStart = 16.dp,
     )
+    val segments = remember(message.blocks) { visibleSegmentsOf(message) }
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -799,6 +1025,10 @@ private fun AssistantMessage(
                     palette = palette,
                     baseUrl = baseUrl,
                     onPreview = onPreview,
+                    uiMessageId = message.id,
+                    revealMessageId = revealMessageId,
+                    highlightMessageId = highlightMessageId,
+                    onOpenMessageMenu = onOpenMessageMenu,
                 )
             }
             layout.outside.forEach { item ->
@@ -806,13 +1036,24 @@ private fun AssistantMessage(
                     is Block.Text -> {
                         // 选择容器下沉到 MarkdownText 内部：下载卡片 / 图片不参与选中，
                         // 否则「选中过文字」时点卡片按钮只清选区，按钮像坏了一样。
-                        MarkdownWithStickers(
-                            markdown = block.markdown,
+                        SegmentShell(
+                            uiMessageId = message.id,
+                            blockMessageId = block.messageId,
+                            segment = block.segment,
                             palette = palette,
-                            baseUrl = baseUrl,
-                            onPreview = onPreview,
-                            selectable = !message.streaming,
-                        )
+                            revealMessageId = revealMessageId,
+                            highlightMessageId = highlightMessageId,
+                            key = "o:${item.index}:${block.messageId}:${block.segment}",
+                            onOpenMessageMenu = onOpenMessageMenu,
+                        ) {
+                            MarkdownWithStickers(
+                                markdown = block.markdown,
+                                palette = palette,
+                                baseUrl = baseUrl,
+                                onPreview = onPreview,
+                                selectable = !message.streaming,
+                            )
+                        }
                     }
 
                     is Block.Sticker -> {
@@ -833,12 +1074,23 @@ private fun AssistantMessage(
 
                     is Block.Artifact -> ArtifactBlock(block, baseUrl, palette, onPreview)
 
-                    is Block.Ask -> AskCard(
-                        block = block,
+                    is Block.Ask -> SegmentShell(
+                        uiMessageId = message.id,
+                        blockMessageId = block.messageId,
+                        segment = block.segment,
                         palette = palette,
-                        // 回传用的是原始 blocks 下标，分组之后也不能变
-                        onPick = { option -> onAskPick(message.id, item.index, option) },
-                    )
+                        revealMessageId = revealMessageId,
+                        highlightMessageId = highlightMessageId,
+                        key = "a:${item.index}:${block.messageId}:${block.segment}",
+                        onOpenMessageMenu = onOpenMessageMenu,
+                    ) {
+                        AskCard(
+                            block = block,
+                            palette = palette,
+                            // 回传用的是原始 blocks 下标，分组之后也不能变
+                            onPick = { option -> onAskPick(message.id, item.index, option) },
+                        )
+                    }
 
                     is Block.Shoal -> ShoalCard(
                         block = block,
@@ -855,7 +1107,13 @@ private fun AssistantMessage(
                     label = message.waitingLabel,
                 )
             }
-            CopyWholeRow(message, palette)
+            MessageFooter(
+                message = message,
+                palette = palette,
+                segments = segments,
+                onOpenMessageMenu = onOpenMessageMenu,
+                onOpenTrace = onOpenTrace,
+            )
         }
     }
 }
@@ -1047,7 +1305,7 @@ private fun ToolCard(tool: Block.Tool, palette: DeckPalette, running: Boolean = 
                     // 结束但没拿到回执（断流、报错、被中断），别写成「完成」骗人
                     text = when {
                         !tool.done -> "运行中…"
-                        tool.result == null -> "已中断"
+                        tool.result == null -> "已中断，执行结果未知"
                         else -> "完成"
                     },
                     fontSize = 11.5.sp,
@@ -1284,56 +1542,149 @@ private fun ArtifactCard(block: Block.Artifact, baseUrl: String, palette: DeckPa
     }
 }
 
-/** 每條回复顶部：一键复制整条正文（贴纸/工具卡片不参与）。 */
+/** 主题色的「引用」小胶囊：引号图标 + 下拉箭头；点开消息操作菜单。 */
 @Composable
-private fun CopyWholeRow(message: UiMessage, palette: DeckPalette) {
+internal fun QuoteChip(
+    palette: DeckPalette,
+    enabled: Boolean,
+    onClick: () -> Unit,
+) {
+    val tint = if (enabled) palette.accent else palette.inkSoft.copy(alpha = 0.5f)
+    Surface(
+        onClick = onClick,
+        enabled = enabled,
+        color = if (enabled) palette.activeFill else palette.softFill,
+        shape = RoundedCornerShape(999.dp),
+        modifier = Modifier.heightIn(min = 28.dp),
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier.padding(start = 8.dp, end = 5.dp, top = 5.dp, bottom = 5.dp),
+        ) {
+            Icon(
+                Icons.Rounded.FormatQuote,
+                contentDescription = null,
+                modifier = Modifier.size(13.dp),
+                tint = tint,
+            )
+            Spacer(Modifier.width(3.dp))
+            Text(text = "引用", fontSize = 11.sp, color = tint)
+            Icon(
+                Icons.Rounded.KeyboardArrowDown,
+                contentDescription = "更多引用方式",
+                modifier = Modifier.size(14.dp),
+                tint = tint,
+            )
+        }
+    }
+}
+
+/**
+ * 助手气泡底部：主题色「引用」入口、复制整段、以及「本次带入了 N 条记忆」。
+ *
+ * 引用只在这条消息有可见正文（或已绑定消息编号）时出现；记忆提示只在
+ * 已绑定助手消息编号且 `memory_count > 0` 时出现，点击查看本轮带入的记忆来源。
+ */
+@Composable
+private fun MessageFooter(
+    message: UiMessage,
+    palette: DeckPalette,
+    segments: List<VisibleSegment>,
+    onOpenMessageMenu: (Long, Int) -> Unit,
+    onOpenTrace: (Long, Int) -> Unit,
+) {
     val clipboard = androidx.compose.ui.platform.LocalClipboardManager.current
     var copied by remember(message.id) { mutableStateOf(false) }
-    // 不能只按 id 记忆：流式消息第一次组合时 blocks 是空的，
-    // 记住空串之后就永远不显示「复制」了（刚生成完的消息没复制键就是这个原因）。
     val plain = remember(message.blocks) {
         message.blocks.filterIsInstance<Block.Text>()
             .joinToString("\n\n") { it.markdown }
             .trim()
     }
-    if (plain.isEmpty()) return
-    Row(
-        horizontalArrangement = Arrangement.Start,
+    val canQuote = segments.isNotEmpty()
+    val showQuote = canQuote || message.blocks.isNotEmpty()
+    val showMemory = message.memoryCount > 0 && message.memoryMessageId > 0L
+    if (!showQuote && plain.isEmpty() && !showMemory) return
+
+    Column(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(top = 2.dp),
+            .padding(top = 4.dp),
     ) {
-        Surface(
-            onClick = {
-                clipboard.setText(androidx.compose.ui.text.AnnotatedString(plain))
-                copied = true
-            },
-            color = Color.Transparent,
-            shape = RoundedCornerShape(6.dp),
-        ) {
+        if (showMemory || showQuote) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
-                modifier = Modifier.padding(horizontal = 4.dp, vertical = 2.dp),
+                modifier = Modifier.fillMaxWidth(),
             ) {
-                Icon(
-                    Icons.Rounded.ContentCopy,
-                    contentDescription = null,
-                    modifier = Modifier.size(12.dp),
-                    tint = if (copied) palette.accent else palette.inkSoft,
-                )
-                Spacer(Modifier.width(4.dp))
-                Text(
-                    text = if (copied) "已复制" else "复制",
-                    fontSize = 10.5.sp,
-                    color = if (copied) palette.accent else palette.inkSoft,
-                )
+                if (showQuote) {
+                    val lastSegment = segments.lastOrNull()?.segment ?: -1
+                    QuoteChip(
+                        palette = palette,
+                        enabled = canQuote,
+                        onClick = { onOpenMessageMenu(message.id, lastSegment) },
+                    )
+                }
+                if (plain.isNotEmpty()) {
+                    Spacer(Modifier.width(6.dp))
+                    Surface(
+                        onClick = {
+                            clipboard.setText(androidx.compose.ui.text.AnnotatedString(plain))
+                            copied = true
+                        },
+                        color = Color.Transparent,
+                        shape = RoundedCornerShape(6.dp),
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.padding(horizontal = 4.dp, vertical = 2.dp),
+                        ) {
+                            Icon(
+                                Icons.Rounded.ContentCopy,
+                                contentDescription = null,
+                                modifier = Modifier.size(12.dp),
+                                tint = if (copied) palette.accent else palette.inkSoft,
+                            )
+                            Spacer(Modifier.width(4.dp))
+                            Text(
+                                text = if (copied) "已复制" else "复制",
+                                fontSize = 10.5.sp,
+                                color = if (copied) palette.accent else palette.inkSoft,
+                            )
+                        }
+                    }
+                }
             }
         }
-        LaunchedEffect(copied) {
-            if (copied) {
-                kotlinx.coroutines.delay(1500)
-                copied = false
+        if (showMemory) {
+            Surface(
+                onClick = { onOpenTrace(message.memoryMessageId, message.memoryCount) },
+                color = Color.Transparent,
+                shape = RoundedCornerShape(6.dp),
+                modifier = Modifier.padding(top = 2.dp),
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.padding(horizontal = 4.dp, vertical = 3.dp),
+                ) {
+                    Icon(
+                        Icons.Rounded.Memory,
+                        contentDescription = null,
+                        modifier = Modifier.size(12.dp),
+                        tint = palette.accent,
+                    )
+                    Spacer(Modifier.width(4.dp))
+                    Text(
+                        text = "本次带入了 ${message.memoryCount} 条记忆",
+                        fontSize = 10.5.sp,
+                        color = palette.accent,
+                    )
+                }
             }
+        }
+    }
+    LaunchedEffect(copied) {
+        if (copied) {
+            kotlinx.coroutines.delay(1500)
+            copied = false
         }
     }
 }
@@ -1391,6 +1742,9 @@ private fun AskCard(
 ) {
     var custom by remember(block.question) { mutableStateOf("") }
     val answered = block.chosen != null
+    // 只有「最新历史最后一条仍是该问题且会话空闲」时会话里才把 interactive 置真；
+    // 旧页/旧问题只展示文字和选项，点不动，也不显示自定义输入。
+    val clickable = block.interactive && !answered
 
     Surface(
         color = palette.softFill,
@@ -1413,8 +1767,8 @@ private fun AskCard(
             block.options.forEach { option ->
                 val picked = answered && block.chosen == option
                 Surface(
-                    onClick = { if (!answered) onPick(option) },
-                    enabled = !answered,
+                    onClick = { if (clickable) onPick(option) },
+                    enabled = clickable,
                     shape = RoundedCornerShape(10.dp),
                     color = if (picked) palette.activeFill else palette.bubble,
                     border = BorderStroke(1.dp, if (picked) palette.accent else palette.line),
@@ -1425,13 +1779,13 @@ private fun AskCard(
                     Text(
                         text = option,
                         fontSize = 13.sp,
-                        color = palette.accent,
+                        color = if (block.interactive) palette.accent else palette.inkSoft,
                         modifier = Modifier.padding(horizontal = 10.dp, vertical = 9.dp),
                     )
                 }
             }
 
-            if (block.allowCustom && !answered) {
+            if (block.allowCustom && clickable) {
                 Spacer(Modifier.height(8.dp))
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     OutlinedTextField(

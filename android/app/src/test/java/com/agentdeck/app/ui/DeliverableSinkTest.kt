@@ -74,12 +74,12 @@ class DeliverableSinkTest {
         assertTrue((blocks.single() as Block.Text).markdown.contains("[[artifact:"))
     }
 
-    /** 连续多条 assistant（工具拆条）合并后，卡片仍然只能在最底部。 */
+    /** 连续多条 assistant（工具拆条，同一 turn_id）合并后，卡片仍然只能在最底部。 */
     @Test
     fun historyMergedBubblesStillSink() {
         val items = listOf(
-            HistoryItem("assistant", "先画一张\n[[artifact:aaaaaaaaaaaaaaaa|图|deliverable]]", 1),
-            HistoryItem("assistant", "四、分析类属性、操作与关系\n表格……", 2),
+            HistoryItem("assistant", "先画一张\n[[artifact:aaaaaaaaaaaaaaaa|图|deliverable]]", 1, turnId = "t1", segment = 0),
+            HistoryItem("assistant", "四、分析类属性、操作与关系\n表格……", 2, turnId = "t1", segment = 1),
         )
         val blocks = HistoryParser.toMessages(items) { _, _ -> "" }.single().blocks
         assertTrue(blocks.last() is Block.Artifact)
@@ -128,14 +128,14 @@ class DeliverableSinkTest {
         assertSame(msg, sinkDeliverableCards(msg))
     }
 
-    /** 翻页时两页交界处合并：前一页末尾的卡片要重新沉到合并后的底部。 */
+    /** 翻页时两页交界处合并（同一轮 turn_id）：前一页末尾的卡片要重新沉到合并后的底部。 */
     @Test
     fun prependOlderReSinksMergedBubble() {
         val older = listOf(
-            UiMessage(id = 1, role = Role.ASSISTANT, blocks = listOf(text("上一段"), art("aaaa"))),
+            UiMessage(id = 1, role = Role.ASSISTANT, turnId = "t1", blocks = listOf(text("上一段"), art("aaaa"))),
         )
         val existing = listOf(
-            UiMessage(id = 2, role = Role.ASSISTANT, blocks = listOf(text("下一段"))),
+            UiMessage(id = 2, role = Role.ASSISTANT, turnId = "t1", blocks = listOf(text("下一段"))),
         )
         val merged = HistoryParser.prependOlder(older, existing)
         assertEquals(1, merged.size)

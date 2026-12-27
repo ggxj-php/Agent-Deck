@@ -33,14 +33,25 @@ import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Description
+import androidx.compose.material.icons.rounded.Edit
+import androidx.compose.material.icons.rounded.ExpandLess
+import androidx.compose.material.icons.rounded.ExpandMore
+import androidx.compose.material.icons.rounded.FormatQuote
 import androidx.compose.material.icons.rounded.Image
+import androidx.compose.material.icons.rounded.Schedule
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -66,6 +77,11 @@ import com.agentdeck.app.DeckApp
 import com.agentdeck.app.data.DeckException
 import com.agentdeck.app.data.Persona
 import com.agentdeck.app.data.UploadedFile
+import com.agentdeck.app.data.QueueItem
+import com.agentdeck.app.data.QueueSnapshot
+import com.agentdeck.app.ui.ComposerAction
+import com.agentdeck.app.ui.QuoteDraft
+import com.agentdeck.app.ui.composerButton
 import com.agentdeck.app.ui.theme.DeckPalette
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -86,10 +102,28 @@ private const val MAX_FILE_BYTES = 20L * 1024 * 1024
 @Composable
 fun Composer(
     busy: Boolean,
+    turnReady: Boolean,
+    stopping: Boolean,
+    locked: Boolean,
     persona: Persona,
     palette: DeckPalette,
+    quote: QuoteDraft?,
+    queue: QueueSnapshot,
+    queueLoaded: Boolean,
+    queueNotice: String?,
+    queueWriting: Boolean,
+    draftClearToken: Int,
+    draftRestoreToken: Int,
+    draftRestoreText: String,
+    onDraftChanged: (String) -> Unit,
     onSend: (String, List<String>, List<UploadedFile>) -> Unit,
     onStop: () -> Unit,
+    onInterject: (String) -> Unit,
+    onEnqueue: (String) -> Unit,
+    onClearQuote: () -> Unit,
+    onEditQueue: (Long, Long, String) -> Unit,
+    onDeleteQueue: (Long, Long) -> Unit,
+    onResumeQueue: () -> Unit,
 ) {
     var text by rememberSaveable { mutableStateOf("") }
     // 外层按 currentSessionId 用 key() 重建本组件，切换会话时草稿状态整体销毁；
@@ -103,8 +137,34 @@ fun Composer(
     var uploading by remember { mutableStateOf(false) }
     var fileError by remember { mutableStateOf<String?>(null) }
     var menuOpen by remember { mutableStateOf(false) }
+    var editingQueue by remember { mutableStateOf<QueueItem?>(null) }
+    var seenClear by remember { mutableStateOf(draftClearToken) }
+    var seenRestore by remember { mutableStateOf(draftRestoreToken) }
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
+
+    // 补充/入队确认后服务端清空草稿：Composer 按令牌清除输入区文字、图片和附件
+    LaunchedEffect(draftClearToken) {
+        if (draftClearToken == seenClear) return@LaunchedEffect
+        seenClear = draftClearToken
+        if (text.isNotEmpty() || images.isNotEmpty() || files.isNotEmpty()) {
+            text = ""
+            images = emptyList()
+            files = emptyList()
+            fileError = null
+            draftVersion++
+            onDraftChanged("")
+        }
+    }
+    // 普通发送在拿到响应头前被拒：把原草稿还给输入区
+    LaunchedEffect(draftRestoreToken) {
+        if (draftRestoreToken == seenRestore) return@LaunchedEffect
+        seenRestore = draftRestoreToken
+        if (draftRestoreText.isNotEmpty() && text.isBlank()) {
+            text = draftRestoreText.take(8000)
+            onDraftChanged(text)
+        }
+    }
 
     val imagePicker = rememberLauncherForActivityResult(ActivityResultContracts.GetMultipleContents()) { uris ->
         if (uris.isNullOrEmpty()) return@rememberLauncherForActivityResult
@@ -171,6 +231,15 @@ fun Composer(
     }
 
     val canSend = !busy && !preparing && !uploading && (text.isNotBlank() || images.isNotEmpty() || files.isNotEmpty())
+    val btn = composerButton(
+        busy = busy,
+        turnReady = turnReady,
+        stopping = stopping,
+        locked = locked,
+        textBlank = text.isBlank(),
+        canSend = canSend,
+    )
+    val canEnqueue = busy && turnReady && !stopping && !locked && !queueWriting && text.isNotBlank()
     val placeholder = persona.placeholder.ifBlank { "和${persona.name}说点什么…" }
 
     Column(
@@ -184,6 +253,103 @@ fun Composer(
                 .height(1.dp)
                 .background(palette.line),
         )
+
+        // 待发送队列（输入框上方，可折叠/编辑/撤回/核对后恢复）
+        if (queueLoaded && (queue.items.isNotEmpty() || queue.paused || queue.running || queueNotice != null)) {
+            QueuePanel(
+                queue = queue,
+                notice = queueNotice,
+                writing = queueWriting,
+                palette = palette,
+                onEdit = { editingQueue = it },
+                onDelete = { onDeleteQueue(it.id, it.version) },
+                onResume = onResumeQueue,
+            )
+        }
+
+        // 输入区上方的引用预览（可取消）
+        if (quote != null) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(start = 12.dp, end = 4.dp, top = 8.dp),
+            ) {
+                Icon(
+                    Icons.Rounded.FormatQuote,
+                    contentDescription = null,
+                    modifier = Modifier.size(16.dp),
+                    tint = palette.accent,
+                )
+                Spacer(Modifier.width(6.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "引用${quote.speaker}" + if (quote.messageId > 0L) "" else "（生成中）",
+                        fontSize = 11.sp,
+                        color = palette.accent,
+                    )
+                    Text(
+                        text = quote.quote,
+                        fontSize = 12.sp,
+                        lineHeight = 17.sp,
+                        color = palette.inkSoft,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                IconButton(onClick = onClearQuote, modifier = Modifier.size(36.dp)) {
+                    Icon(
+                        Icons.Rounded.Close,
+                        contentDescription = "取消引用",
+                        modifier = Modifier.size(16.dp),
+                        tint = palette.inkSoft,
+                    )
+                }
+            }
+        }
+
+        // 生成中且有非空文字：给出「稍后发送」入口；首条入队前就提示会自动发出并消耗额度
+        if (busy && text.isNotBlank()) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(start = 14.dp, end = 12.dp, top = 6.dp),
+            ) {
+                Text(
+                    text = "离开页面后仍会自动发送并消耗额度",
+                    fontSize = 11.sp,
+                    color = palette.inkSoft,
+                    modifier = Modifier.weight(1f),
+                )
+                Spacer(Modifier.width(8.dp))
+                Surface(
+                    onClick = { if (canEnqueue) onEnqueue(text.trim()) },
+                    enabled = canEnqueue,
+                    shape = RoundedCornerShape(999.dp),
+                    color = palette.softFill,
+                    border = BorderStroke(1.dp, palette.line),
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                    ) {
+                        Icon(
+                            Icons.Rounded.Schedule,
+                            contentDescription = null,
+                            modifier = Modifier.size(14.dp),
+                            tint = if (canEnqueue) palette.accent else palette.inkSoft.copy(alpha = 0.5f),
+                        )
+                        Spacer(Modifier.width(4.dp))
+                        Text(
+                            text = "稍后发送",
+                            fontSize = 11.5.sp,
+                            color = if (canEnqueue) palette.accent else palette.inkSoft.copy(alpha = 0.5f),
+                        )
+                    }
+                }
+            }
+        }
 
         // 只有错误、没有附件时也要把错误提示显示出来（比如选了超 20MB 的文件）
         if (images.isNotEmpty() || preparing || files.isNotEmpty() || uploading || fileError != null) {
@@ -339,7 +505,7 @@ fun Composer(
             Box {
                 Surface(
                     onClick = { menuOpen = true },
-                    enabled = !busy,
+                    enabled = !busy && !btn.readOnly,
                     shape = CircleShape,
                     color = palette.softFill,
                     border = BorderStroke(1.dp, palette.line),
@@ -412,8 +578,12 @@ fun Composer(
                     }
                     BasicTextField(
                         value = text,
-                        onValueChange = { text = it.take(8000) },
-                        enabled = !busy,
+                        onValueChange = { new ->
+                            val clipped = new.take(8000)
+                            text = clipped
+                            onDraftChanged(clipped)
+                        },
+                        enabled = !btn.readOnly,
                         textStyle = TextStyle(
                             fontSize = 16.sp,
                             lineHeight = 24.sp,
@@ -429,21 +599,30 @@ fun Composer(
 
             Spacer(Modifier.width(8.dp))
 
+            val primaryEnabled = when (btn.action) {
+                ComposerAction.SEND -> canSend
+                ComposerAction.STOP, ComposerAction.INTERJECT -> btn.enabled
+                ComposerAction.STOPPING -> false
+            }
             Surface(
                 onClick = {
-                    if (busy) {
-                        onStop()
-                    } else if (canSend) {
-                        onSend(text.trim(), images, files)
-                        text = ""
-                        images = emptyList()
-                        files = emptyList()
-                        fileError = null
-                        // 草稿已发出：让还在半路的读图/上传结果作废
-                        draftVersion++
+                    when (btn.action) {
+                        ComposerAction.SEND -> if (canSend) {
+                            onSend(text.trim(), images, files)
+                            text = ""
+                            onDraftChanged("")
+                            images = emptyList()
+                            files = emptyList()
+                            fileError = null
+                            // 草稿已发出：让还在半路的读图/上传结果作废
+                            draftVersion++
+                        }
+                        ComposerAction.STOP -> if (btn.enabled) onStop()
+                        ComposerAction.INTERJECT -> if (btn.enabled) onInterject(text.trim())
+                        ComposerAction.STOPPING -> Unit
                     }
                 },
-                enabled = busy || canSend,
+                enabled = primaryEnabled,
                 shape = RoundedCornerShape(22.dp),
                 color = Color.Transparent,
                 modifier = Modifier
@@ -459,7 +638,7 @@ fun Composer(
                     modifier = Modifier.padding(horizontal = 18.dp),
                 ) {
                     Text(
-                        text = if (busy) "停止" else "发送",
+                        text = btn.label,
                         fontSize = 15.sp,
                         color = Color.White,
                     )
@@ -467,6 +646,213 @@ fun Composer(
             }
         }
     }
+
+    editingQueue?.let { item ->
+        QueueEditDialog(
+            item = item,
+            palette = palette,
+            onDismiss = { editingQueue = null },
+            onConfirm = { value ->
+                editingQueue = null
+                onEditQueue(item.id, item.version, value)
+            },
+        )
+    }
+}
+
+/** 输入框上方的待发送队列：可折叠、编辑正文、撤回；暂停且无运行轮次时可按队首恢复。 */
+@Composable
+private fun QueuePanel(
+    queue: QueueSnapshot,
+    notice: String?,
+    writing: Boolean,
+    palette: DeckPalette,
+    onEdit: (QueueItem) -> Unit,
+    onDelete: (QueueItem) -> Unit,
+    onResume: () -> Unit,
+) {
+    var open by rememberSaveable { mutableStateOf(true) }
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(start = 12.dp, end = 12.dp, top = 8.dp)
+            .background(palette.softFill, RoundedCornerShape(12.dp))
+            .padding(horizontal = 10.dp, vertical = 6.dp),
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier
+                .fillMaxWidth()
+                .clickable { open = !open }
+                .padding(vertical = 3.dp),
+        ) {
+            Icon(
+                Icons.Rounded.Schedule,
+                contentDescription = null,
+                modifier = Modifier.size(14.dp),
+                tint = palette.accent,
+            )
+            Spacer(Modifier.width(5.dp))
+            Text(
+                text = "稍后发送" + if (queue.items.isNotEmpty()) " · ${queue.items.size} 条" else "",
+                fontSize = 12.sp,
+                color = palette.ink,
+                modifier = Modifier.weight(1f),
+            )
+            if (queue.running) {
+                Text("发送中", fontSize = 11.sp, color = palette.accent)
+                Spacer(Modifier.width(6.dp))
+            }
+            if (queue.paused) {
+                Text("已暂停", fontSize = 11.sp, color = palette.inkSoft)
+                Spacer(Modifier.width(4.dp))
+            }
+            Icon(
+                imageVector = if (open) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                contentDescription = if (open) "收起待发送" else "展开待发送",
+                modifier = Modifier.size(16.dp),
+                tint = palette.inkSoft,
+            )
+        }
+        if (open) {
+            if (queue.paused && queue.reason.isNotBlank()) {
+                Text(
+                    text = "暂停原因：${queue.reason}",
+                    fontSize = 11.sp,
+                    color = palette.inkSoft,
+                    modifier = Modifier.padding(top = 2.dp),
+                )
+            }
+            if (queue.running && queue.paused) {
+                Text(
+                    text = "当前仍在发送上一轮，稍后按暂停原因核对",
+                    fontSize = 11.sp,
+                    color = palette.inkSoft,
+                    modifier = Modifier.padding(top = 2.dp),
+                )
+            }
+            queue.items.forEachIndexed { index, item ->
+                Row(
+                    verticalAlignment = Alignment.Top,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 6.dp),
+                ) {
+                    Text(
+                        text = "${index + 1}.",
+                        fontSize = 12.sp,
+                        color = palette.inkSoft,
+                        modifier = Modifier.padding(top = 1.dp),
+                    )
+                    Spacer(Modifier.width(4.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = item.message,
+                            fontSize = 12.5.sp,
+                            lineHeight = 18.sp,
+                            color = palette.ink,
+                            maxLines = 3,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        val q = item.quote?.trim().orEmpty()
+                        if (q.isNotEmpty()) {
+                            Text(
+                                text = "引用：" + q.take(60),
+                                fontSize = 11.sp,
+                                color = palette.accent,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                    if (!queue.running || index > 0) {
+                        IconButton(
+                            onClick = { onEdit(item) },
+                            enabled = !writing,
+                            modifier = Modifier.size(32.dp),
+                        ) {
+                            Icon(
+                                Icons.Rounded.Edit,
+                                contentDescription = "编辑待发消息",
+                                modifier = Modifier.size(15.dp),
+                                tint = palette.inkSoft,
+                            )
+                        }
+                    }
+                    IconButton(
+                        onClick = { onDelete(item) },
+                        enabled = !writing,
+                        modifier = Modifier.size(32.dp),
+                    ) {
+                        Icon(
+                            Icons.Rounded.DeleteOutline,
+                            contentDescription = "撤回待发消息",
+                            modifier = Modifier.size(15.dp),
+                            tint = palette.inkSoft,
+                        )
+                    }
+                }
+            }
+            if (queue.paused && !queue.running && queue.items.isNotEmpty()) {
+                Surface(
+                    onClick = onResume,
+                    enabled = !writing,
+                    shape = RoundedCornerShape(9.dp),
+                    color = palette.activeFill,
+                    border = BorderStroke(1.dp, palette.accent.copy(alpha = 0.5f)),
+                    modifier = Modifier.padding(top = 8.dp),
+                ) {
+                    Text(
+                        text = "核对后恢复队首",
+                        fontSize = 12.sp,
+                        color = palette.accent,
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                    )
+                }
+            }
+            notice?.let { text ->
+                Text(
+                    text = text,
+                    fontSize = 11.5.sp,
+                    color = androidx.compose.material3.MaterialTheme.colorScheme.error,
+                    modifier = Modifier.padding(top = 6.dp),
+                )
+            }
+        }
+    }
+}
+
+/** 编辑待发正文的弹窗（带用户核对过的版本号，冲突由 ViewModel 刷新后重新核对）。 */
+@Composable
+fun QueueEditDialog(
+    item: QueueItem,
+    palette: DeckPalette,
+    onDismiss: () -> Unit,
+    onConfirm: (String) -> Unit,
+) {
+    var value by remember(item.id, item.version) { mutableStateOf(item.message) }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = palette.bubble,
+        title = { Text("编辑待发消息", fontSize = 16.sp, color = palette.ink) },
+        text = {
+            OutlinedTextField(
+                value = value,
+                onValueChange = { value = it },
+                textStyle = TextStyle(fontSize = 14.sp, color = palette.ink),
+                modifier = Modifier.fillMaxWidth().heightIn(min = 96.dp, max = 200.dp),
+            )
+        },
+        confirmButton = {
+            TextButton(
+                onClick = { onConfirm(value.trim()) },
+                enabled = value.isNotBlank(),
+            ) { Text("保存", color = palette.accent) }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("取消", color = palette.inkSoft) }
+        },
+    )
 }
 
 @Composable
