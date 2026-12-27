@@ -77,9 +77,9 @@ def test_capacity_and_stop(pool):
         assert c.execute("SELECT count(*) FROM fish_runs").fetchone()[0] == 0
 
 
-def test_denied_tools_and_recording(pool):
+def test_inherit_only_parent_tools_and_no_recursion(pool):
     def tool(messages, tools, *a, **kw):
-        assert [t["function"]["name"] for t in tools] == ["list_files"]
+        assert [t["function"]["name"] for t in tools] == ["list_files", "write_file"]
         if len(messages) == 2:
             yield (
                 "message",
@@ -88,7 +88,15 @@ def test_denied_tools_and_recording(pool):
                     "content": "",
                     "tool_calls": [
                         {"id": str(i), "function": {"name": n, "arguments": "{}"}}
-                        for i, n in enumerate(["delegate_fish", "write_file", "list_files"])
+                        for i, n in enumerate(
+                            [
+                                "delegate_fish",
+                                "delete_file",
+                                "write_file",
+                                "write_file",
+                                "list_files",
+                            ]
+                        )
                     ],
                 },
             )
@@ -100,8 +108,104 @@ def test_denied_tools_and_recording(pool):
     pool.setattr(s, "invoke", lambda name, *a: calls.append(name) or "文件目录")
     specs = [{"function": {"name": n}} for n in ["list_files", "delegate_fish", "write_file"]]
     assert "结论" in run(*batch(1), specs)
-    assert calls == ["list_files"] and "文件目录" in str(s.history(1, "1a"))
+    assert calls == ["write_file", "list_files"] and "文件目录" in str(s.history(1, "1a"))
     assert not s.history(1, "1b")
+
+
+def scripted(pool, calls):
+    seen = []
+
+    def stream(messages, tools, **kwargs):
+        seen.append((messages.copy(), [t["function"]["name"] for t in tools or []]))
+        if len(seen) == 1:
+            yield (
+                "message",
+                {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [
+                        {"id": str(i), "function": {"name": name, "arguments": json.dumps(args)}}
+                        for i, (name, args) in enumerate(calls)
+                    ],
+                },
+            )
+        else:
+            yield from reply(messages)
+
+    pool.setattr(s.llm, "stream_chat", stream)
+    pool.setattr(s.settings, "tool_groups", lambda: None)
+    return seen
+
+
+def test_real_image_after_all_receipts_and_session_write(pool, tmp_path):
+    from PIL import Image
+    from deck import sandbox, tools
+    from pathlib import Path
+
+    pool.setattr(sandbox, "WORKSPACE", str(tmp_path))
+    pool.setattr(s.settings, "chat_supports_image", lambda: True)
+    root = Path(sandbox.user_workspace(1, session_id="1a"))
+    Image.new("RGB", (10, 20), "red").save(root / "test.png")
+    calls = [
+        ("read_img", {"path": "test.png"}),
+        ("write_file", {"path": "out", "content": "ok"}),
+        ("ultra_search", {"query": "private"}),
+        ("web_search", {"keyword": "private"}),
+    ]
+    seen = scripted(pool, calls)
+    leaks = []
+    for name in ("ultra_search", "web_search"):
+        pool.setitem(tools.TOOL_MAP, name, lambda **kw: leaks.append(kw))
+    assert "结论" in run(*batch(1), tools.TOOLS)
+    assert set(seen[0][1]) == set(tools.TOOL_MAP)
+    assert (root / "out").read_text() == "ok"
+    assert not (Path(sandbox.user_workspace(1, session_id="1b")) / "out").exists()
+    messages, names = seen[1]
+    assert [m["role"] for m in messages[3:]] == ["tool"] * 4 + ["user"]
+    assert messages[-1]["content"][1]["image_url"]["url"].startswith("data:image/")
+    assert not leaks and "ultra_search" not in names and "web_search" not in names
+    assert "base64" not in str(s.history(1, "1a"))
+
+
+def test_child_ui_and_memory_use_parent_protocol(pool):
+    import test_memory_flow as flow
+    from deck import memory, tools
+
+    flow.env.__wrapped__(pool)
+    school, raw = batch(1)
+    quote = "我喜欢海边散步"
+    saved = []
+    pool.setattr(memory, "recall", lambda *a: (7, []))
+    pool.setattr(memory, "remember", lambda *a: saved.append(a) or True)
+    agent, _, _ = flow._agent(
+        pool,
+        [
+            {"role": "assistant", "content": "", "tool_calls": [flow._tool(s.NAME, raw)]},
+            {"role": "assistant", "content": "完成"},
+        ],
+        specs=tools.TOOLS,
+        session_id="1a",
+        memory_source=quote,
+    )
+    agent.school = school
+    pool.setitem(
+        tools.TOOL_MAP, "render_html", lambda **kw: json.dumps({"artifact_id": "a1", "title": "图"})
+    )
+    scripted(
+        pool,
+        [
+            ("render_html", {}),
+            ("remember_fact", {"quote": quote}),
+            ("ask_user", {"question": "选哪个？", "options": ["一", "二"]}),
+        ],
+    )
+    events = list(agent.ask_stream("派小鱼"))
+    assert saved == [(1, 7, quote, quote)]
+    assert any(e["type"] == "artifact" and e["id"] == "a1" for e in events)
+    assert events[-2]["type"] == "await_user" and events[-2]["question"] == "选哪个？"
+    assert events[-1]["awaiting"]
+    assert quote not in str(events) + str(s.history(1, "1a"))
+    assert len([m for m in agent.messages if m["role"] == "tool"]) == 1
 
 
 def test_bad_args_and_turn_cap(pool):

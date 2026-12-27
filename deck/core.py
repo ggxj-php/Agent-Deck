@@ -1836,6 +1836,7 @@ class DeckAgent:
                 # - 局部熔断后其它工具继续计预算，跨线升级成整轮停。
                 runnable = []
                 budget_stopped = False
+                fish_effects = []
                 for plan in todo:
                     name = plan["name"]
                     if budget_stopped or fuse.is_blocked(name):
@@ -1862,9 +1863,28 @@ class DeckAgent:
                             turn_metrics.tool_started(name)
                             yield {'type':'shoal', 'batch':school.batch, 'session_id':self.session_id}
                             try:
-                                plan['result'] = school.run(plan['_fish_args'], specs)
+                                plan["result"] = school.run(plan["_fish_args"], specs)
+                                # 复用主轮记忆校验和 UI 事件，不能伪造主模型工具回执或重跑工具。
+                                for effect, params, output in school.effects:
+                                    raw = json.dumps(params, ensure_ascii=False)
+                                    item = {
+                                        "name": effect,
+                                        "result": output,
+                                        "args": {},
+                                        "arguments": "{}",
+                                        "call": {},
+                                        "_fish_effect": True,
+                                    }
+                                    if effect == MEMORY_TOOL:
+                                        item.update(
+                                            _memory_tool=True, _memory_quote=_memory_quote(raw)
+                                        )
+                                    elif effect in ("send_sticker", "ask_user"):
+                                        item.update(args=params, arguments=raw)
+                                    fish_effects.append(item)
+                                school.effects.clear()
                             except Exception:
-                                plan['result'] = '协作暂不可用，请自行完成。'
+                                plan["result"] = "协作暂不可用，请自行完成。"
                             yield {'type':'shoal', 'batch':school.batch, 'session_id':self.session_id, 'finished':True}
                         continue
                     if name == MEMORY_TOOL:
@@ -1907,7 +1927,7 @@ class DeckAgent:
 
                 # 自动记忆保存：串行、在熔断/预算计数之后处理；版本号在事务里复核，
                 # 期间被关闭、清空、编辑都不会把旧轮次写回去。任何异常只降级不回显。
-                for plan in plans:
+                for plan in plans + fish_effects:
                     if not plan.get("_memory_tool") or plan.get("blocked"):
                         continue
                     plan["args"] = {}
@@ -2041,10 +2061,12 @@ class DeckAgent:
 
                 # 按原顺序回填：产物卡片 / 表情包事件 / tool 消息
                 direct_images = []
-                for plan in plans:
+                for plan in plans + fish_effects:
                     name = plan["name"]
                     args, result = plan["args"], plan["result"]
                     call = plan["call"]
+                    if plan.get('_fish_effect'):
+                        yield {'type':'tool_start', 'name':name, 'arguments':'{}'}
 
                     # 画图的产物要在前端插一张卡片，所以除了回执再单独发个事件
                     if name in ("render_html", "draw_diagram"):
@@ -2169,6 +2191,8 @@ class DeckAgent:
                                 }
                         except Exception:  # noqa: BLE001
                             pass
+                    if plan.get('_fish_effect'):
+                        continue
                     direct_image = (
                         docs_tool.consume_image_result(result) if name == "read_img" else None
                     )
@@ -2220,7 +2244,7 @@ class DeckAgent:
                 # ask_user：工具已经执行过（回执是「已弹给用户」），这里把选择框事件发出去，
                 # 然后**结束这一轮**。用户点完选项，前端会发一条「我选择：xxx」的新消息，
                 # 模型看到后接着干——不需要在服务端保存半截状态。
-                ask_plan = next((p for p in plans if p["name"] == "ask_user"), None)
+                ask_plan = next((p for p in plans + fish_effects if p["name"] == "ask_user"), None)
                 if ask_plan is not None:
                     try:
                         payload = json.loads(ask_plan.get("arguments") or "{}")
