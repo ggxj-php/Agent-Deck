@@ -1081,6 +1081,13 @@ def session_messages(session_id: str, request: Request, limit: int = 0,
     if not sess:
         raise HTTPException(status_code=404, detail="会话不存在")
     messages = store.load_messages(session_id, with_ids=True)
+    if (messages and messages[-1].get('role') == 'assistant' and user.get('is_admin')
+            and str(messages[-1].get('content')).startswith('待审批，尚未执行：')
+            and (token := request.cookies.get(auth.COOKIE_NAME))):
+        access = fishops.Access(user['id'],session_id,auth._token_hash(token),lambda:False)
+        card = access.restore(messages[-1]['content'])
+        if card:
+            messages[-1] = {**messages[-1], '_await_user':card}
     usage = None
     if with_context:
         full = [{"role": "system", "content": settings.system_prompt()}] + messages
@@ -1597,7 +1604,7 @@ def _start_chat(req: ChatRequest, user: dict, interactive: bool):
                         # 记录生成器 finally 追加原始草稿之前的位置。
                         interrupted_at = len(agent.messages) - 1
                         break
-                    private_ops = bool(etype == 'content' and event.pop('_ops_private', False))
+                    private_ops = bool(etype in ('content','await_user') and event.pop('_ops_private', False))
                     if etype == 'content' and not private_ops:
                         if partial_at is None:
                             partial_at = len(agent.messages) - 1
@@ -1638,7 +1645,8 @@ def _start_chat(req: ChatRequest, user: dict, interactive: bool):
                         awaiting = awaiting or bool(event.get('awaiting'))
                     elif etype == 'await_user':
                         awaiting = True
-                        question = {key: event.get(key) for key in ('question', 'options', 'allow_custom')}
+                        if not private_ops:
+                            question = {key: event.get(key) for key in ('question', 'options', 'allow_custom')}
                     elif etype in ("error", "cut"):
                         needs_resume = True
                         _save_checkpoint(req.session_id, cp)

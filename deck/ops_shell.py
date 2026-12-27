@@ -7,6 +7,9 @@ import subprocess
 import tempfile
 import threading
 import time
+from pathlib import Path
+
+from . import ops_snapshot
 
 _ENV = {"PATH": "/usr/bin:/bin", "LC_ALL": "C.UTF-8", "SYSTEMD_PAGER": "cat"}
 _slots = threading.BoundedSemaphore(2)
@@ -135,11 +138,23 @@ def run(command, timeout, cancelled):
         raise RuntimeError("busy")
     try:
         unit = "fishops-" + secrets.token_hex(8) + ".service"
-        start = time.monotonic()
-        with tempfile.TemporaryDirectory(dir="/run", prefix="fishops-") as root:
-            os.chmod(root, 0o755)
+        with tempfile.TemporaryDirectory(dir="/run", prefix="fishops-") as private:
+            root = Path(private) / "root"
+            root.mkdir()
+            root.chmod(0o755)
+            # Ubuntu 的 /usr/bin/awk 指向 /etc/alternatives；只在空根中补这一条链接。
+            for binary in ("/usr/bin/mawk", "/usr/bin/gawk"):
+                if Path(binary).is_file():
+                    (root / "etc").mkdir()
+                    (root / "etc").chmod(0o755)
+                    (root / "etc/alternatives").mkdir()
+                    (root / "etc/alternatives").chmod(0o755)
+                    (root / "etc/alternatives/awk").symlink_to(binary)
+                    break
+            ops_snapshot.populate(root)
             if cancelled():
                 raise RuntimeError("cancelled")
+            start = time.monotonic()
             with subprocess.Popen(
                 _argv(unit, root, timeout),
                 stdin=subprocess.PIPE,

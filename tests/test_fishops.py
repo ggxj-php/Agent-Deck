@@ -339,10 +339,91 @@ def test_proposal_and_shell_receipt_stay_out_of_model_history(ops, monkeypatch):
     events = list(agent.ask_stream("运行命令"))
     assert "private-command" in str(events) and "private-command" not in str(agent.messages)
     monkeypatch.setattr(f.ops_shell, "run", lambda *a: {"stdout": "private-output", "exit_code": 0})
-    agent, _, _ = flow._agent(monkeypatch, [], session_id="1a", memory_source=ops.confirmation)
+    card = next(e for e in events if e["type"] == "await_user")
+    assert not card["allow_custom"] and "private-command" in card["question"]
+    assert events[-1]["awaiting"]
+    answer = "我选择：" + card["options"][0]
+    agent, llm, _ = flow._agent(
+        monkeypatch,
+        [{"role": "assistant", "content": "已分析完成"}],
+        session_id="1a",
+        memory_source=answer,
+    )
     agent.fishops = f.Access(1, "1a", ops.token_hash, lambda: False)
-    assert "private-output" in str(list(agent.ask_stream(ops.confirmation)))
-    assert "private-output" not in str(agent.messages)
+    result = list(agent.ask_stream(answer))
+    assert "已分析完成" in str(result) and "private-output" in str(llm.calls[0]["messages"])
+    assert not flow._tool_names(llm)
+    assert "private-command" in str(llm.calls[0]["messages"])
+    assert "private-output" not in str(agent.messages) and "private-command" not in str(
+        agent.messages
+    )
+
+
+def test_card_restore_cancel_and_session_binding(ops):
+    from deck import fishops as f
+
+    ops.invoke("admin_bash", '{"command":"echo hidden-arg"}')
+    marker = ops.marker()
+    assert "hidden-arg" not in marker
+    assert not f.Access(1, "1b", ops.token_hash, lambda: False).restore(marker)
+    card = ops.restore(marker)
+    assert "hidden-arg" in card["question"] and len(card["options"]) == 2
+    assert "取消" in ops.respond("我选择：" + card["options"][1])
+    assert not ops.restore(marker)
+    assert "拒绝" in ops.respond("我选择：" + card["options"][0])
+
+
+def test_reload_history_recovers_only_current_admin_card(ops):
+    from deck import store
+    from deck.web import app as web
+
+    ops.invoke("admin_bash", '{"command":"echo only-on-card"}')
+    store.save_messages(
+        "1a",
+        [{"role": "user", "content": "看下系统"}, {"role": "assistant", "content": ops.marker()}],
+        False,
+    )
+    request = SimpleNamespace(
+        state=SimpleNamespace(user={"id": 1, "is_admin": 1}), cookies={auth.COOKIE_NAME: "1"}
+    )
+    item = web.session_messages("1a", request, with_context=False)["history"][-1]
+    assert "only-on-card" in item["await_user"]["question"]
+    assert "only-on-card" not in str(store.load_messages("1a", for_model=True))
+    request.cookies[auth.COOKIE_NAME] = "another-login"
+    assert (
+        "await_user" not in web.session_messages("1a", request, with_context=False)["history"][-1]
+    )
+
+
+def test_snapshot_redacts_raw_logs_and_distinguishes_missing_files(monkeypatch, tmp_path):
+    from deck import ops_snapshot as s
+
+    monkeypatch.setattr(s, "NGINX", tmp_path)
+    (tmp_path / "access.log").write_text(
+        '198.51.100.4 - - [26/Dec/2026:15:30:00 +0800] "GET /.env?key=secret HTTP/1.1" 404 42 "-" "zgrab"\n198.51.100.4 - - [26/Dec/2026:15:30:01 +0800] "GET /private/secret HTTP/1.1" 200 44 "-" "secret"\n'
+    )
+    monkeypatch.setattr(
+        s,
+        "_host",
+        lambda name: (
+            {"matched_sample": [{"events": ["timeout"], "priority": 4, "time": 1}]}
+            if name == "logs.search"
+            else []
+        ),
+    )
+    dest = tmp_path / "root"
+    dest.mkdir()
+    s.populate(dest)
+    access = (dest / "var/log/nginx/access.log").read_text()
+    assert (
+        "198.51.100" not in access
+        and "secret" not in access
+        and ".env" in access
+        and "404" in access
+    )
+    assert "timeout" in (dest / "var/log/taffy-agent.log").read_text()
+    assert not (dest / "var/log/nginx/error.log").exists()
+    assert "unavailable" in (dest / "ops/status.json").read_text()
 
 
 def test_describe_examples_are_complete(ops):
