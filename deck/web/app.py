@@ -41,6 +41,7 @@ from .. import (
     conversation,
     db,
     email_auth,
+    fishops,
     git_approval,
     mail_queue,
     memory_growth,
@@ -1420,7 +1421,18 @@ def _interactive(request: Request):
 @app.post("/api/chat")
 def chat(req: ChatRequest, request: Request):
     """同一会话统一调度，HTTP 连接只负责订阅这轮回复。"""
-    turn = chat_queue.start(req, _user_of(request), _interactive(request))
+    user = _user_of(request)
+    # 只给当前直接认证的聊天绑定凭据摘要。队列、请求体、会话历史均不能授予权限。
+    if user.get('is_admin') and (token := request.cookies.get(auth.COOKIE_NAME)):
+        origin = request.headers.get('origin')
+        try:
+            same_origin = not origin or origin == _approval_origin(request)
+        except ValueError:
+            same_origin = False
+        if (same_origin and request.headers.get('sec-fetch-site') != 'cross-site'
+                and request.headers.get('content-type','').split(';')[0].strip().lower() == 'application/json'):
+            user = {**user, '_ops_hash':auth._token_hash(token)}
+    turn = chat_queue.start(req, user, _interactive(request))
     return StreamingResponse(
         stream_turn(turn, 0, request),
         media_type="text/event-stream",
@@ -1515,6 +1527,8 @@ def _start_chat(req: ChatRequest, user: dict, interactive: bool):
                               session_id=req.session_id,
                               memory_source=memory_source)
             agent.user_meta = user_meta
+            if user.get('_ops_hash'):
+                agent.fishops = fishops.Access(owner_id,req.session_id,user['_ops_hash'],lambda: turn.cancelled)
             if shoal.eligible(memory_source):
                 agent.school = shoal.School(owner_id, req.session_id, lambda: turn.cancelled)
             # 系统提示词可能在后台/配置里被改过：每个新回合都按当前版本重建。
@@ -1583,7 +1597,8 @@ def _start_chat(req: ChatRequest, user: dict, interactive: bool):
                         # 记录生成器 finally 追加原始草稿之前的位置。
                         interrupted_at = len(agent.messages) - 1
                         break
-                    if etype == 'content':
+                    private_ops = bool(etype == 'content' and event.pop('_ops_private', False))
+                    if etype == 'content' and not private_ops:
                         if partial_at is None:
                             partial_at = len(agent.messages) - 1
                         public_text.append(event.get('text') or '')
@@ -1611,7 +1626,7 @@ def _start_chat(req: ChatRequest, user: dict, interactive: bool):
                             cp["artifacts"].append(title)
                             cp["artifacts"] = cp["artifacts"][-20:]
                             _save_checkpoint(req.session_id, cp)
-                    elif etype == "content":
+                    elif etype == "content" and not private_ops:
                         text = str(event.get("text") or "")
                         if text:
                             cp["last_content"] = (cp["last_content"] + text)[-1200:]
@@ -1665,7 +1680,8 @@ def _start_chat(req: ChatRequest, user: dict, interactive: bool):
                     _save_checkpoint(req.session_id, cp)
                 else:
                     _clear_checkpoint(req.session_id)
-                    if memory_ticket and not turn.cancelled:
+                    if (memory_ticket and not turn.cancelled
+                            and not getattr(getattr(agent,'fishops',None),'active',False)):
                         try:
                             memory_growth.enqueue(owner_id, memory_ticket, memory_source)
                         except Exception as exc:

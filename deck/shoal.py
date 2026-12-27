@@ -9,7 +9,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 
-from . import context, db, llm, ratelimit, sandbox, settings, usage, video
+from . import context, db, fishops, llm, ratelimit, sandbox, settings, usage, video
 from .config import LLM_TPM_BUDGET
 from .tools import docs, download, execute, group_of, is_enabled
 from .tools.browser import screenshot_for_model
@@ -400,7 +400,7 @@ class School:
         except (TypeError, KeyError, ValueError, AttributeError):
             return "需要一至两个有效任务。请自行完成。"
         self.model = settings.chat_model()
-        tools = [t for t in specs if t["function"]["name"] != NAME]
+        tools = [t for t in specs if t['function']['name'] not in fishops.NAMES | {NAME}]
         with _lock:
             if sum(r.school.owner == self.owner for r in _active.values()) + len(children) > 2:
                 return "已达每个账号两条小鱼上限，请自行完成。"
