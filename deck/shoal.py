@@ -12,6 +12,7 @@ from contextlib import nullcontext
 from . import context, db, llm, ratelimit, sandbox, settings, usage, video
 from .config import LLM_TPM_BUDGET
 from .tools import docs, download, execute, group_of, is_enabled
+from .tools.search import upgrade_scope
 
 NAME = "delegate_fish"
 SPEC = {
@@ -295,7 +296,8 @@ class _Fish:
                     if name == "remember_fact":
                         result = "已交主会话核验原话，尚未确认保存。"
                     else:
-                        result = invoke(name, raw, self.school.owner, self.school.sid)
+                        with upgrade_scope("ultra_search" in allowed):
+                            result = invoke(name, raw, self.school.owner, self.school.sid)
                     self.check()
                     if name in _EFFECTS and not result.startswith(("错误：", "工具 ")):
                         try:

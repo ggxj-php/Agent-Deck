@@ -138,9 +138,11 @@ def scripted(pool, calls):
 
 
 def test_real_image_after_all_receipts_and_session_write(pool, tmp_path):
-    from PIL import Image
-    from deck import sandbox, tools
     from pathlib import Path
+
+    from PIL import Image
+
+    from deck import sandbox, tools
 
     pool.setattr(sandbox, "WORKSPACE", str(tmp_path))
     pool.setattr(s.settings, "chat_supports_image", lambda: True)
@@ -169,6 +171,7 @@ def test_real_image_after_all_receipts_and_session_write(pool, tmp_path):
 
 def test_child_ui_and_memory_use_parent_protocol(pool):
     import test_memory_flow as flow
+
     from deck import memory, tools
 
     flow.env.__wrapped__(pool)

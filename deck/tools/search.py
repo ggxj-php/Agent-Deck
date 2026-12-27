@@ -1,11 +1,7 @@
 """联网工具：搜资料，以及打开链接读正文。
 
-搜索是抓结果页 HTML 再解析，没有用付费 API。抓 HTML 天生怕两件事：被风控挡下来、
-对方换模板。所以这里挂了多家引擎（百度 / 必应 / 360 / DuckDuckGo），一家抠不到就换
-下一家，并把每家的失败原因一起带回去，方便看出是哪一种问题。
-
-百度排在最前头：中文查询里它最稳，必应碰上中文长句会把查询拆散（「数字取证 内存
-取证 volatility」这种复合词，它会退化成只搜「数字」）。
+普通引擎抓结果页 HTML，再按单条相关度重排。低分或无结果时，只有本轮允许、
+后台开启且已配密钥，才自动调用一次付费搜索。向量仅使用可选的本机 BGE。
 
 代理默认直连（见 config.SEARCH_PROXY）；机器必须靠代理才能出网的话，在 .env 里设。
 open_url 负责把网页正文抓回来，只认 http/https，本机和内网地址不给开。HTTP 302、
@@ -21,7 +17,9 @@ import re
 import socket
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import Future, ThreadPoolExecutor, as_completed
+from contextlib import contextmanager
+from contextvars import ContextVar
 from urllib.parse import parse_qs, urljoin, urlsplit
 
 import charset_normalizer
@@ -37,10 +35,10 @@ SPECS = [
         "function": {
             "name": "web_search",
             "description": (
-                "联网搜索资料，返回标题、链接、摘要，并**自动附上最相关两条的正文摘录**。"
+                "联网搜索资料，按关键词和可用的本地向量打分重排，返回标题、链接、摘要及可获取的正文摘录。相关度不是可信度。"
                 "拿到这些一般就够回答了，不用再 open_url 打开同样的链接；"
                 "一个提问最多搜 1~2 次，关键词不合适就换词，别反复搜同一串；"
-                "如果结果明显跑题或质量差，不要再重复 web_search，改用 ultra_search 兜底。"
+                "低分或无结果时会在允许时自动调用付费 ultra_search；已升级就不要重复付费查询。"
             ),
             "parameters": {
                 "type": "object",
@@ -413,7 +411,7 @@ ENGINES = (
 
 # 中文没有空格，拿整串去比对太严（标题很少原样重复长短语），所以中文取相邻两字的
 # 二元组当特征，英文按单词取。「数据结构的定义」会拆成 数据/据结/结构/构的/的定/定义。
-_LATIN_TERM_RE = re.compile(r"[a-z][a-z0-9_.+-]*")
+_LATIN_TERM_RE = re.compile(r"[a-z0-9]+(?:[_.-][a-z0-9]+)*(?:\+\+|#)?")
 _CJK_RUN_RE = re.compile(r"[\u4e00-\u9fff]+")
 
 
@@ -428,26 +426,40 @@ def _query_terms(keyword: str):
     return list(dict.fromkeys(terms))
 
 
-def _relevance(results, keyword: str) -> int:
-    """这批结果和查询对上了几个特征词。
+MIN_RELEVANCE = 55
 
-    光看「有没有结果」判断不出搜索是不是答非所问：必应退化查询之后照样返回满满
-    一页结果，只是答的不是你问的。所以得回头比对特征词。
-    """
+
+def _rank(keyword, rows, use_vectors):
+    # 用单条页面的覆盖率，不能把不同页面的零散命中拼成一次满分。
+    from ..kb import local_bge
+
     terms = _query_terms(keyword)
-    if not terms:
-        return 0
-    return sum(
-        1 for term in terms
-        if any(term in (r["title"] + " " + r["snippet"]).lower() for r in results)
-    )
+    texts = [(r['title'] + ' ' + r['snippet']).strip() for r in rows]
+    similarities = local_bge.search_similarities(keyword, texts) if use_vectors and rows else None
+    for i, row in enumerate(rows):
+        def coverage(text):
+            words = set(_LATIN_TERM_RE.findall(text.lower()))
+            return sum(t in words if t.isascii() else t in text for t in terms) / max(1, len(terms))
+
+        lexical = 0.8 * coverage(texts[i]) + 0.2 * coverage(row['title'])
+        score = lexical
+        detail = f'关键词 {lexical:.0%}'
+        if similarities is not None:
+            # BGE 余弦不是概率。对常见背景相似度去底，强同义匹配才可独立达标。
+            cosine = similarities[i]
+            semantic = max(0.0, min(1.0, (cosine - 0.45) / 0.45))
+            score = max(0.7 * lexical + 0.3 * semantic, 0.6 * semantic + 0.4 * lexical)
+            detail += f'，向量余弦 {cosine:.3f}'
+        row.update(score=round(100 * score), detail=detail)
+    return sorted(rows, key=lambda r: -r['score'])
 
 
 def _render(results) -> str:
     """把结果列表拼成给模型看的正文（带正文摘录时一并给出）。"""
     parts = []
     for i, r in enumerate(results, 1):
-        part = f"{i}. {r['title']}\n   {r['url']}\n   {r['snippet']}"
+        part = (f"{i}. {r['title']}\n   相关度 {r['score']}/100（{r['detail']}，{r['engine']}）"
+                f"\n   {r['url']}\n   {r['snippet']}")
         if r.get("text"):
             part += f"\n   正文摘录：{r['text']}"
         parts.append(part)
@@ -550,18 +562,14 @@ def _remember(key, body):
 
 
 def _try_engine(engine, keyword: str, limit: int):
-    """跑一家引擎，返回 (结果列表, 说明, 命中数)。
-
-    拿到东西就把解析结果和它跟查询对上的特征词数一起返回；冷却中 / 连不上 / 被挡 /
-    没抠到就返回空列表和原因，命中数记 0。
-    """
+    """返回候选和诊断；相关度在合并各家候选后统一计算。"""
     state = _state(engine)
     now = time.monotonic()
     if now < state.get("fail_until", 0.0):
-        return [], f'{engine["name"]}连不上（稍后自动重试）', 0
+        return [], f'{engine["name"]}连不上（稍后自动重试）'
     if now < state["blocked_until"]:
         left = int(state["blocked_until"] - now)
-        return [], f'{engine["name"]}还在冷却（{left} 秒后再试）', 0
+        return [], f'{engine["name"]}还在冷却（{left} 秒后再试）'
 
     _warm_up(engine, state)
     _throttle(state)
@@ -579,118 +587,157 @@ def _try_engine(engine, keyword: str, limit: int):
         )
     except Exception as e:
         state["fail_until"] = time.monotonic() + SEARCH_FAIL_COOLDOWN
-        return [], f'{engine["name"]}连不上（{type(e).__name__}）', 0
+        return [], f'{engine["name"]}连不上（{type(e).__name__}）'
     if resp.status_code != 200:
-        return [], f'{engine["name"]}返回 HTTP {resp.status_code}', 0
+        return [], f'{engine["name"]}返回 HTTP {resp.status_code}'
     if _looks_blocked(resp.text):
         backoff = _block(engine, state)
         return (
             [],
             f'{engine["name"]}被风控挡了（{len(resp.content)} 字节的验证页，歇 {int(backoff)} 秒）',
-            0,
         )
 
     results = engine["parse"](resp.text)[:limit]
     if not results:
         # 抠不到一般是两种情况：被风控挡了（拿回来的是几 KB 的验证页），
         # 或者对方换模板了（页面照样几十万字节）。带上大小就能区分。
-        return [], f'{engine["name"]}没抠到结果（页面 {len(resp.content)} 字节）', 0
+        return [], f'{engine["name"]}没抠到结果（页面 {len(resp.content)} 字节）'
     state["strikes"] = 0        # 这一家搜通了，连续被挡的次数清零
-    return results, "", _relevance(results, keyword)
+    return results, ""
 
 
-def _finish(keyword, total, notes, candidates, key):
-    """从候选里挑一份：命中率高的优先（同分取先到的），全跑偏就用最接近的。"""
-    good = [c for c in candidates if c[0] > 0]
-    if good:
-        good.sort(key=lambda c: (-c[0], c[1]))
-        hits, _, engine, results = good[0]
-        _enrich(results)
-        trail = [f"结果来自{engine['name']}"] + notes
-        if any(r.get("text") for r in results):
-            trail.append("已附最相关一条的正文摘录，够用就别再 open_url")
-        else:
-            trail.append("这条只拿到引擎摘要（正文没抓到，可能被限流），够用就直接回答，别硬等")
-        body = _render(results) + "\n\n（" + "；".join(trail) + "）"
-        _remember(key, body)
-        return body
+def _collect(keyword, limit):
+    """多引擎共用超时，保留逐条来源。先收足候选，评分后再截断。"""
+    rows, notes = [], []
 
-    off = [c for c in candidates if c[3]]
-    if off:
-        off.sort(key=lambda c: c[1])
-        _, _, engine, results = off[0]
-        _enrich(results)
-        return (
-            _render(results)
-            + f"\n\n（没找到和「{keyword}」对得上的结果。上面这些是{engine['name']}返回的，"
-              "答的很可能不是你要问的——换个说法再搜一次试试）"
-        )
+    def collect(engine, result):
+        items, note = result
+        if note:
+            notes.append(note)
+        rows.extend(dict(item, engine=engine["name"]) for item in items)
 
-    detail = "；".join(notes)
-    if notes and all("连不上" in note for note in notes):
-        detail += (
-            "。各家都连不上，多半是这台机器的网络出不去，"
-            "要是必须走代理才能上外网，就在 .env 里设 SEARCH_PROXY=system，或者直接填代理地址"
-        )
-    return f"没搜到「{keyword}」的结果（{detail}）"
+    if len(ENGINES) == 1:
+        engine = ENGINES[0]
+        try:
+            collect(engine, _try_engine(engine, keyword, limit))
+        except Exception as exc:
+            notes.append(f"{engine['name']}出错（{type(exc).__name__}）")
+    else:
+        pool = ThreadPoolExecutor(max_workers=max(1, len(ENGINES)))
+        try:
+            futures = {pool.submit(_try_engine, e, keyword, limit): e for e in ENGINES}
+            for future in as_completed(futures, timeout=SEARCH_BUDGET):
+                engine = futures[future]
+                try:
+                    collect(engine, future.result())
+                except Exception as exc:
+                    notes.append(f"{engine['name']}出错（{type(exc).__name__}）")
+        except TimeoutError:
+            notes.append("部分引擎超时")
+        finally:
+            pool.shutdown(wait=False, cancel_futures=True)
+    return rows, notes
+
+
+_ALLOW_UPGRADE = ContextVar("web_search_upgrade", default=True)
+
+
+@contextmanager
+def upgrade_scope(allowed):
+    token = _ALLOW_UPGRADE.set(_ALLOW_UPGRADE.get() and allowed)
+    try:
+        yield
+    finally:
+        _ALLOW_UPGRADE.reset(token)
+
+
+def _premium_available():
+    from .. import settings
+    from . import is_enabled
+
+    return _ALLOW_UPGRADE.get() and is_enabled("ultra_search") and bool(settings.premium_key())
+
+
+_UPGRADES = {}
+
+
+def _upgrade(key, header):
+    """同词同配置只让一个线程发付费请求，网络等待不占全局锁。"""
+    from . import deepseek_tools
+
+    with _STATE_LOCK:
+        pending = _UPGRADES.get(key)
+        if not pending:
+            flight = _UPGRADES[key] = Future()
+    if pending:
+        return pending.result()
+    body = None
+    try:
+        # 常规查询期间，另一条鱼可能已经完成了升级。
+        body = _cached(key)
+        if body is None and _premium_available():
+            answer = deepseek_tools.ultra_search(query=key[0], count=key[1], need_content=False)
+            if answer and not answer.startswith(("错误：", "共 0 条")):
+                body = f"{header}，已自动转到 ultra_search，请勿重复付费查询。\n{answer}"
+                _remember(key, body)
+    except Exception:
+        # 不回显上游响应、凭据或异常文本。
+        body = None
+    finally:
+        flight.set_result(body)
+        with _STATE_LOCK:
+            del _UPGRADES[key]
+    return body
 
 
 def web_search(keyword: str, max_results: int = 5) -> str:
-    """跑搜索引擎拿结果，并自动补上最相关几条的正文摘录。
+    """普通搜索优先。低分时仅转交原关键词，不附用户原话、网页或正文。"""
+    from .. import settings
+    from ..kb import local_bge
 
-    - 只有一家引擎（现在就是 360）时直接跑，耗时 ≈ 一次请求 + 抓两条摘录；
-    - 以后加了多家引擎会自动并发，总耗时≈最快一家（有预算兜底，不等慢的）；
-    - 抓到结果后并发补前两条的正文摘录，模型一般就不用再 open_url 了
-      （open_url 实测 12~21 秒，那一步才是真慢）。
-    """
-    limit = max(1, min(max_results, 10))
-    key = (keyword, limit)
+    keyword = str(keyword or "").strip()
+    if not keyword or not _query_terms(keyword):
+        return "错误：请提供有效的搜索关键词"
+    if local_bge._sensitive(keyword):
+        return "错误：关键词疑似包含凭据，请先脱敏。"
+    limit = max(1, min(int(max_results), 10))
+    vectors = (
+        settings.embed_backend() == "local"
+        and local_bge.enabled()
+        and settings.embed_switch() is not False
+    )
+    premium = _premium_available()
+    key = (keyword, limit, vectors, premium)
     cached = _cached(key)
     if cached is not None:
         return cached
 
-    total = len(_query_terms(keyword)) or 1
-    notes = []
-    candidates = []          # [(hits, 到达顺序, engine, results)]
+    rows, notes = _collect(keyword, max(5, limit))
+    unique = {}
+    for row in _rank(keyword, rows, vectors):
+        unique.setdefault(row["url"], row)
+    ranked = list(unique.values())[:limit]
+    best = ranked[0]["score"] if ranked else 0
+    if best < MIN_RELEVANCE:
+        reason = "相关度偏低" if ranked else "没有普通搜索结果"
+        header = f"普通搜索{reason}（最高 {best}/100，阈值 {MIN_RELEVANCE}）"
+        if premium and _premium_available():
+            body = _upgrade(key, header)
+            if body:
+                return body
+            header += "，ultra_search 未取得有效结果，勿自动重试"
+        else:
+            header += "，付费兜底未开启或未配置"
+        return "；".join([header, *notes]) + (
+            "。以下仅供核对：\n" + _render(ranked) if ranked else ""
+        )
 
-    if len(ENGINES) == 1:
-        engine = ENGINES[0]
-        results, note, hits = _try_engine(engine, keyword, limit)
-        if results:
-            candidates.append((hits if hits * 2 >= total else 0, 1, engine, results))
-        elif note:
-            notes.append(note)
-        return _finish(keyword, total, notes, candidates, key)
-
-    order = 0
-    pool = ThreadPoolExecutor(max_workers=max(1, len(ENGINES)))
-    try:
-        futures = {pool.submit(_try_engine, engine, keyword, limit): engine for engine in ENGINES}
-        deadline = time.monotonic() + SEARCH_BUDGET
-        for future in as_completed(futures, timeout=SEARCH_BUDGET):
-            engine = futures[future]
-            order += 1
-            try:
-                results, note, hits = future.result()
-            except Exception as exc:            # noqa: BLE001
-                results, note, hits = [], f'{engine["name"]}出错（{type(exc).__name__}）', 0
-            if not results:
-                if note:
-                    notes.append(note)
-                continue
-            if hits * 2 >= total:
-                candidates.append((hits, order, engine, results))
-                if time.monotonic() >= deadline - 0.2:
-                    break
-            else:
-                notes.append(f'{engine["name"]}把查询理解偏了（只有 {hits}/{total} 个关键词对得上）')
-                candidates.append((0, order, engine, results))
-    except TimeoutError:
-        notes.append(f"有引擎 {SEARCH_BUDGET:g} 秒没返回，先用已有的结果")
-    finally:
-        pool.shutdown(wait=False, cancel_futures=True)
-
-    return _finish(keyword, total, notes, candidates, key)
+    _enrich(ranked)
+    body = _render(ranked)
+    if notes:
+        body += "\n（" + "；".join(notes) + "）"
+    _remember(key, body)
+    return body
 
 
 # ---------------- 打开链接 ----------------

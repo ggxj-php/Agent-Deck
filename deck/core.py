@@ -54,6 +54,7 @@ from .tools import docs as docs_tool
 from .tools import download as download_tool
 from .tools.kb import is_placeholder_query
 from .tools.render import append_marks, strip_marks
+from .tools.search import upgrade_scope
 from .tools.sticker import IMMUNITY_MOOD, MOODS, immunity_allowed, pick_sticker
 
 # 工具轮次治理：一次提问里「模型 → 工具 → 模型」的往返次数。
@@ -374,7 +375,7 @@ def _safe_execute(name, call):
         return {}, f"工具执行出错：{type(exc).__name__}: {exc}"
 
 
-def _safe_execute_owned(name, call, owner, session=None):
+def _safe_execute_owned(name, call, owner, session=None, legal_tools=None):
     """并发线程里没有 run() 设的线程本地 owner：先补上再执行工具。
 
     一轮里同时调多个工具时走 ThreadPoolExecutor，而 download / video 的 owner 是
@@ -386,6 +387,9 @@ def _safe_execute_owned(name, call, owner, session=None):
     # read_img/list_files 找不到 users/<id>/ 下的文件。
     sandbox.set_owner(owner)
     sandbox.set_session(session)
+    if name == 'web_search' and legal_tools is not None:
+        with upgrade_scope('ultra_search' in legal_tools):
+            return _safe_execute(name, call)
     return _safe_execute(name, call)
 
 
@@ -1907,7 +1911,7 @@ class DeckAgent:
                 if len(todo) == 1:
                     one = todo[0]
                     one["args"], one["result"] = _safe_execute_owned(
-                        one["name"], one["call"], self.owner, self.session_id
+                        one["name"], one["call"], self.owner, self.session_id, legal_tools
                     )
                 elif todo:
                     with ThreadPoolExecutor(max_workers=min(4, len(todo))) as pool:
@@ -1918,6 +1922,7 @@ class DeckAgent:
                                 p["call"],
                                 self.owner,
                                 self.session_id,
+                                legal_tools,
                             ): p
                             for p in todo
                         }

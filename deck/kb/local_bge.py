@@ -211,6 +211,23 @@ def embed_query(text):
         return None
 
 
+def search_similarities(query, passages):
+    """网页摘要在线重排。一次查询加一批短文本，不走建库/远程付费向量。"""
+    if not enabled() or not passages or len(passages) > 20:
+        return None
+    texts = [text[:240].strip() for text in passages]
+    if any(not text or _sensitive(text) for text in texts):
+        return None
+    try:
+        vector = embed_query(query)
+        if vector is None:
+            return None
+        docs = _request(texts, 'passage', 0.8)
+        return [float(np.dot(vector, doc)) for doc in docs]
+    except (LocalBgeError, ValueError, TypeError):
+        return None
+
+
 # ---------- 文档编码 ----------
 
 def _doc_pieces(text):

@@ -432,6 +432,14 @@ def execute(name: str, raw_arguments: str):
             call_args = dict(args)
             call_args.pop("background", None)
             fn = TOOL_MAP[name]
+            if name == 'web_search':
+                # 线程池不继承 ContextVar，不能让后台查询重新获得付费权限。
+                from contextvars import copy_context
+
+                ctx = copy_context()
+                return args, jobs.start_job(
+                    name, lambda: _wrap_untrusted(name, str(ctx.run(fn, **call_args))), kind=name
+                )
             return args, jobs.start_job(
                 name, lambda: _wrap_untrusted(name, str(fn(**call_args))), kind=name
             )
