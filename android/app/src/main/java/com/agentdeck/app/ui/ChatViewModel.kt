@@ -108,6 +108,15 @@ class ChatViewModel(private val api: DeckApi) : ViewModel() {
     /** 正在把画面接回服务器上那一轮：两边同时接管会画出两条气泡。 */
     private var attaching = false
 
+    /**
+     * 本机已经完整收下并正常收尾的轮次（`会话#轮次`）。
+     *
+     * 服务端会把刚跑完的一轮再留 5 分钟，切回前台问「还在不在跑」时会拿到
+     * `running=false, chunks>0`，旧逻辑据此从 0 重放整轮 —— 用户看到的就是
+     * 「最后一条消息又从头流了一遍」。本机已经收全的轮次不必再重放。
+     */
+    private val cleanTurns = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+
     /** 最近一次从服务端拉到的首屏原文：写缓存用它，不拿渲染后的内容块反推。 */
     private var lastHistory: List<HistoryItem> = emptyList()
 
@@ -2021,6 +2030,8 @@ class ChatViewModel(private val api: DeckApi) : ViewModel() {
         val epoch = turn.epoch
         if (epoch != sessionEpoch || activeTurn !== turn) return
         val clean = failure == null && turn.doneSeen && !turn.streamError
+        // 这一轮本机已经收全：缓冲期里不必再从 0 重放（见 cleanTurns）
+        if (clean && turn.turnId.isNotBlank()) rememberCleanTurn(sessionId, turn.turnId)
         val outcome = when {
             failure != null -> TurnOutcome.FAILED
             turn.stopped != null -> TurnOutcome.INTERRUPTED
@@ -3292,7 +3303,16 @@ class ChatViewModel(private val api: DeckApi) : ViewModel() {
             attachLive(sessionId, live)
             return true
         }
-        if (!onlyRunning && live.chunks > 0) {
+        // 跑完但还在缓冲期的轮次：只有本机没完整收下时才从 0 重放，
+        // 否则每次切回前台/重开会话，最后一条消息都会被重新流一遍。
+        val replayFinished = LiveReplay.shouldReplayFinished(
+            turnId = live.turnId,
+            chunks = live.chunks,
+            onlyRunning = onlyRunning,
+            finishedLocally = live.turnId.isNotBlank() && cleanTurns.contains(turnKey(sessionId, live.turnId)),
+            localBound = live.turnId.isNotBlank() && !liveNeedsReconcile(sessionId, live),
+        )
+        if (replayFinished) {
             attachLive(sessionId, live)
             return true
         }
@@ -3323,6 +3343,15 @@ class ChatViewModel(private val api: DeckApi) : ViewModel() {
                 }
         }
         return !bound
+    }
+
+    private fun turnKey(sessionId: String, turnId: String): String = "$sessionId#$turnId"
+
+    /** 记下「这一轮本机已完整收下」：缓冲期内的重放可以跳过。 */
+    private fun rememberCleanTurn(sessionId: String, turnId: String) {
+        if (sessionId.isBlank() || turnId.isBlank()) return
+        if (cleanTurns.size >= MAX_CLEAN_TURNS) cleanTurns.clear()
+        cleanTurns.add(turnKey(sessionId, turnId))
     }
 
     /**
@@ -4100,6 +4129,9 @@ class ChatViewModel(private val api: DeckApi) : ViewModel() {
     companion object {
         /** 每页展示消息条数，和服务端文档 / 网页端一致。 */
         private const val HISTORY_PAGE = 30
+
+        /** 记住「已完整收下」的轮次上限：超出就整体清空，轮次编号不会复用，够用即可。 */
+        private const val MAX_CLEAN_TURNS = 64
 
         /** 接回后台那一轮最多重试几次（退避 1.5s、3s、4.5s）。 */
         private const val MAX_REATTACH = 3
